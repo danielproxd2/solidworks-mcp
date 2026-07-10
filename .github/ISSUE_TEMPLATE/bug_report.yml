@@ -1,0 +1,55 @@
+name: Bug report
+description: Report a defect in MCP_CAD
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. **Do not include customer geometry, real file paths,
+        API keys, or other sensitive data.** For security vulnerabilities, use the
+        Security tab instead of a public issue (see SECURITY.md).
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Python MCP server (src/mcp_cad)
+        - Copilot runtime / Axon frontend (src/mcp_cad_copilot)
+        - C# SolidWorks add-in (addin/)
+        - Packaging (packaging/)
+        - Docs / tooling
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal steps. Note whether you used the mock backend or live SolidWorks.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, SolidWorks version (if live), backend (mock / COM / add-in).
+      placeholder: |
+        OS: Windows 11
+        Python: 3.12
+        SolidWorks: 2026 (or N/A - mock)
+        Backend: MCP_CAD_USE_MOCK=1
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output
+      description: Error messages or logs (redact any paths/keys).
+      render: shell

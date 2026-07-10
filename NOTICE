@@ -1,0 +1,51 @@
+MCP_CAD
+Copyright 2026 Daniel Rojas
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This software is an independent, third-party integration for SOLIDWORKS.
+SOLIDWORKS is a registered trademark of Dassault Systèmes. This project is not
+affiliated with, sponsored by, or endorsed by Dassault Systèmes, and does not
+include or redistribute any SOLIDWORKS software or interop assemblies. A separate,
+licensed SOLIDWORKS installation is required for live operation.
+
+--------------------------------------------------------------------------------
+Third-party components bundled or vendored in this repository
+--------------------------------------------------------------------------------
+
+The following components are distributed with this project and retain their own
+licenses:
+
+- React and ReactDOM (production UMD builds)
+  src/mcp_cad_copilot/web/vendor/react.production.min.js
+  src/mcp_cad_copilot/web/vendor/react-dom.production.min.js
+  Copyright (c) Meta Platforms, Inc. and affiliates. MIT License.
+  https://github.com/facebook/react/blob/main/LICENSE
+
+- Babel (@babel/standalone)
+  src/mcp_cad_copilot/web/vendor/babel.min.js
+  Copyright (c) 2014-present Sebastian McKenzie and other contributors. MIT License.
+  https://github.com/babel/babel/blob/main/LICENSE
+
+- Fonts: Geist, Instrument Serif, JetBrains Mono
+  src/mcp_cad_copilot/web/vendor/fonts/
+  SIL Open Font License 1.1. See src/mcp_cad_copilot/web/vendor/fonts/LICENSES.md
+  for the per-family attribution and upstream sources.
+
+--------------------------------------------------------------------------------
+Runtime dependencies of note
+--------------------------------------------------------------------------------
+
+These are declared dependencies (not vendored) and are installed from their
+respective package indexes; listed here for licensing awareness:
+
+- pywin32 (Windows only) — PSF-style / bundled-permissive license.
+- certifi — Mozilla Public License 2.0.
+- PyInstaller (build tooling only) — GPL-2.0-or-later WITH the PyInstaller
+  bootloader exception. That exception permits distributing the packaged
+  executable under this project's own license; the packaged exe is not
+  GPL-encumbered by being built with PyInstaller.
+
+All other direct dependencies (mcp, anthropic, fastapi, uvicorn, sse-starlette,
+pywebview, pillow, and their transitive dependencies) are distributed under
+permissive licenses (MIT / BSD / Apache-2.0).

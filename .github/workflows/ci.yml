@@ -1,0 +1,72 @@
+name: CI
+
+# Runs everything that does NOT require a SolidWorks install. The live COM/add-in
+# backends and the C# add-in build are intentionally excluded (see the disabled
+# `csharp-build` job note at the bottom) — they need Windows + a licensed
+# SolidWorks + its interop assemblies, which a hosted runner does not have.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-tests:
+    name: Python tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      MCP_CAD_USE_MOCK: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Sync (dev + copilot extras)
+        run: uv sync --extra dev --extra copilot
+      - name: Unit tests
+        run: uv run pytest -q
+      - name: Eval scorecard
+        run: uv run python tools/eval_scorecard.py
+
+  ruff:
+    name: Ruff (advisory)
+    runs-on: ubuntu-latest
+    # Advisory only: this codebase is intentionally unlinted (see README /
+    # CLAUDE.md "minimal-deps by design"). This job surfaces lint signal without
+    # blocking merges. Flip continue-on-error to false once the tree is clean.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lint
+        run: uvx ruff check src tests tools scripts
+
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  docs-links:
+    name: Docs link check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: lycheeverse/lychee-action@v2
+        with:
+          args: --offline --no-progress "**/*.md"
+          fail: true
+
+  # csharp-build (DISABLED / manual): the add-in targets net48 and references the
+  # SolidWorks interop assemblies from a local install
+  # (C:\Program Files\SOLIDWORKS Corp\...\api\redist). Those are licensed binaries
+  # not committed to the repo and not available on a hosted runner, so
+  # `dotnet build addin/MCP_CAD.Addin.csproj -c Release` cannot run in this CI.
+  # Build it on a self-hosted Windows runner with SolidWorks installed, or locally
+  # per addin/README.md.

@@ -1,0 +1,69 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    MCP_CAD in-process SolidWorks add-in.
+
+    Loads inside SLDWORKS.exe (ISwAddin), holds the live ISldWorks pointer, and
+    exposes the constrained MCP_CAD operation surface over a LOCAL named pipe so
+    the Python MCP server can drive SolidWorks in-process (no cross-process COM
+    marshalling, no late-binding DISPID workarounds).
+
+    Target net48: SOLIDWORKS itself runs on the .NET Framework 4.8 CLR, so an
+    in-process add-in must share that runtime. The .NET 4.8 *runtime* is present
+    on every modern Windows box; the *reference assemblies* needed to compile are
+    pulled as a NuGet package (Microsoft.NETFramework.ReferenceAssemblies) so no
+    targeting-pack / Visual Studio install is required — `dotnet build` suffices.
+
+    SolidWorks interop: the official SolidWorks.Interop.* NuGet packages stop at
+    SW 2024 (v32). This machine runs SW 2026, so we reference the interop DLLs
+    shipped with the local install (api\redist). EmbedInteropTypes is FALSE on
+    purpose: COM *event* sinks (OnIdleNotify) do not embed cleanly under NoPIA.
+    Private=true (copy-local) is REQUIRED: SW 2026 does NOT register these PIAs in
+    the GAC, so RegAsm (a standalone process) cannot load our assembly to run
+    [ComRegisterFunction] unless the interop DLLs sit next to it. They are
+    strong-named, so at runtime inside SLDWORKS.exe the CLR unifies our reference
+    with SW's already-loaded copies (no type-identity conflict).
+  -->
+
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <OutputType>Library</OutputType>
+    <RootNamespace>McpCad.Addin</RootNamespace>
+    <AssemblyName>MCP_CAD.Addin</AssemblyName>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <Deterministic>true</Deterministic>
+    <!-- Per-class [ComVisible(true)] opt-in; assembly stays ComVisible(false). -->
+    <ComVisible>false</ComVisible>
+    <!-- AnyCPU loads fine inside the 64-bit SW host; register with the 64-bit RegAsm. -->
+    <PlatformTarget>AnyCPU</PlatformTarget>
+    <!-- Path to the locally-installed SOLIDWORKS interop assemblies. Override on
+         the CLI for a different install: dotnet build -p:SolidWorksRedist=... -->
+    <SolidWorksRedist Condition="'$(SolidWorksRedist)' == ''">C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\api\redist</SolidWorksRedist>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="SolidWorks.Interop.sldworks">
+      <HintPath>$(SolidWorksRedist)\SolidWorks.Interop.sldworks.dll</HintPath>
+      <EmbedInteropTypes>false</EmbedInteropTypes>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="SolidWorks.Interop.swconst">
+      <HintPath>$(SolidWorksRedist)\SolidWorks.Interop.swconst.dll</HintPath>
+      <EmbedInteropTypes>false</EmbedInteropTypes>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="SolidWorks.Interop.swpublished">
+      <HintPath>$(SolidWorksRedist)\SolidWorks.Interop.swpublished.dll</HintPath>
+      <EmbedInteropTypes>false</EmbedInteropTypes>
+      <Private>true</Private>
+    </Reference>
+    <Reference Include="System.Windows.Forms" />
+  </ItemGroup>
+
+</Project>
