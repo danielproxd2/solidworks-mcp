@@ -128,6 +128,15 @@ namespace McpCad.Addin.Ipc
                         }
                     }
                 }
+                catch (IOException ex)
+                {
+                    // A client tearing down its end (e.g. the Python server exits
+                    // between sessions) surfaces here as a broken-pipe IOException.
+                    // A fresh instance is created on the next iteration, so this is
+                    // expected churn, not an error — log quietly and reconnect
+                    // immediately.
+                    if (_running) Log.Write("client disconnected: " + ex.Message);
+                }
                 catch (Exception ex)
                 {
                     if (_running)

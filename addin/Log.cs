@@ -17,6 +17,10 @@ namespace McpCad.Addin
     {
         private static readonly object _lock = new object();
 
+        // Size cap per generation; one rotated generation (addin.log.1) is kept,
+        // so on-disk usage stays under ~2x this value.
+        private const long MaxBytes = 5 * 1024 * 1024;
+
         private static readonly string _path = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "MCP_CAD", "addin.log");
@@ -30,6 +34,7 @@ namespace McpCad.Addin
                 lock (_lock)
                 {
                     Directory.CreateDirectory(System.IO.Path.GetDirectoryName(_path));
+                    RotateIfOversized();
                     File.AppendAllText(
                         _path,
                         DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + message + Environment.NewLine);
@@ -39,6 +44,15 @@ namespace McpCad.Addin
             {
                 // Logging must never throw into the SolidWorks process.
             }
+        }
+
+        private static void RotateIfOversized()
+        {
+            var info = new FileInfo(_path);
+            if (!info.Exists || info.Length < MaxBytes) return;
+            string rotated = _path + ".1";
+            if (File.Exists(rotated)) File.Delete(rotated);
+            File.Move(_path, rotated);
         }
     }
 }

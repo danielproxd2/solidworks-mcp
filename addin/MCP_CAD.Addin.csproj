@@ -37,6 +37,11 @@
     <ComVisible>false</ComVisible>
     <!-- AnyCPU loads fine inside the 64-bit SW host; register with the 64-bit RegAsm. -->
     <PlatformTarget>AnyCPU</PlatformTarget>
+    <!-- Strong-name the assembly so RegAsm /codebase registers without RA0000.
+         The checked-in key provides identity only, not authenticity — strong
+         names are not a security boundary, so committing the .snk is fine. -->
+    <SignAssembly>true</SignAssembly>
+    <AssemblyOriginatorKeyFile>mcp_cad_addin.snk</AssemblyOriginatorKeyFile>
     <!-- Path to the locally-installed SOLIDWORKS interop assemblies. Override on
          the CLI for a different install: dotnet build -p:SolidWorksRedist=... -->
     <SolidWorksRedist Condition="'$(SolidWorksRedist)' == ''">C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\api\redist</SolidWorksRedist>

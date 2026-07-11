@@ -129,10 +129,11 @@ token scanning are not a sandbox.
 
 ## Development
 
-Run the SOLIDWORKS-free test suite:
+Run the SOLIDWORKS-free test suite (the copilot extra is required because the
+suite collects the copilot FastAPI tests):
 
 ```bash
-uv sync --extra dev
+uv sync --extra dev --extra copilot
 uv run pytest
 ```
 
