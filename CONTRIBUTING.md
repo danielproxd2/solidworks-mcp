@@ -23,7 +23,7 @@ Treat these as separate but connected components:
 
 ```bash
 git clone <your-fork-url>
-cd MCP_CAD-internal
+cd solidworks-mcp
 uv sync --extra dev --extra copilot   # dev = pytest; copilot = FastAPI/anthropic/pywebview
 ```
 
