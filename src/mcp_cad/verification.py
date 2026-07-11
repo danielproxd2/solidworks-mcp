@@ -94,7 +94,7 @@ def section_view_for_axis(axis: Any, position_mm: Any = None) -> dict | None:
 def _looks_like_section_view(view: Any) -> bool:
     """True if a recorded `views` entry reads like a section view (SECTION A-A /
     vista de sección / corte). Heuristic over the free-form view dict — section
-    views are 'gospel' for internal dims (PART_DESIGN.md §0.6), so the warner needs
+    views are 'gospel' for internal dims (DESIGN_GUIDE.md), so the warner needs
     to know whether one was captured at all."""
     if not isinstance(view, dict):
         return False

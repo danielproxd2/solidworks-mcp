@@ -403,7 +403,7 @@ class DrawingSpec:
                 "Internal features without a diameter (verifier will match by "
                 f"presence only): {', '.join(undiametered)}."
             )
-        # Section views are gospel for internal/bore dims (PART_DESIGN.md §0.6). If
+        # Section views are gospel for internal/bore dims (DESIGN_GUIDE.md). If
         # the spec carries internal features but no section view was recorded in
         # `views`, the dashed-line depths are unconfirmed — flag it before the build.
         buildable_internal = [f for f in self.internal_features if f.status != "missing"]
@@ -413,7 +413,7 @@ class DrawingSpec:
             warnings.append(
                 f"{len(buildable_internal)} internal feature(s) recorded but no "
                 "section view captured in `views`. Section views are gospel for "
-                "internal/bore dims (PART_DESIGN.md §0.6) — record the SECTION A-A "
+                "internal/bore dims (DESIGN_GUIDE.md) — record the SECTION A-A "
                 "reading (or note its absence) before trusting dashed-line depths."
             )
         return warnings
@@ -1132,7 +1132,7 @@ def compile_feature_plan(spec: DrawingSpec, feature_plan_id: str) -> FeaturePlan
     # spec.internal_features (dashed-line bores/grooves/threads) are reconciled at
     # VERIFY time but were never compiled into BUILD steps — a recorded bore produced
     # zero steps and surfaced only post-build as 'missing'. Enforce 'dashed lines =
-    # ALWAYS model them' (PART_DESIGN.md §0.6) here: count material-removing steps and,
+    # ALWAYS model them' (DESIGN_GUIDE.md) here: count material-removing steps and,
     # if they don't cover the recorded internal features, flag the shortfall so
     # run_feature_plan blocks instead of silently building a part with holes missing.
     # We do NOT auto-generate the cut geometry (world->sketch mapping + cut direction
@@ -1160,7 +1160,7 @@ def compile_feature_plan(spec: DrawingSpec, feature_plan_id: str) -> FeaturePlan
             f"— {shortfall} appear UNMODELED. Add explicit feature steps "
             "(create_sketch[_on_face] + create_circle + extrude_cut, or hole_wizard) "
             "for every internal feature, then recompile — or they will be missing "
-            "from the build. [ALWAYS model dashed lines — PART_DESIGN.md §0.6]"
+            "from the build. [ALWAYS model dashed lines — DESIGN_GUIDE.md]"
         )
 
     expected_size = expected_size_from_spec(spec)

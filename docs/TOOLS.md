@@ -17,8 +17,8 @@ The authoritative source for tool behavior is `src/mcp_cad/server.py` (the `@mcp
 The tools are grouped by function:
 
 1. **Automation / batch** — many-file custom-property, export, health, and BOM operations over a fileset via `record_batch_job` → `run_batch_job`. The optional **macro/codegen lane** (`record_macro_job` → `run_macro_job`) executes arbitrary VBA via `RunMacro2` and carries substantially greater risk. COM legs are host-unverified unless noted. See `docs/AUTOMATION_LANE.md`.
-2. **Assembly orchestration + configurations** — skeleton/insert/mate, `record_assembly_plan` → `run_assembly_plan`, configurations. The shipped substrate (see `ASSEMBLY_DESIGN.md`).
-3. **Part design (substrate)** — sketch / extrude / cut / pattern primitives + `build_*` composites (see `PART_DESIGN.md`).
+2. **Assembly orchestration + configurations** — skeleton/insert/mate, `record_assembly_plan` → `run_assembly_plan`, configurations. The shipped substrate (see `DESIGN_GUIDE.md`).
+3. **Part design (substrate)** — sketch / extrude / cut / pattern primitives + `build_*` composites (see `DESIGN_GUIDE.md`).
 4. **Variant families** — `build_variant_family` + expression-driven profile coordinates (one solved design replays at any size).
 5. **Library reuse** — `build_part_index` → `query_part_library`.
 6. **Verification** — `verify_build_report`, `get_feature_inventory`, `list_faces` / `list_edges`, `capture_views`.
@@ -164,7 +164,7 @@ For genuine multi-op work, prefer `execute_batch` / `run_feature_plan` (one roun
 
 **Common workflow:** when the LLM forgets an `assembly_plan_id`, or for end-of-session review.
 
-> The standalone part-plan tool `propose_part_plan` is retired. Planning confidence now lives in the plan runners (`run_assembly_plan` / `run_feature_plan` gate on a 0–10 score); see [`PART_DESIGN.md`](../PART_DESIGN.md) §0 and §4.5.
+> The standalone part-plan tool `propose_part_plan` is retired. Planning confidence now lives in the plan runners (`run_assembly_plan` / `run_feature_plan` gate on a 0–10 score); see [`DESIGN_GUIDE.md`](DESIGN_GUIDE.md).
 
 ### `clarify_autoparts_intent(term: str) -> dict`
 
@@ -461,7 +461,7 @@ stack_components("Pieza1-A", "bottom", "Pieza1-B", "top")
 
 ### Assembly plan (structured workflow)
 
-The data-driven form of the SKELETON → INSERT+MATE → VERIFY loop (the assembly analog of `record_drawing_spec` → `run_feature_plan`; see ASSEMBLY_DESIGN.md):
+The data-driven form of the SKELETON → INSERT+MATE → VERIFY loop (the assembly analog of `record_drawing_spec` → `run_feature_plan`; see DESIGN_GUIDE.md):
 
 ```text
 record_assembly_plan -> show plan to designer -> run_assembly_plan
@@ -1157,7 +1157,7 @@ top = max(
 
 > Read every feature in the tree, including per-cut detail. Read-only.
 
-This is the whole-tree version of `describe_feature`: instead of asking about one feature at a time, you get every feature in a single call — so you can account for *all* of them before changing one. It is the entry point of the modify/rebuild **full-part accounting gate** (`PART_DESIGN.md §5.5`).
+This is the whole-tree version of `describe_feature`: instead of asking about one feature at a time, you get every feature in a single call — so you can account for *all* of them before changing one. It is the entry point of the modify/rebuild **full-part accounting gate** (see `DESIGN_GUIDE.md`).
 
 **Returns:**
 ```

@@ -67,9 +67,7 @@ Keep public documentation general, technical, and verifiable. Exclude unpublishe
 
 | File | Use |
 |---|---|
-| `PART_DESIGN.md` | Part creation, modification, and verification workflow |
-| `ASSEMBLY_DESIGN.md` | Assembly planning, mating, and verification workflow |
-| `FIELD_NOTES.md` | Concise SOLIDWORKS execution hazards |
+| `docs/DESIGN_GUIDE.md` | Part and assembly creation, mating, verification workflow, and execution hazards |
 | `docs/TOOLS.md` | Tool arguments and failure modes; consult the relevant section as needed |
 
 ## Implementation notes

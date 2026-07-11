@@ -14,7 +14,8 @@ Runtime dependencies of note
 --------------------------------------------------------------------------------
 
 These are declared dependencies (not vendored) and are installed from their
-respective package indexes; listed here for licensing awareness:
+respective package indexes; versions are pinned in uv.lock. Listed here for
+licensing awareness:
 
 - pywin32 (Windows only) — PSF-style / bundled-permissive license.
 - certifi — Mozilla Public License 2.0.

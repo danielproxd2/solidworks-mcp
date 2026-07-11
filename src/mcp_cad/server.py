@@ -433,7 +433,7 @@ def insert_component(
     assembly with floating components is wrong even if the iso view
     looks placed correctly. If you can't identify mating entities at
     insert time, call get_active_assembly_info first or ASK the user
-    — don't push a floating component. See ASSEMBLY_DESIGN.md for the
+    — don't push a floating component. See DESIGN_GUIDE.md for the
     full SKELETON → MATE PLAN → INSERT+MATE → VERIFY loop.
 
     Args:
@@ -6233,7 +6233,7 @@ def record_drawing_spec(
     has_missing = bool(spec.missing_dimensions) or any(
         d.status == "missing" for d in spec.dimensions
     )
-    # Section views are gospel for internal dims (PART_DESIGN.md §0.6): if the spec
+    # Section views are gospel for internal dims (DESIGN_GUIDE.md): if the spec
     # carries internal features but no section view was captured, the dashed-line
     # depths are unconfirmed — review before building rather than auto-recommending.
     buildable_internal = [f for f in spec.internal_features if f.status != "missing"]
@@ -6504,7 +6504,7 @@ def run_feature_plan(
     # Internal-feature gate: recorded dashed-line bores/grooves the plan does not
     # model are the dominant silent-loss path — building now ships a part with holes
     # missing. Block until the model adds explicit cut steps (then recompiles), or
-    # consciously overrides. 'ALWAYS model dashed lines' (PART_DESIGN.md §0.6).
+    # consciously overrides. 'ALWAYS model dashed lines' (DESIGN_GUIDE.md).
     # Gated on its OWN flag (not override_low_confidence): interpretation confidence
     # and recorded-but-unbuilt bores are unrelated concerns — forcing one must not
     # silently disable the other.

@@ -1,7 +1,7 @@
 """Assembly-plan helpers for data-driven assembly builds.
 
 The analog of `drawing_ir.py` for assemblies: captures the SKELETON →
-PARTS LIST → MATE PLAN reading (see ASSEMBLY_DESIGN.md) in a structured,
+PARTS LIST → MATE PLAN reading (see DESIGN_GUIDE.md) in a structured,
 auditable form BEFORE any SolidWorks mutation happens. Deliberately local
 and dependency-free — no solidworks import; validation raises ValueError.
 

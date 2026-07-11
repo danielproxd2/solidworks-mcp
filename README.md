@@ -135,15 +135,15 @@ When adding a CAD operation, keep the protocol seam aligned:
 Useful references:
 
 - [docs/TOOLS.md](docs/TOOLS.md) — tool arguments, results, and workflows.
+- [docs/DESIGN_GUIDE.md](docs/DESIGN_GUIDE.md) — part and assembly build/verification workflow.
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — installation, configuration, troubleshooting, updates, and removal.
 - [addin/README.md](addin/README.md) — optional in-process backend.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — component boundaries and runtime flow.
-- [CONTRIBUTING.md](CONTRIBUTING.md) — development and pull-request guidance.
-- [SECURITY.md](SECURITY.md) — private reporting and security boundaries.
-- [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — vendored assets and dependency notices.
+- [CONTRIBUTING.md](.github/CONTRIBUTING.md) — development and pull-request guidance.
+- [SECURITY.md](.github/SECURITY.md) — private reporting and security boundaries.
+- [NOTICE](NOTICE) — trademark and third-party dependency notices.
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). Bundled third-party
-components retain their own licenses — see [`NOTICE`](NOTICE) and
-[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+Licensed under the [Apache License, Version 2.0](LICENSE). Third-party
+components retain their own licenses — see [`NOTICE`](NOTICE).
