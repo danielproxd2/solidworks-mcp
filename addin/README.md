@@ -38,7 +38,11 @@ register.ps1                   Elevated registration helper
 unregister.ps1                 Elevated removal helper
 ```
 
-The diagnostic log is stored at `%LOCALAPPDATA%\MCP_CAD\addin.log`.
+The diagnostic log is stored at `%LOCALAPPDATA%\MCP_CAD\addin.log`. It rotates
+at 5 MB, keeping one previous generation as `addin.log.1`.
+
+The assembly is strong-named with the checked-in `mcp_cad_addin.snk`. The key
+provides assembly identity only; it is not a code-signing or security measure.
 
 ## Requirements
 
