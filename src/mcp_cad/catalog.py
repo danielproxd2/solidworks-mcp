@@ -7,10 +7,9 @@ candidates plus a per-resource pre-filled catalog SEARCH URL. The designer
 downloads the file onto their OWN machine; the geometry-side tools (insert/mate,
 ``list_dimensions``/``modify_dimension``, and the macro lane) take it from there.
 
-Why deep-link and not a headless catalog API: research over the three named
-resources found none offers a self-serve, free-text-search, redistribution-safe,
-PII-clean download API (see the lane doc). Deep-link is the one path that holds
-every product constraint.
+The default adapter uses deep links rather than claiming an official catalog API
+integration. Availability, supported formats, and resource terms can change;
+users must verify each resource before downloading or redistributing content.
 
 Constraint #1: only ABSTRACTED text (type, standard, nominal size, material) is
 ever turned into an outbound query — never the customer's geometry or a
@@ -23,9 +22,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from urllib.parse import quote, quote_plus
 
-# Per-resource facts from the 2026-06-17 research pass + a URL-verification pass
-# (docs/OPEN_RESOURCE_LANE.md). `native_vs_dumb` is the *practical* download
-# character (does an inserted .sldprt carry an editable feature tree). Deep links
+# Resource hints used to construct advisory links. `native_vs_dumb` is a
+# best-effort compatibility hint, not a guarantee about any particular file.
+# Deep links
 # (NOT API endpoints): `search_url` opens a search/landing page;
 # `search_resolves_query` is True only where the query is VERIFIED to pre-fill the
 # site search (else it's a best-effort landing the human searches from). `part_url`
@@ -39,7 +38,7 @@ RESOURCES: dict[str, dict] = {
         "search_resolves_query": True,
         "native_vs_dumb": "mixed",  # native for SW-authored supplier models; else dumb
         "formats": ["sldprt", "sldasm", "step", "iges", "parasolid"],
-        "license_class": "free account · uso en diseño propio; redistribución prohibida (ToU sin verificar)",
+        "license_class": "verify the resource's current terms before use or redistribution",
     },
     "mcmaster": {
         "label": "McMaster-Carr",
@@ -50,7 +49,7 @@ RESOURCES: dict[str, dict] = {
         "part_url": "https://www.mcmaster.com/{pn}/",
         "native_vs_dumb": "dumb",  # inserts as imported solid in practice
         "formats": ["step", "sldprt", "parasolid", "dwg"],
-        "license_class": "descarga de usuario para diseño propio; redistribución restringida (ToU sin verificar)",
+        "license_class": "verify the resource's current terms before use or redistribution",
     },
     "traceparts": {
         "label": "TraceParts",
@@ -60,7 +59,7 @@ RESOURCES: dict[str, dict] = {
         "search_resolves_query": False,
         "native_vs_dumb": "dumb",  # design tree deliberately stripped
         "formats": ["sldprt", "step", "iges", "parasolid", "dwg", "stl"],
-        "license_class": "uso en diseño propio; redistribución prohibida sin permiso; PII por descarga",
+        "license_class": "verify the resource's current terms before use or redistribution",
     },
 }
 
@@ -134,13 +133,13 @@ def _deep_link(resource: str, query: str, part_number: str | None) -> tuple[str,
     info = RESOURCES[resource]
     if part_number and info.get("part_url"):
         url = info["part_url"].format(pn=quote(str(part_number), safe=""))
-        return url, "Enlace directo al número de parte (página del producto, CAD descargable)."
+        return url, "Direct link to the part-number page; verify content and terms manually."
     tmpl = info["search_url"]
     url = tmpl.format(q=quote_plus(query or "")) if "{q}" in tmpl else tmpl
     if info.get("search_resolves_query"):
-        note = "URL de búsqueda del sitio — abre resultados; descarga manual en tu máquina."
+        note = "Site search URL; review and download manually."
     else:
-        note = "Mejor esfuerzo — usa el buscador del sitio (búsqueda por URL no confirmada); descarga manual."
+        note = "Best-effort landing page; use the site's search and review manually."
     return url, note
 
 
@@ -155,7 +154,7 @@ def _recommendation(native_vs_dumb: str, needs_edit: bool) -> str:
 
 
 def _fit(resource: str, spec: dict, needs_edit: bool) -> tuple[int, str]:
-    """Deterministic fit score (0-10) + a short Spanish verdict.
+    """Deterministic fit score (0-10) and a short advisory verdict.
 
     Rewards a named standard match and (when the designer needs to edit dims) a
     resource that can serve editable geometry; penalizes a dumb-only resource for
@@ -166,21 +165,21 @@ def _fit(resource: str, spec: dict, needs_edit: bool) -> tuple[int, str]:
     bits = []
     if spec.get("standard"):
         score += 2
-        bits.append(f"coincide estándar {spec['standard']}")
+        bits.append(f"standard specified: {spec['standard']}")
     else:
-        bits.append("sin estándar fijado")
+        bits.append("no standard specified")
     if needs_edit:
         if nvd == "native":
             score += 2
-            bits.append("parametrico editable")
+            bits.append("expected to be parametrically editable")
         elif nvd == "mixed":
             score += 1
-            bits.append("quizá parametrico; si no, macro")
+            bits.append("editability varies; inspect the downloaded model")
         else:
             score -= 2
-            bits.append("sólido tonto → editar via macro")
+            bits.append("expected imported solid; inspect before editing")
     else:
-        bits.append("sólo insertar (sin editar)")
+        bits.append("insert only; no edits requested")
     score = max(0, min(10, score))
     return score, "; ".join(bits)
 
@@ -214,7 +213,7 @@ def search_candidates(
         cands.append(
             PartCandidate(
                 resource=r,
-                title=f"{info['label']}: {query or '(sin término)'}",
+                title=f"{info['label']}: {query or '(no search term)'}",
                 deep_link=deep_link,
                 native_vs_dumb=info["native_vs_dumb"],
                 license_class=info["license_class"],
@@ -240,10 +239,9 @@ def search_candidates(
         "candidates": [c.to_dict() for c in top],
         "count": len(top),
         "note": (
-            "Modo deep-link: el diseñador descarga el archivo en su máquina; "
-            "luego insertar+matear (place_and_mate), editar cotas si es nativo "
-            "(list_dimensions/modify_dimension) o regenerar parametrico via la "
-            "lane de macros (record_macro_job/run_macro_job). La geometría nunca "
-            "sale del host; nada de terceros entra al repo."
+            "Deep-link mode: review the external resource and download manually. "
+            "Then insert and mate the model, inspect whether dimensions are "
+            "editable, and verify the resource's current terms. This tool does "
+            "not fetch files or perform a live catalog search."
         ),
     }

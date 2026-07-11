@@ -1,158 +1,220 @@
-# DEPLOYMENT.md — Customer install + onboarding
+# Deployment guide
 
-Customer-facing install and configuration guide for MCP_CAD. Aimed at the technical contact at a Mexican autoparts PYME (typically a CAD admin or senior designer) who is bringing MCP_CAD into their shop.
+This guide covers installation and operation of the core MCP_CAD stdio server. It also explains the optional in-process add-in and bundled desktop copilot.
 
-For repository-internal development setup (cloning, running tests, contributing), see [`CLAUDE.md`](../CLAUDE.md). For per-tool reference, see [`docs/TOOLS.md`](TOOLS.md).
+> [!IMPORTANT]
+> SOLIDWORKS is proprietary software and is not distributed with MCP_CAD. Live operation requires a licensed local installation. MCP_CAD is an independent project and is not affiliated with, endorsed by, or sponsored by Dassault Systèmes or SOLIDWORKS.
 
----
+## Choose a backend
 
-## Customer prerequisites
+MCP_CAD selects one backend when the server process starts:
 
-- **Windows 10 / 11.** The MCP server runs locally and uses SolidWorks COM in-process; this is Windows-only.
-- **SolidWorks 2024 or later** installed and licensed on the same workstation.
-- **An Anthropic API key issued by us.** We provision one key per customer with a fixed monthly usage cap. We send the key (and the cap value) to your technical contact when onboarding starts.
-- **Permission from IT** to install Claude Code, a Python toolchain (`uv`), and to clone a Git repository.
+| Backend | Environment | Use case |
+|---|---|---|
+| pywin32 COM | Default | Live operation on the Windows workstation running SOLIDWORKS. |
+| Mock | `MCP_CAD_USE_MOCK=1` | Development and tests without SOLIDWORKS. State is in memory and no CAD document is changed. |
+| C# add-in | `MCP_CAD_USE_ADDIN=1` | Opt-in local named-pipe bridge to an add-in loaded inside SOLIDWORKS. Unported methods fall back to pywin32 COM. |
 
----
+Do not set both backend variables. The mock takes precedence in the current startup logic, which can hide an intended add-in configuration.
 
-## Pricing model (so you know what to expect)
+## Prerequisites
 
-Each customer key has a fixed monthly usage cap, set on the Anthropic Console by us.
+Core server:
 
-- **Within the cap:** included in your subscription. Your designers use Claude Code freely against the cap.
-- **At the cap:** Claude Code requests start failing with quota errors. Contact us — we either raise the cap (if you're growing) or settle the overage at per-token API rates, then unblock.
-- **No surprise bills.** Anthropic enforces the cap; we don't auto-overage you.
+- Python 3.10 or newer.
+- [`uv`](https://docs.astral.sh/uv/).
+- A local MCP client that supports stdio servers.
+- For live use: Windows, a licensed SOLIDWORKS installation, and permission to run local Python processes.
 
-We monitor cap utilization and reach out proactively when you cross 70% of your monthly allowance.
+The repository does not claim compatibility with a particular SOLIDWORKS release. The live backend depends on the COM API exposed by the installed release. Verify the operations you need on a non-production document.
 
----
+Optional components:
 
-## Installation (one-time, per workstation)
+- The C# add-in requires the .NET SDK to build, .NET Framework 4.8 at runtime, and access to the SOLIDWORKS interop assemblies installed on the workstation.
+- The bundled desktop copilot requires the `copilot` dependencies and an Anthropic API key.
 
-### 1. Install Claude Code
+## Install the core server
 
-Download from [claude.ai](https://claude.ai) and install.
+From a terminal:
 
-Configure it with the API key we issued you. On Windows, the easiest path is an environment variable:
-
-```cmd
-setx ANTHROPIC_API_KEY "<the_key_we_sent_you>"
-```
-
-Open a new shell window after `setx` (the variable doesn't appear in the current shell). Verify with:
-
-```cmd
-echo %ANTHROPIC_API_KEY%
-```
-
-### 2. Install MCP_CAD
-
-```cmd
-git clone https://github.com/danielproxd2/MCP_CAD.git
+```bash
+git clone <repository-url> MCP_CAD
 cd MCP_CAD
 uv sync --extra dev
 ```
 
-`uv` is a fast Python package manager — install it from [docs.astral.sh/uv](https://docs.astral.sh/uv/) if you don't have it.
+`uv sync` creates a project environment and installs the package entry points. The `dev` extra adds pytest; omit `--extra dev` on a runtime-only installation.
 
-### 3. Wire MCP_CAD into Claude Code
+## Configure an MCP client
 
-Create `.mcp.json` at the repo root (this file is gitignored — each workstation creates its own):
+The core server is MCP-client and model-provider agnostic. Configure the client to start this command in the repository directory:
+
+```text
+uv run mcp_cad
+```
+
+A common JSON representation is:
 
 ```json
 {
   "mcpServers": {
     "mcp_cad": {
       "command": "uv",
-      "args": ["run", "mcp_cad"]
+      "args": ["run", "mcp_cad"],
+      "cwd": "C:\\path\\to\\MCP_CAD"
     }
   }
 }
 ```
 
-Restart Claude Code. The `mcp_cad__*` tools should appear in the available-tools list.
+Consult the MCP client's documentation for its configuration file location and supported `cwd` or environment syntax. If the client cannot set a working directory, use absolute paths or a small launcher script.
 
-### 4. First-run verification
+No model-provider API key is required by the core MCP server. Configure any provider credential in the MCP client according to that provider's security guidance.
 
-Open SolidWorks. Open Claude Code in the MCP_CAD repo directory. Ask Claude:
+### Mock configuration
 
-> "verify_setup"
+Add `MCP_CAD_USE_MOCK=1` to the MCP server process environment using the syntax supported by the client. From PowerShell, a direct smoke run is:
 
-You should see a green checklist:
+```powershell
+$env:MCP_CAD_USE_MOCK = "1"
+uv run mcp_cad
+```
 
-- ✅ MCP server (running, Python version)
-- ✅ SolidWorks connection (live COM responding)
-- ✅ Active document (the part/assembly you have open)
+The server communicates over standard input/output, so it waits silently when no MCP client sends a request.
 
-If any check is red, see [Troubleshooting](#troubleshooting) below.
+### Default live COM configuration
 
----
+1. Remove `MCP_CAD_USE_MOCK` and `MCP_CAD_USE_ADDIN` from the server environment.
+2. Start SOLIDWORKS.
+3. Open a part or assembly.
+4. Restart the MCP client so it starts a new server process.
 
-## Daily workflow
+The Windows-only `pywin32` dependency is installed automatically by the platform marker in `pyproject.toml`.
 
-1. **Open SolidWorks.** Open or create the part / assembly you'll be working on.
-2. **Open Claude Code** in the MCP_CAD repo directory.
-3. **Talk to Claude in Spanish or English.** It picks the right tools and proposes actions.
-4. **Approve every change** before it commits to your model. MCP_CAD never auto-commits.
+### Optional add-in configuration
 
-Spanish-language vocabulary is supported throughout — `croquis`, `vaciado`, `redondeo`, `chaflán`, `barreno`, `ensamble`, plane names like `Alzado` / `Planta` / `Vista lateral` all work natively. Designers use the words they already know.
+Build and register the add-in as described in [../addin/README.md](../addin/README.md), then set:
 
----
+```powershell
+$env:MCP_CAD_USE_ADDIN = "1"
+uv run mcp_cad
+```
 
-## Privacy and OEM-NDA compliance
+The add-in is additive: implemented operations use the local named pipe, while remaining operations fall back to the out-of-process COM backend.
 
-MCP_CAD is designed for tier-1 OEM supplier-NDA compliance. The architectural commitments:
+## Verify the installation
 
-- **Geometry never leaves your machine.** SolidWorks COM operations stay in-process. `.sldprt` / `.sldasm` / `.slddrw` files are never transmitted to any external service — Anthropic, GitHub, telemetry, error-reporting, anything.
-- **API keys are never logged or transmitted to anyone but Anthropic.** The key lives only in your Claude Code config; MCP_CAD itself doesn't see it.
-- **No telemetry.** We collect zero analytics about your model contents, file names, geometry patterns, or usage. The only thing that leaves your machine is the abstracted text intent that Claude needs to choose tools.
+After the MCP client discovers the server, invoke these tools through the client:
 
-For the full architectural commitment list, see [`CLAUDE.md`](../CLAUDE.md).
+- `list_capabilities` confirms that the tool catalog loaded.
+- `verify_setup` reports the Python process, selected backend, SOLIDWORKS connection, and active document.
 
----
+An active-document warning is non-blocking when no document is open. A failed SOLIDWORKS connection is expected in live mode if SOLIDWORKS is closed or inaccessible.
+
+For the add-in bridge, with SOLIDWORKS open and the add-in enabled, also run:
+
+```powershell
+uv run python tools\addin_ping.py
+```
+
+## Optional bundled copilot
+
+The bundled copilot is separate from the provider-agnostic MCP server. It uses the Anthropic SDK and needs an Anthropic API key.
+
+Install and start it from source:
+
+```powershell
+uv sync --extra copilot --extra dev
+$env:ANTHROPIC_API_KEY = "<your-key>"
+uv run mcp_cad_copilot
+```
+
+Never commit, print, or paste the key into issue reports. Confirm configuration by starting the application and checking its own missing-key error, not by displaying the secret. See [../packaging/README.md](../packaging/README.md) to build a distributable Windows application.
+
+## Configuration reference
+
+Core backend variables:
+
+| Variable | Effect |
+|---|---|
+| `MCP_CAD_USE_MOCK=1` | Select the in-memory mock backend. |
+| `MCP_CAD_USE_ADDIN=1` | Select the add-in bridge with COM fallback. |
+| `MCP_CAD_RECEIPT=0` | Disable the default mutation receipt added by the server. |
+| `MCP_CAD_VERBOSE_METRICS=1` | Include the complete add-in per-tool metrics table in setup diagnostics. |
+| `MCP_CAD_VIEW_MAX_PX` | Override the maximum captured-view dimension. |
+| `MCP_CAD_VIEW_SETTLE_SEC` | Override the delay before a view capture. |
+| `MCP_CAD_MACRO_AUDIT_LOG` | Set the path for best-effort macro audit records. |
+| `MCP_CAD_ENABLE_UNSAFE_MACROS=1` | Explicitly enable arbitrary VBA execution. Disabled by default. |
+
+The optional copilot supports additional `MCP_CAD_COPILOT_*` variables in `src/mcp_cad_copilot/config.py`, including model, effort, host, port, token limit, approval timeout, and session lifetime. Keep the default host (`127.0.0.1`) unless you have assessed the network exposure and added appropriate access controls.
+
+## Operational notes
+
+- Save or back up important CAD documents before running mutating operations.
+- Review requested tool calls and their arguments in the MCP client.
+- Leave `MCP_CAD_ENABLE_UNSAFE_MACROS` unset unless arbitrary VBA execution is
+  intentionally required and the source has been independently reviewed. The
+  macro scanner and approval gates are not a sandbox.
+- Localized default plane names are accepted for compatibility with different SOLIDWORKS UI languages.
+- MCP_CAD runs locally, but the MCP client may send prompts, tool results, images, filenames, or metadata to its configured model provider. Apply the provider and client policies appropriate to your data.
+- Close modal SOLIDWORKS dialogs before diagnosing COM failures.
 
 ## Troubleshooting
 
-### `verify_setup` says "SolidWorks connection — live COM error"
+### The MCP client does not show MCP_CAD tools
 
-The MCP server can't talk to SolidWorks. Most common causes:
-- SolidWorks isn't running yet. Start SW first, then restart Claude Code.
-- SW is starting up (splash screen visible). Wait until you can interact with the UI.
-- A modal dialog is open in SW (open document, save-as, etc.). Close it.
-- Check Windows Event Viewer for COM errors if it persists.
+- Run `uv run mcp_cad` from the repository to catch import or environment errors.
+- Confirm the client's command, arguments, and working directory.
+- Fully restart the MCP client after configuration changes.
+- Confirm that the client supports local stdio MCP servers.
 
-### Tools missing from Claude Code's tool list
+### `verify_setup` reports a live COM error
 
-After installing or upgrading, you may need to fully **quit and relaunch Claude Code** (not just `/clear` the chat) so it spawns a fresh MCP subprocess that picks up the new tools.
+- Confirm the server is running on Windows.
+- Start SOLIDWORKS and wait until its UI is responsive.
+- Open a part or assembly.
+- Close file, save, warning, and property dialogs that may block automation.
+- Remove `MCP_CAD_USE_MOCK` if live operation was intended.
+- Restart the MCP client after changing environment variables.
 
-### Anthropic returns "quota exceeded"
+### `verify_setup` reports mock mode unexpectedly
 
-You've hit your monthly cap. Contact us to raise the cap or settle overage.
+`MCP_CAD_USE_MOCK=1` is still present in the inherited environment or MCP client configuration. Remove it and restart the client.
 
----
+### The add-in does not appear or the bridge does not respond
 
-## Updates
+- Build and register it from an elevated PowerShell as documented in [../addin/README.md](../addin/README.md).
+- In SOLIDWORKS, check **Tools > Add-Ins** for **MCP CAD Bridge**.
+- Inspect `%LOCALAPPDATA%\MCP_CAD\addin.log`.
+- Run `uv run python tools\addin_ping.py`.
+- Confirm that the MCP process has `MCP_CAD_USE_ADDIN=1`.
 
-We release updates periodically. To pull the latest version:
+### The optional copilot reports a missing API key
 
-```cmd
-cd MCP_CAD
-git pull
+Set `ANTHROPIC_API_KEY` in the environment that launches the copilot, then start a new process. Do not display the value while troubleshooting.
+
+## Update
+
+Review upstream changes before updating a workstation used for production CAD work:
+
+```bash
+git pull --ff-only
 uv sync --extra dev
+uv run pytest
 ```
 
-Restart Claude Code after. Run `verify_setup` again to confirm everything still works.
+Restart the MCP client and invoke `verify_setup` after the update. Rebuild the C# add-in or packaged copilot when their source or dependencies change.
 
-We email release notes to your team's contact when a notable feature lands.
+## Uninstall
 
----
+1. Remove the MCP server entry from the MCP client configuration.
+2. If installed, close SOLIDWORKS and unregister the add-in from an elevated PowerShell:
 
-## Support
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File addin\unregister.ps1
+   ```
 
-When something goes wrong:
+3. Delete the cloned repository when no local work needs to be retained.
+4. Remove any environment variables or secrets configured specifically for the optional copilot.
 
-1. Run `verify_setup` and copy the output.
-2. Note the exact command Claude was running when it failed.
-3. Send both to your account contact at our team.
-
-We respond within one business day on Mexico Bajío hours. Critical issues (system down, contract-affecting bug) get same-day attention.
+The project environment is stored under `.venv` in the repository, so removing the clone removes the Python environment created by `uv sync`.

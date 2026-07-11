@@ -1,25 +1,31 @@
 # MACRO_TEMPLATES.md — reusable VBA skeletons for the macro/codegen lane
 
 Read-on-demand (NOT a tool docstring → no always-on context cost). Each template is
-a **skeleton the AI fills** (the `EDIT BLOCK`) before `record_macro_job` → review →
+a **skeleton to fill** (the `EDIT BLOCK`) before `record_macro_job` → review →
 `run_macro_job`. This doc holds the **reusable skeleton only** — never a specific
-drawing's folder, values, or revision (that's per-request fill, not doc content; see
-CLAUDE.md doc discipline). Pair with `docs/TOOLS.md` (the macro-lane tool args) and
-`docs/AUTOMATION_LANE.md` (why the lane exists; it deliberately crosses constraint #2).
+drawing's folder, values, or revision. Pair with `docs/TOOLS.md` for exact tool
+arguments and `docs/AUTOMATION_LANE.md` for design status and risk guidance.
+
+> **Danger:** These templates execute arbitrary VBA with the permissions of the
+> current Windows user. They are optional examples, not a sandboxed extension
+> mechanism. Review the entire filled source and test it only against copied,
+> disposable fixtures before using it on working files.
 
 ## Macro-lane facts that shape EVERY template
 - **No fileset fanout.** `run_macro_job` runs a macro **once** against the active
   session. "At scale" = the VBA **self-iterates a LOCAL folder** via `Dir()` (collect
   the filenames first, then loop — `Dir`'s internal cursor is fragile across other
   calls).
-- **Gate 0 (exfil, HARD, non-overridable):** no `\\`, `//`, `http://`, `https://`,
+- **Gate 0 (selected network strings, hard and non-overridable):** no `\\`, `//`, `http://`, `https://`,
   `ftp://`, `xmlhttp`, `winhttp`, `adodb.stream`, `urlmon`, `urldownloadtofile`
-  anywhere — **including comments**. → LOCAL `C:\` paths only, never UNC `\\server`.
-- **Gate 2 (advisory `risky`):** the standing constraint-#2 note is ALWAYS present →
+  anywhere — including comments. Use local drive paths, not UNC paths. This is a
+  narrow heuristic, not a security boundary: it cannot prove the absence of data
+  exposure, network behavior, destructive operations, obfuscation, or dynamic calls.
+- **Gate 2 (advisory `risky`):** the arbitrary-VBA warning is always present, so
   every run needs `override_warnings=True`. Log via `Debug.Print` (Immediate window),
   **not** VBA file I/O (`Open … As #`) — that only adds hazard-token noise.
-- **Gate 3 (HARD):** any leftover `<required>` blocks the run — the enforcement that
-  the AI actually filled the `EDIT BLOCK`. Never invent a value; leave `<required>`.
+- **Gate 3 (hard):** any leftover `<required>` blocks the run. Never invent a value;
+  leave `<required>` so an incomplete template cannot run.
 - **VBA structure rule:** ALL module-level `Dim`/`Const` MUST come **before** any
   `Sub`/`Function`. A declaration placed after a procedure is a compile error →
   `RunMacro2` returns `ok=False, RunError=0` (the macro never runs). Learned live.
@@ -37,7 +43,7 @@ CLAUDE.md doc discipline). Pair with `docs/TOOLS.md` (the macro-lane tool args) 
 
 ## `drawing_titleblock_stamp`
 
-**What / when.** "Modificar dibujos a escala" — open every `.slddrw` in a local folder,
+**What / when.** Open every `.slddrw` in a local folder,
 stamp a bundle of title-block custom properties, optionally set the sheet scale, save,
 close. Per-file isolation: one bad/locked/read-only drawing logs a failure and the
 batch continues. This is the macro-lane answer to "title blocks at scale"; the stable
@@ -65,9 +71,8 @@ Tier-A property-stamp is a candidate to graduate into a native batch verb later.
 | `SET_SCALE` / `SCALE_NUM` / `SCALE_DEN` | `Const` | `True` / `1#` / `5#` | `False` → scale untouched |
 | `PropNames()` / `PropValues()` | parallel `Array(...)` | the title-block fields + values | empty arrays → no-op; a `<required>` value → Gate 3 block |
 
-> Encoding note: the materialized `.swb` is UTF-8. Property **names** with accents
-> (`Revisión`) are not yet host-verified through that path — use ASCII-safe names
-> (`Revision`) or verify the round-trip first.
+> Encoding note: the materialized `.swb` is UTF-8. Non-ASCII property names are not
+> yet host-verified through that path; verify the round-trip before relying on them.
 
 **Full VBA skeleton** (declaration order matters — all `Dim`/`Const` first):
 ```vba
@@ -90,7 +95,7 @@ Const swReplaceValue As Long = 1
 Const swSaveSilent As Long = 1
 
 Private Function PropNames() As Variant
-    PropNames = Array("<required>")     ' e.g. "Revision","Proveedor","Proyecto"
+    PropNames = Array("<required>")     ' e.g. "Revision","Supplier","Project"
 End Function
 Private Function PropValues() As Variant
     PropValues = Array("<required>")    ' parallel to PropNames
@@ -172,7 +177,7 @@ record_macro_job(
   generated_source=<skeleton with EDIT BLOCK filled, no <required> left>,
   proc_name="main",
   provenance={"source_kind":"template","template_id":"drawing_titleblock_stamp",
-              "generated_by":"claude"},
+              "generated_by":"operator"},
   confidence=8)                                   # >=8 -> go (Gate 1 clear)
 # --- human reviews source_preview (this IS the approval) ---
 run_macro_job(<id>, override_warnings=True)        # Gate 2 ack (always required)
@@ -186,9 +191,10 @@ Gate outcome on a clean fill: 0 no (local paths), 1 no (conf 8), 2 yes (override
    `<required>` (Gate 3 then blocks a half-filled run).
 2. **Self-iterate** a LOCAL folder via `Dir()` (collect names first, then loop);
    per-file `On Error` so one bad file logs a failure and the batch continues.
-3. All module-level `Dim`/`Const` **before** any procedure (else compile error).
+3. Put all module-level `Dim`/`Const` declarations **before** any procedure.
 4. No `\\`, `//`, `http`/`ftp`/stream/download tokens anywhere (incl. comments) →
-   Gate 0 clean. Summary via `Debug.Print`, not file I/O.
+   Gate 0 clean. Remember that passing this heuristic does not make the macro safe.
+   Summary via `Debug.Print`, not file I/O.
 5. Mark every un-probed COM call `' HOST-PROBE BEFORE TRUSTING` and ship it commented;
    probe shapes with a read-only `validation/` script before trusting (this lane has
    no prior art for most drawing/sheet API, and late binding hides marshalling).

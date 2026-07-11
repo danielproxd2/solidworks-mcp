@@ -1,7 +1,7 @@
 [project]
 name = "mcp_cad"
 version = "0.0.1"
-description = "Spanish-language, OEM-NDA-safe, SolidWorks-resident AI copilot for Mexican autoparts PYMEs"
+description = "Local MCP server and optional in-process add-in for controlled SOLIDWORKS automation"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

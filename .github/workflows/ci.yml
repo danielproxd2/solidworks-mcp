@@ -31,12 +31,8 @@ jobs:
         run: uv run python tools/eval_scorecard.py
 
   ruff:
-    name: Ruff (advisory)
+    name: Ruff
     runs-on: ubuntu-latest
-    # Advisory only: this codebase is intentionally unlinted (see README /
-    # CLAUDE.md "minimal-deps by design"). This job surfaces lint signal without
-    # blocking merges. Flip continue-on-error to false once the tree is clean.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Lint

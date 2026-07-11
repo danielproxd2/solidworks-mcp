@@ -262,11 +262,9 @@ def _encode_png(width: int, height: int, rgb_rows: list[bytes]) -> bytes:
 # disk, correct count) without SolidWorks or Pillow.
 _MINIMAL_PNG_BYTES = _encode_png(16, 16, [b"\x3c\x3c\x3c" * 16 for _ in range(16)])
 
-# Cap on the long edge (px) of every capture_views PNG. SW's SaveAs writes
-# the full viewport (often ~1900px wide ≈ ~2.5k vision tokens per view); the
-# Claude API only auto-resizes past 1568px, so uncapped renders pay 2-4x the
-# tokens that verification eyeballing actually needs. MCP_CAD_VIEW_MAX_PX
-# overrides; <= 0 disables the cap entirely.
+# Cap the long edge of each capture_views PNG. SOLIDWORKS SaveAs writes the full
+# viewport, which is larger than most visual-verification workflows require.
+# MCP_CAD_VIEW_MAX_PX overrides this value; <= 0 disables the cap entirely.
 _VIEW_MAX_PX_DEFAULT = 1100
 
 
@@ -282,25 +280,27 @@ def _downscale_png_inplace(path: str, max_px: int) -> None:
     """Cap ``path``'s long edge at ``max_px`` pixels, in place (best-effort).
 
     Uses Pillow (a permissive-licensed dependency for capture-view PNG
-    downscaling). Best-effort by design: an oversized render is still a valid
-    render, so any failure (Pillow missing, malformed PNG) silently keeps the
-    original file.
+    downscaling) with a high-quality, aspect-preserving resize. Best-effort by
+    design: an oversized render is still a valid render, so any failure
+    (Pillow missing, malformed PNG) silently keeps the original file.
     """
     if max_px <= 0:
         return
     try:
         from PIL import Image
 
-        with Image.open(path) as im:
-            long_edge = max(im.width, im.height)
+        with Image.open(path) as image:
+            image.load()
+            long_edge = max(image.width, image.height)
             if long_edge <= max_px:
                 return
             scale = max_px / long_edge
-            new_size = (
-                max(1, round(im.width * scale)),
-                max(1, round(im.height * scale)),
+            size = (
+                max(1, round(image.width * scale)),
+                max(1, round(image.height * scale)),
             )
-            im.resize(new_size).save(path)
+            resized = image.resize(size, Image.Resampling.LANCZOS)
+            resized.save(path, format="PNG", optimize=True)
     except Exception:  # noqa: BLE001 — never fail a capture over image size
         return
 
@@ -2630,9 +2630,10 @@ class MockSolidWorksClient:
         del config_name  # unused in mock
         if not file_path:
             raise ValueError("file_path must not be empty")
-        # Use the filename stem as the instance basename. Parse with ntpath so
-        # Windows-style paths (the live product's native form) split correctly
-        # even when the mock runs on POSIX for non-Windows dev/tests.
+        # Use the filename stem as the instance basename.
+        # Use ntpath so Windows paths keep working when the mock runs on macOS
+        # or Linux. ntpath also accepts forward slashes, so POSIX-style fixture
+        # paths remain supported.
         from ntpath import basename, splitext
 
         stem = splitext(basename(file_path))[0]
@@ -5424,9 +5425,6 @@ class WinComSolidWorksClient:
         model = self._active_part()
         self._ensure_sw_typelib()
 
-        entity_x_m = entity_x_mm * _M_PER_MM
-        entity_y_m = entity_y_mm * _M_PER_MM
-        entity_z_m = entity_z_mm * _M_PER_MM
         text_x_m = (entity_x_mm + text_offset_x_mm) * _M_PER_MM
         text_y_m = (entity_y_mm + text_offset_y_mm) * _M_PER_MM
 
@@ -5611,9 +5609,9 @@ class WinComSolidWorksClient:
                     f"puede no exponer este método vía late binding; "
                     f"considera dibujar el chamfer manualmente como dos "
                     f"líneas acortadas más una línea conectora.",
-                    f"ISketchManager.CreateChamfer failed. Your install may "
-                    f"not expose this via late binding; consider drawing the "
-                    f"chamfer manually.",
+                    "ISketchManager.CreateChamfer failed. Your install may "
+                    "not expose this via late binding; consider drawing the "
+                    "chamfer manually.",
                 )
             ) from e
 
@@ -5703,9 +5701,9 @@ class WinComSolidWorksClient:
                     f"ISketchManager.CreateFillet falló: {e}. Tu instalación "
                     f"puede no exponer este método vía late binding; "
                     f"considera dibujar el redondeo a mano con create_arc.",
-                    f"ISketchManager.CreateFillet failed. Your install may not "
-                    f"expose this via late binding; consider drawing the "
-                    f"fillet manually with create_arc.",
+                    "ISketchManager.CreateFillet failed. Your install may not "
+                    "expose this via late binding; consider drawing the "
+                    "fillet manually with create_arc.",
                 )
             ) from e
 
@@ -5881,7 +5879,7 @@ class WinComSolidWorksClient:
             raise SolidWorksError(
                 _bilingual(
                     f"No se pudo obtener IEquationMgr del documento activo: {e}",
-                    f"Could not access IEquationMgr on the active document.",
+                    "Could not access IEquationMgr on the active document.",
                 )
             ) from e
         if eq_mgr is None:
@@ -6727,13 +6725,10 @@ class WinComSolidWorksClient:
         if not os.path.isfile(path):
             raise SolidWorksError(
                 _bilingual(
-                    f"No existe el archivo {path!r}. Verifica la ruta "
-                    "absoluta (en Spanish-Windows + OneDrive, el "
-                    "Escritorio está en C:\\Users\\<user>\\OneDrive\\"
-                    "Escritorio).",
-                    f"File not found: {path!r}. Check the absolute "
-                    "path (on Spanish-Windows + OneDrive, Desktop is "
-                    "C:\\Users\\<user>\\OneDrive\\Escritorio).",
+                    f"No existe el archivo {path!r}. Verifica la ruta absoluta; "
+                    "las carpetas conocidas pueden estar redirigidas.",
+                    f"File not found: {path!r}. Check the absolute path; known "
+                    "folders may be redirected.",
                 )
             )
         self._connect()
@@ -7899,7 +7894,7 @@ class WinComSolidWorksClient:
             raise SolidWorksError(f"InsertRefPlane failed: {e}") from e
         if new_plane is None:
             raise SolidWorksError(
-                f"InsertRefPlane returned None. Common causes: "
+                "InsertRefPlane returned None. Common causes: "
                 "(1) the source reference wasn't successfully selected; "
                 "(2) the offset value got mangled in marshaling — try "
                 "a positive offset and reposition the model if you hit "
@@ -7954,7 +7949,6 @@ class WinComSolidWorksClient:
             )
         model = self._active_part()
         self._ensure_sw_typelib()
-        ext = model.Extension
         try:
             model.ClearSelection2(True)
         except Exception:
@@ -8003,7 +7997,7 @@ class WinComSolidWorksClient:
             raise SolidWorksError(f"InsertAxis2 failed: {e}") from e
         if not ok:
             raise SolidWorksError(
-                f"InsertAxis2 returned False. Likely causes: "
+                "InsertAxis2 returned False. Likely causes: "
                 "(1) the selected references aren't a valid axis-defining "
                 "combination — for the 2-plane path, the planes must not be "
                 "parallel; (2) the single-object path is blocked by face/"
@@ -9132,8 +9126,6 @@ class WinComSolidWorksClient:
                     sketch_mgr.InsertSketch(True)
                 except Exception:
                     pass
-
-        ext = model.Extension
 
         # Pre-select reference geometry (Mark=32) for reference end conditions.
         # All three reference types (SOLIDBODY / refplane / FACE) go through
@@ -11122,8 +11114,12 @@ class WinComSolidWorksClient:
                 if box is None or len(box) < 6:
                     continue
                 boxed += 1
-                x_min = min(x_min, box[0]); y_min = min(y_min, box[1]); z_min = min(z_min, box[2])
-                x_max = max(x_max, box[3]); y_max = max(y_max, box[4]); z_max = max(z_max, box[5])
+                x_min = min(x_min, box[0])
+                y_min = min(y_min, box[1])
+                z_min = min(z_min, box[2])
+                x_max = max(x_max, box[3])
+                y_max = max(y_max, box[4])
+                z_max = max(z_max, box[5])
             if body_count == 0:
                 raise SolidWorksError(
                     _bilingual(
@@ -12333,8 +12329,12 @@ class WinComSolidWorksClient:
                 box = None
             if box is not None:
                 face_boxes.append((f, box))
-                x_min = min(x_min, box[0]); y_min = min(y_min, box[1]); z_min = min(z_min, box[2])
-                x_max = max(x_max, box[3]); y_max = max(y_max, box[4]); z_max = max(z_max, box[5])
+                x_min = min(x_min, box[0])
+                y_min = min(y_min, box[1])
+                z_min = min(z_min, box[2])
+                x_max = max(x_max, box[3])
+                y_max = max(y_max, box[4])
+                z_max = max(z_max, box[5])
             try:
                 n = f.Normal
                 if callable(n):

@@ -41,24 +41,14 @@ namespace McpCad.Addin.Ipc
             _dispatcher = dispatcher;
         }
 
-        /// <summary>Create the pipe stream with a current-user-only ACL
-        /// (defense-in-depth, see CurrentUserOnlySecurity). An ACL problem must
-        /// NEVER disable the bridge, so fall back to the default pipe security if
-        /// the secured construction throws.</summary>
+        /// <summary>Create the pipe stream with a current-user-only ACL.
+        /// Security configuration is fail-closed: if the ACL cannot be applied,
+        /// the bridge is not created with broader default permissions.</summary>
         private NamedPipeServerStream CreateServerStream()
         {
-            try
-            {
-                return new NamedPipeServerStream(
-                    _pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
-                    PipeOptions.None, 0, 0, CurrentUserOnlySecurity());
-            }
-            catch (Exception ex)
-            {
-                Log.Write("pipe ACL fallback (default security): " + ex.Message);
-                return new NamedPipeServerStream(
-                    _pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.None);
-            }
+            return new NamedPipeServerStream(
+                _pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                PipeOptions.None, 0, 0, CurrentUserOnlySecurity());
         }
 
         /// <summary>Pipe ACL granting full control to the current user's SID only

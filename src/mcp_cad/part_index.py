@@ -159,7 +159,7 @@ class PartIndex:
             " ".join((filename, snapshot.get("part_name") or "", notes))
         )
         with self._connect() as con:
-            cur = con.execute(
+            con.execute(
                 """
                 INSERT INTO parts (path, filename, mtime, size_bytes, part_name,
                     bbox_x_mm, bbox_y_mm, bbox_z_mm, mass_g, volume_mm3,

@@ -64,21 +64,17 @@ from mcp_cad.solidworks import (
 
 
 _CATALOG_HEADER_ES = (
-    "MCP_CAD: copiloto AI residente en SolidWorks para PYMEs autopartistas "
-    "mexicanas. Las herramientas exponen operaciones determinísticas — "
-    "extrudir, mate, configurar, croquizar — y el agente decide cuál llamar. "
-    "La superficie es intencionalmente acotada: NO inventa geometría "
-    "arbitraria; solo orquesta las herramientas listadas. Cada cambio del "
-    "modelo requiere aprobación humana antes de aplicarse."
+    "MCP_CAD: servidor MCP local para automatización controlada de SOLIDWORKS. "
+    "Las herramientas exponen operaciones explícitas y determinísticas para "
+    "piezas, ensambles y dibujos. Los cambios del modelo deben revisarse y "
+    "aprobarse antes de aplicarse."
 )
 
 _CATALOG_HEADER_EN = (
-    "MCP_CAD: SolidWorks-resident AI copilot for Mexican autoparts PYMEs. "
-    "Tools expose deterministic operations — extrude, mate, configure, sketch "
-    "— and the agent decides which to call. The surface is deliberately "
-    "constrained: it does NOT invent arbitrary geometry, only orchestrates "
-    "the listed tools. Every model change requires human approval before "
-    "being applied."
+    "MCP_CAD: a local MCP server for controlled SOLIDWORKS automation. Tools "
+    "expose explicit, deterministic operations for parts, assemblies, and "
+    "drawings. Model-changing operations should be reviewed and approved before "
+    "they are applied."
 )
 
 
@@ -1360,26 +1356,18 @@ def save_as(path: str) -> dict:
         these — use save_active_document on a subsequent save if you
         need the bitmasks).
 
-    Common autoparts use: scripted runs that build a part from scratch,
-    save it to a customer-controlled directory, and hand off the path
-    to a downstream step.
+    Common use: scripted runs that build or update a document, save it to
+    a user-controlled directory, and hand the resulting path to a downstream
+    step.
 
     Caveats:
       - The parent directory must exist; save_as does NOT mkdir.
-      - En Windows en español con OneDrive (la configuración típica del
-        cliente PYME), el escritorio del usuario es
-        ``C:\\Users\\<user>\\OneDrive\\Escritorio``, NO
-        ``C:\\Users\\<user>\\Desktop`` (esa ruta no existe). Si el
-        usuario dice "guárdalo en el escritorio" sin path explícito,
-        prueba primero la ruta de OneDrive\\Escritorio.
-        [en: On Spanish-Windows + OneDrive — the typical PYME setup —
-        the user's Desktop is ``C:\\Users\\<user>\\OneDrive\\Escritorio``,
-        not ``C:\\Users\\<user>\\Desktop`` (which doesn't exist). When
-        the user says "save it to the Desktop" without an explicit path,
-        try the OneDrive\\Escritorio path first.]
+      - Resolve special folders through Windows or an explicit user-provided
+        path. Desktop and Documents locations may be redirected by OneDrive or
+        organization policy; do not guess a hard-coded location.
 
     Example — save a fresh part:
-        save_as(r"C:\\Users\\<user>\\OneDrive\\Escritorio\\bracket_v1.SLDPRT")
+        save_as(r"C:\\CAD\\output\\bracket_v1.SLDPRT")
     """
     return client.save_as(path)
 
@@ -1420,8 +1408,7 @@ def open_document(path: str) -> dict:
 
     Raises:
         - ValueError si path está vacío.
-        - SolidWorksError si el archivo no existe en disco (mensaje
-          incluye la pista del Escritorio de Spanish-Windows + OneDrive).
+        - SolidWorksError si el archivo no existe en disco.
         - SolidWorksError si la extensión no es .SLDPRT/.SLDASM/.SLDDRW.
         - SolidWorksError si SW devuelve None (archivo corrupto, versión
           más nueva que la instalación, mismatch tipo↔extensión).
@@ -1434,13 +1421,11 @@ def open_document(path: str) -> dict:
       - Si ya hay un documento con el mismo nombre abierto en SW, SW
         activa el existente en vez de re-abrir. Comportamiento default
         de SW — no lo sobreescribimos.
-      - En Windows en español con OneDrive, el escritorio del cliente es
-        ``C:\\Users\\<user>\\OneDrive\\Escritorio``, NO ``C:\\Users\\<user>\\Desktop``.
-        Si el usuario dice "abre la pieza del escritorio" sin path,
-        usa la ruta de OneDrive\\Escritorio.
+      - Desktop and Documents locations may be redirected. Use an explicit
+        absolute path instead of assuming a profile-folder layout.
 
     Example — abrir una pieza guardada y verificar:
-        open_document(r"C:\\Users\\<user>\\OneDrive\\Escritorio\\bracket.SLDPRT")
+        open_document(r"C:\\CAD\\input\\bracket.SLDPRT")
         get_active_part_info()   # name + saved feature tree
     (Para refrescar tras una edición externa:
      close_active_document(force=True) → open_document(...).)
@@ -1481,7 +1466,7 @@ def close_active_document(force: bool = False) -> dict:
         - SolidWorksError if the document was dirty and force=False.
 
     Example — canonical iterative-rebuild flow:
-        save_as(r"C:\\Users\\<user>\\OneDrive\\Escritorio\\flecha.SLDPRT")
+        save_as(r"C:\\CAD\\output\\shaft.SLDPRT")
         close_active_document()        # default: errors if unsaved
         new_part()                      # fresh blank
         # ... rebuild geometry ...
@@ -3321,15 +3306,13 @@ def capture_views(
     with_dims: bool = False,
     section: dict | None = None,
 ) -> list:
-    """Capturar vistas — render the active part OR assembly to PNG
-    screenshots so you can SEE the model and verify geometry. Read-only.
+    """Render the active part or assembly to PNG for visual verification.
 
-    ADVERTENCIA (privacidad): las capturas se ENVÍAN a la API de Claude.
-    Un screenshot puede mostrar logos, números de parte OEM o
-    geometría confidencial. Decisión de piloto: el cliente usa su
-    propia API key y firma el flujo de datos. Usa esta herramienta
-    consciente de eso. [en: screenshots are SENT to the Claude API;
-    pixels are NOT redacted.]
+    Privacy warning: the connected MCP client decides where returned image
+    content is sent. A hosted model provider may receive these screenshots.
+    Pixels are not redacted and may contain confidential geometry, logos, file
+    names, or part numbers. Review the client's data policy before using this
+    tool with sensitive models.
 
     Cadence — render at CHECKPOINTS and at the END of a build, not after
     every feature: each call is one image per view (heavy tokens). Between
@@ -3354,8 +3337,8 @@ def capture_views(
             show an occluded internal cut; for a purely internal feature an
             iso render proves nothing — also confirm it via list_faces.
 
-    Returns a list: one inline image per requested view (Claude sees
-    them directly), followed by a summary dict with the resolved
+    Returns a list: one inline image per requested view, followed by a summary
+    dict with the resolved
     `views`, the local PNG `paths`, `with_dims`, and a privacy `note`.
 
     Caveat: requires a part open in SolidWorks. Image bytes are NOT
@@ -3369,7 +3352,7 @@ def capture_views(
         get_bounding_box()                       # confirm extents
     """
     paths = client.capture_views(views=views, with_dims=with_dims, section=section)
-    # Token economy: cap each PNG's long edge before it ships to the API —
+    # Keep image payloads compact before returning them to the MCP client —
     # both backends (COM SaveAs and the in-process add-in) save the full SW
     # viewport, far more pixels than the verification eyeball needs.
     for _p in paths:
@@ -3384,9 +3367,8 @@ def capture_views(
         "with_dims": bool(with_dims),
         "section": section,
         "note": (
-            "ADVERTENCIA: las capturas se envían a la API de Claude; "
-            "los píxeles NO se redactan. [en: screenshots are sent to "
-            "the Claude API; pixels are NOT redacted.]"
+            "The connected MCP client controls image data flow. A hosted model "
+            "provider may receive these screenshots; pixels are not redacted."
         ),
         "todo_with_dims": "dimension overlay not implemented in v1",
     }
@@ -5584,8 +5566,6 @@ def add_end_keyway(
     bbox = client.get_bounding_box()
     x_min = bbox["min_mm"][0]
     x_max = bbox["max_mm"][0]
-    shaft_length = x_max - x_min
-
     if end == "start":
         keyway_start_x = x_min + axial_offset_from_end_mm
         keyway_end_x = keyway_start_x + keyway_length_mm
@@ -5719,34 +5699,29 @@ def _generate_catalog() -> dict:
 def _format_instructions(catalog: dict) -> str:
     """Format the MCP `initialize` preamble (sent once per session).
 
-    Spanish header + sharp directives (reuse-first, edit-first, vocabulary,
-    automation-first focus). Tool inventory is fetched on demand via
+    The concise, provider-neutral preamble emphasizes reuse, targeted edits,
+    approval, and final verification. The inventory is available on demand via
     `list_capabilities()`.
     """
-    lines = [catalog["header_es"], ""]
+    lines = [catalog["header_en"], ""]
     lines.append(
-        "Pieza NUEVA solicitada -> primero '¿ya hicimos algo así?': si hay "
-        "carpeta indexada (o el usuario puede nombrarla), `query_part_library` "
-        "antes de modelar. Un near-match se convierte en variante — "
-        "`build_variant_family` para familias por configuración, o la misma "
-        "llamada `build_*_profile` con otro dict `variables` (las coordenadas "
-        "aceptan expresiones como \"A-29\") — en vez de remodelar de cero."
+        "For a new part, check an available indexed library with "
+        "`query_part_library` before modeling from scratch. Prefer a variant or "
+        "configuration of a close match when that preserves the user's intent."
     )
     lines.append(
-        "EDITAR pieza existente ('hazlo 5mm más largo', 'cambia el barreno a "
-        "Ø8') -> `list_dimensions` primero; cruza el VALOR hablado con las "
-        "cotas listadas; luego `modify_dimension` con owner/name verbatim. "
-        "No reconstruyas lo que una cota puede mover."
+        "For an edit to an existing part, call `list_dimensions` first and use "
+        "`modify_dimension` with the returned owner and dimension name when a "
+        "driving dimension represents the requested change."
     )
     lines.append(
-        "Término informal en español/spanglish ('rin', 'buje', "
-        "'soporte', 'brida', etc.) en una solicitud VERBAL -> llama "
-        "`clarify_autoparts_intent` para fijar el arquetipo antes de modelar."
+        "Treat every model-changing call as approval-gated. Explain the intended "
+        "change briefly, preserve at-most-once behavior after a lost response, "
+        "and never retry a mutation blindly."
     )
     lines.append(
-        "Foco del producto: AUTOMATIZACIÓN de tareas + reúso (ensambles, "
-        "variantes, biblioteca). Generar piezas complejas desde cero (prompt "
-        "o dibujo/PDF) es ruta LEGACY y NO es el foco — reúsa o edita primero."
+        "Verify completed work using live readback and `verify_build_report`; do "
+        "not treat a success string alone as proof that SOLIDWORKS changed."
     )
     return "\n".join(lines)
 
@@ -7398,10 +7373,9 @@ def run_batch_job(
 
 
 # --- Macro / codegen lane: record→review→run AI-authored VBA -----------------
-# The FOURTH spine instance. DELIBERATELY crosses constraint #2 (AI authors
-# arbitrary VBA, executed via RunMacro2) for task breadth — founder-approved
-# (memory batch-lane-shipped-macro-deferred). Rails kept: record→review of the
-# source, an on-host audit log, a temp .swb deleted after the run.
+# This optional lane executes arbitrary VBA via RunMacro2. Execution is disabled
+# by default and requires MCP_CAD_ENABLE_UNSAFE_MACROS=1 in addition to the
+# record/review flow and per-run warning override.
 
 
 def _append_macro_audit(plan) -> str:
@@ -7496,7 +7470,14 @@ def run_macro_job(
     override_low_confidence: bool = False,
     override_warnings: bool = False,
 ) -> dict:
-    """Ejecuta un MacroJob registrado: materializa la fuente en un .swb temporal
+    """Execute a recorded MacroJob by materializing VBA to a temporary .swb.
+
+    Disabled by default. Set MCP_CAD_ENABLE_UNSAFE_MACROS=1 before starting the
+    server to opt in. This is arbitrary code execution; heuristic token scans,
+    source review, warning overrides, audit logging, and temporary-file cleanup
+    do not sandbox the macro or prove that it is safe.
+
+    Ejecuta un MacroJob registrado: materializa la fuente en un .swb temporal
     EN EL HOST, lo corre vía RunMacro2 (UserControl=False), reconstruye y borra
     el temporal. Ejecuta VBA arbitraria (cruza la restricción #2). ESTA llamada
     (aprobada en el cliente MCP) es la aprobación humana.
@@ -7518,6 +7499,13 @@ def run_macro_job(
     temp; network-egress is a hard non-overridable block (constraint #1); source
     appended to the on-host audit log.]
     """
+    if os.environ.get("MCP_CAD_ENABLE_UNSAFE_MACROS", "").strip() != "1":
+        raise SolidWorksError(
+            "Arbitrary VBA execution is disabled by default. Set "
+            "MCP_CAD_ENABLE_UNSAFE_MACROS=1 before starting the server only if "
+            "you accept the risk and have reviewed the source."
+        )
+
     stored = next(
         (p for p in _MACRO_JOB_REGISTRY
          if p.get("macro_job_id") == macro_job_id),
@@ -7531,8 +7519,8 @@ def run_macro_job(
             "record_macro_job first."))
     plan = _rehydrate_macro_job(stored)
 
-    # Gate 0 — geometry-EXFIL: constraint #1 is NOT founder-waived (unlike the #2
-    # crossing this lane makes). A macro that can send data off-host (HTTP /
+    # Gate 0 — selected network-egress indicators. A macro that can send data
+    # off-host (HTTP /
     # stream / download / UNC) NEVER runs, regardless of any override.
     if plan.exfil_signals:
         raise SolidWorksError(_bilingual(

@@ -103,7 +103,6 @@ class _PipeClient:
         # add-in may still be starting up. winerror 2 = pipe doesn't exist yet
         # (recreation gap / not up); 231 = all instances busy.
         deadline = time.monotonic() + (self._connect_timeout_ms / 1000.0)
-        last: Exception | None = None
         while True:
             try:
                 try:
@@ -131,7 +130,6 @@ class _PipeClient:
                 self.generation += 1
                 return
             except pywintypes.error as exc:
-                last = exc
                 if exc.winerror in (2, 231) and time.monotonic() < deadline:
                     time.sleep(0.05)
                     continue

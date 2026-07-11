@@ -1,175 +1,130 @@
-# OPEN_RESOURCE_LANE.md — open-resource part search & reuse (proposal)
+# External CAD catalog integration design
 
-> **Status:** v1 deep-link slice SHIPPED. This is the "standard-part catalog" lane
-> that `AUTOMATION_LANE.md` §8 explicitly deferred ("no external catalog fetch in
-> this lane — that's a separate proposal"). Scoped 2026-06-17 off a web-research
-> pass over the three named catalogs (3D ContentCentral, McMaster-Carr,
-> TraceParts), then built: the new advisory tool **`search_part_catalog`** (folds
-> search + judge) + the pure `catalog.py` adapter, deep-link mode, 11 tests green.
-> Integrate / edit / replicate are **reuse recipes** over tools that already ship
-> (no new surface). API mode (customer-keyed) is deferred behind the §4 founder
-> decisions. Read before extending the lane.
+> **Status:** The deep-link advisory slice is implemented through
+> `search_part_catalog` and the dependency-free `catalog.py` adapter. The tool
+> returns candidate metadata and catalog search URLs; it does not download files
+> or call a catalog API. Integration, inspection, editing, and assembly placement
+> reuse existing MCP tools.
 
-The copilot finds an existing standard part from an online CAD resource, judges
-its fit, brings it onto the customer's machine, inserts + mates it into the
-active ensamble, edits its dimensions when the part is native-parametric, and —
-when it can't be edited or inserted cleanly — regenerates a parametric
-equivalent via the (founder-approved) macro lane. Reuse-first, edit-first: this
-is the "¿ya hicimos / ya existe algo así?" instinct extended past the local
-library to the open catalogs.
+## 1. Scope
 
----
+This workflow helps a user locate a standard part in an external CAD catalog, then
+work with a file the user has downloaded locally. It separates four concerns:
 
-## 1. The hard scoping finding (why the obvious design is wrong)
+1. resolve a structured part specification into one generated resource entry per
+   configured catalog;
+2. present a deep link and metadata for human review;
+3. inspect the locally downloaded file;
+4. insert, mate, index, or modify it using existing tools.
 
-The naive design — "call a catalog search API, download the best hit headlessly,
-insert it" — **is not buildable cleanly against any of the three resources.**
-Research verdicts (full sources in the run journal):
+The default implementation is advisory. `search_part_catalog` produces URLs and
+heuristic fields from structured generic parameters and does not access SOLIDWORKS
+geometry, query a live catalog, or perform a network request itself. Its entries are
+not live search results and do not prove that a matching part exists.
 
-| Resource | Programmatic search+download? | License / blockers | Native `.sldprt`? |
-|---|---|---|---|
-| **3D ContentCentral** (Dassault) | ❌ No consumer API. Only a *supplier-publishing* API. Web UI is login-walled. | ToU text unreadable; redistribution almost certainly prohibited. | Mixed — native only for SW-authored supplier models; otherwise dumb. |
-| **McMaster-Carr** | ⚠️ API is **part-number lookup only** (no free-text search), behind an **approved-customer TLS cert** (no self-serve). | ToU text unreadable → legal review mandatory; community treats downloads as own-use-only. | Practically **dumb solid** (features lost on insert). |
-| **TraceParts** | ⚠️ Real v2 REST API, but **partner-keyed** (days to provision, commercial), **redistribution prohibited** without written consent, and **mandatory per-download PII** (name/email/company/country → TraceParts). No confirmed free-text search endpoint. | Partner agreement + PII disclosure required. | **Dumb solid** — design tree deliberately stripped. |
+## 2. Implemented and reused capabilities
 
-Three conclusions that reshape the build:
-
-1. **No headless catalog download as a default.** Scraping the authenticated UIs
-   violates ToS/robots and the on-prem trust model — a hard no. The only
-   constraint-clean, zero-negotiation path is **deep-link "launch & guide":** the
-   copilot resolves the intent to a standard-part identity + a pre-filled catalog
-   search URL, the **human** downloads onto their own machine, and the copilot
-   integrates the *local* file. The customer fetches their own geometry for their
-   own design — we never relay or redistribute it (sidesteps every redistribution
-   clause and keeps constraint #1 intact).
-2. **Catalog `.sldprt` is dumb in practice.** McMaster/TraceParts SLDPRTs insert as
-   imported solids with no editable feature tree. So "edit dimensions if native"
-   is the *lucky* case; the **macro-replicate lane is the workhorse** for any
-   dimensional customization — not a rare fallback.
-3. **Search & judge are advisory, non-geometry tools.** They touch no SolidWorks
-   geometry — they resolve text intent, build URLs, and (optionally) HTTP-call a
-   customer-keyed catalog. Per `CLAUDE.md`, advisory/non-geometry tools
-   (`clarify_autoparts_intent`, `list_capabilities`…) **live only in `server.py`
-   and skip the Protocol/mock/COM legs.** So search/judge do **not** go on the
-   `SolidWorksClient` Protocol.
-
----
-
-## 2. The five capabilities → what's actually new
-
-The goal lists five capabilities "each one tool (Protocol → mock → COM)." Mapped
-against the repo, **three already exist** and only the first is genuinely new
-surface:
-
-| # | Capability | Build status |
-|---|---|---|
-| 1 | **Search** open resources from abstracted text intent → ranked candidates + metadata | **NEW** — advisory tool + a `catalog.py` adapter (no Protocol/COM). |
-| 2 | **Judge fit** (spec match? standard? parametric vs dumb? license?) | **NEW**, but folds into the search output (one verdict per candidate). |
-| 3 | **Integrate** (insert + mate into the active ensamble) | **REUSE** `open_document`/`insert_component` + `place_and_mate`/`stack_components`. |
-| 4 | **Edit feature map** (native → `list_dimensions` → `modify_dimension`) | **REUSE** `list_dimensions`/`modify_dimension`. |
-| 5 | **Replicate via macro** when not insertable/editable | **REUSE** `record_macro_job`/`run_macro_job`. |
-
-Net new always-on tool surface: **one advisory tool** (`search_part_catalog`,
-folding search + judge) plus, if needed, one thin classifier (`assess_sourced_part`,
-reusing existing reads). That keeps the always-on tool-description budget
-(`tests/test_context_budget.py`) essentially flat — the same discipline
-`AUTOMATION_LANE.md` used to fold five tiers behind one record/run pair.
-
----
-
-## 3. The four scope questions, answered
-
-**(a) Which resource + API vs scrape.**
-Primary = **deep-link / "launch & guide", resource-agnostic** (works for all
-three, needs no key, no legal negotiation, no PII). Optional **API mode** is
-**per-resource and customer-keyed**: a customer who already holds a TraceParts
-partner key or a McMaster approved-customer cert may opt in via customer-controlled
-config; we ship the adapter, the customer supplies the credential and accepts that
-resource's obligations. **Never scrape.**
-
-**(b) Shippable licenses.**
-The frame is **"we never redistribute; the customer fetches for their own design."**
-End-user download for own use is permitted by all three; redistribution by us is
-prohibited by all three — so we don't redistribute. **No third-party geometry is
-committed to the repo or bundled in the exe** (`.sldprt`/`.step`/… already
-gitignored; tests use synthetic fixtures). API mode for McMaster/3DCC is gated on
-a **human legal review of the actual ToU** (their terms text was unreadable in
-research) and, for TraceParts, a written partner agreement + a per-download PII
-disclosure.
-
-**(c) Where downloads land.**
-Three-stage **inbox → library → assembly.** The human's download lands in a
-customer-configured **inbox** folder; the copilot indexes it into the **part
-library** via `build_part_index` (so the *next* request for the same part is a
-`query_part_library` reuse hit, closing the reuse-first loop); insertion into the
-active **assembly** happens only on approval.
-
-**(d) Insert-vs-macro policy (decision tree).**
-```
-downloaded part on host
-├─ native parametric .sldprt? (feature tree + editable dims present)
-│    └─ YES → insert + mate; edits via list_dimensions → modify_dimension
-├─ dumb solid (imported .sldprt / STEP / Parasolid)?
-│    ├─ needs only placement / interference / reference → insert + mate as-is
-│    └─ needs dimensional change → OFFER macro-replicate (regenerate parametric eq.)
-└─ not insertable (format/license blocked, or no acceptable candidate)
-     └─ macro-replicate from the abstracted spec (record_macro_job → run_macro_job)
-```
-Classification (native vs dumb) reuses existing reads: open the file, check for an
-editable feature tree / non-empty `list_dimensions`.
-
----
-
-## 4. Constraint compliance & tradeoffs to surface
-
-| Constraint | How the lane holds it |
+| Capability | Implementation |
 |---|---|
-| **#1 Geometry on host** | Search transmits **only abstracted text** — standard name, nominal size, thread spec, type — **never** the customer's geometry or the active file's proprietary dims. Downloaded geometry is inbound, customer-fetched, stays local. Nothing third-party committed/bundled. **Guardrail:** the search tool takes *structured generic params*, not a geometry dump. |
-| **#2 Constrained surface** | Search/judge are deterministic intent-resolution; no arbitrary API. Macro-replicate uses the existing founder-approved macro lane (which already, deliberately, crosses #2). |
-| **#3 Human-in-the-loop** | Candidate selection + deep-link download is a human act; insertion and macro runs keep their existing approval gates. |
-| **#4 Credentials sacred** | Any resource API key lives in customer-controlled config, never logged/telemetered/committed. |
-| **#5 No telemetry** | Default deep-link mode sends no PII from us. **Tradeoff to surface:** TraceParts API mode *forces* per-download PII to TraceParts — opt-in only, with a customer-visible disclosure. |
+| Candidate search and fit hints | `search_part_catalog` + `catalog.py` |
+| Catalog download | User follows the returned deep link; not automated |
+| Local inspection | Existing document, feature, and dimension reads |
+| Assembly integration | `insert_component`, `place_and_mate`, `stack_components` |
+| Native feature editing | `list_dimensions`, `modify_dimension` |
+| Local reuse index | `build_part_index`, `query_part_library` |
+| Parametric recreation | Optional `record_macro_job` / `run_macro_job`; arbitrary VBA risks apply |
 
-**Decisions for the founder (don't guess these):**
-- API mode for McMaster/3DCC needs a **human legal review** of their ToU before we
-  ship it — deep-link mode does not. OK to ship deep-link-only first?
-- TraceParts API mode requires a **partner agreement + PII disclosure**. Pursue, or
-  leave TraceParts as deep-link-only?
-- Confirm the **folded shape** (1 advisory tool + reuse) over "5 new tools" — it's
-  the budget-correct shape but differs from the goal's literal framing.
+`search_part_catalog` is an advisory server tool rather than a
+`SolidWorksClient` protocol method because it does not operate on a SOLIDWORKS
+document.
 
----
+## 3. Deep-link workflow
 
-## 5. Build sequence (one tool end-to-end)
+```text
+structured standard-part request
+  -> search_part_catalog
+  -> ranked metadata + catalog deep links
+  -> user reviews third-party source and downloads a file
+  -> inspect local file
+  -> index, insert, mate, or edit with existing tools
+```
 
-1. **`catalog.py`** — dependency-free adapter: intent → standard-part identity +
-   ranked candidates (offline knowledge: DIN/ISO/SAE part identities + nominal
-   dims) + per-resource deep-link URL builder + a pluggable API-client seam
-   (customer-keyed, off by default). Unit-tested with **no** network, no SW import
-   (mirror `batch_ir.py` discipline).
-2. **`search_part_catalog`** advisory tool in `server.py` (folds search + judge):
-   `(spec, resources, top_n, needs_edit)` → ranked candidates, each
-   `{resource, title, standard, part_number, nominal, formats, native_vs_dumb,
-   license_class, deep_link, deep_link_note, fit_verdict, fit_score,
-   recommendation}`. Outbound = abstracted text only (the tool itself makes no
-   network call — it returns URL strings; egress happens only when the human
-   clicks the deep-link).
-3. **`assess_sourced_part(path)`** (advisory) — classify a downloaded file
-   native-vs-dumb by reusing open + `list_dimensions`/feature reads; emit the
-   insert-vs-macro recommendation. (Or fold into the integrate recipe.)
-4. **Integrate / edit / replicate are recipes, not new tools** — document the
-   reuse of `insert_component`+`place_and_mate`/`stack_components`,
-   `list_dimensions`+`modify_dimension`, and `record_macro_job`+`run_macro_job`.
-5. **Library landing** reuses `build_part_index` on the inbox folder so the second
-   fetch is a `query_part_library` hit.
+Downloaded CAD files vary. A native `.sldprt` may contain editable dimensions and
+features, while an imported or translated file may expose only a solid body. The
+format alone does not prove editability. Open the file and inspect its feature tree
+and dimensions before choosing an editing workflow.
 
-## 6. v1 "done" looks like
+Suggested decision path:
 
-A junior says *"necesito una tuerca M8 DIN 934 en acero inoxidable para este
-ensamble."* The copilot returns 2–3 ranked candidates with the standard, nominal
-dims, format, license note, and a deep link; flags that the catalog `.sldprt` will
-be a dumb solid. The designer downloads it; the copilot indexes it into the
-library, inserts and mates it into the active ensamble, and — because the designer
-then asks to bump it to M10 — offers to regenerate a parametric equivalent via the
-macro lane. No customer geometry left the machine; no third-party file entered the
-repo; every catalog query carried only abstracted text.
+```text
+local downloaded file
+├─ editable native features and dimensions available
+│  └─ insert and mate; use list_dimensions -> modify_dimension when needed
+├─ imported or non-parametric solid
+│  ├─ placement/reference use only -> insert and mate as-is
+│  └─ dimensional change required -> remodel with deterministic tools, or consider
+│     reviewed VBA only when its risk is acceptable
+└─ unsupported or unsuitable file
+   └─ choose another candidate or create a new local model
+```
+
+## 4. Third-party terms and data handling
+
+Catalog availability, authentication requirements, permitted uses, download terms,
+and data collection can change independently of this project. This repository does
+not make a legal conclusion about any catalog or downloaded model.
+
+Before adding automated API access or distributing third-party geometry:
+
+- review the current terms and developer documentation for the specific catalog;
+- confirm that the intended search, download, storage, modification, and
+  redistribution behavior is permitted;
+- identify credentials and account requirements;
+- identify data sent to the provider, including any required user or organization
+  fields;
+- document consent and configuration behavior;
+- keep third-party CAD fixtures out of the repository unless their license clearly
+  permits redistribution.
+
+The currently implemented deep-link mode avoids storing catalog credentials in this
+project and leaves the download interaction to the user. It does **not** by itself
+establish that a download, modification, or later redistribution is permitted.
+
+No provider-specific API mode should be described as supported until it has current
+terms review, documented credential handling, implementation tests, and an explicit
+data-flow description.
+
+## 5. Local file organization
+
+A practical local workflow uses three stages:
+
+- **Inbox:** user-selected location for newly downloaded files.
+- **Library:** a curated local folder indexed with `build_part_index`.
+- **Assembly:** insertion into the active assembly after the file is inspected.
+
+The index database is local to the indexed folder. See `docs/TOOLS.md` for its
+current fields, limits, and document-opening behavior.
+
+## 6. Extension sequence
+
+1. Keep `catalog.py` dependency-free and cover URL generation and ranking with
+   offline unit tests.
+2. Keep `search_part_catalog` schemas synchronized with the live MCP tool.
+3. Add local-file assessment by composing existing reads rather than inferring
+   editability from extension alone.
+4. Reuse assembly, dimension, and library tools rather than duplicating them.
+5. If a provider API is added, isolate it behind an adapter and test it separately
+   from SOLIDWORKS automation.
+
+## 7. Known limits
+
+- Generated metadata and fit scores are advisory and require user verification;
+  they are not based on live catalog inventory.
+- A deep link may change or require authentication.
+- Catalog models may lack editable feature history even when delivered as
+  `.sldprt`.
+- The current advisory tool does not verify availability, live pricing, licensing,
+  or the contents of a downloaded file. Its current `license_class` strings are
+  hard-coded implementation hints and must not be treated as legal conclusions.
+- Arbitrary VBA is not a safety fallback. Use deterministic modeling tools when
+  possible, and apply the warnings in `docs/AUTOMATION_LANE.md` if VBA is used.

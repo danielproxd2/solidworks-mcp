@@ -1,88 +1,153 @@
-# MCP_CAD in-process SolidWorks add-in
+# Optional in-process SOLIDWORKS add-in
 
-A C# (`net48`) SolidWorks add-in that loads inside `SLDWORKS.exe`, holds the live
-`ISldWorks` pointer, and serves the constrained MCP_CAD operation surface to the
-Python MCP server over a **local named pipe** (`\\.\pipe\mcp_cad_bridge`).
+This directory contains a C# (`net48`) SOLIDWORKS add-in that implements an optional MCP_CAD execution backend. The add-in loads into `SLDWORKS.exe`, keeps the live `ISldWorks` reference, and serves supported operations to the Python MCP server over the local named pipe `\\.\pipe\mcp_cad_bridge`.
 
-It is the **third execution backend** behind the Python `SolidWorksClient`
-Protocol seam (alongside the mock and the out-of-process pywin32 COM driver).
-Running operations in-process avoids cross-process COM marshalling and lets us
-drop every late-binding DISPID workaround the out-of-process driver needs.
+The add-in is not required for normal use. The default live backend is the out-of-process pywin32 COM driver. Set `MCP_CAD_USE_ADDIN=1` to opt in; methods not implemented by the add-in fall back to the pywin32 backend.
 
-This add-in is **additive and opt-in**: the Python side selects it with
-`MCP_CAD_USE_ADDIN=1`, and any method not yet implemented here falls back to the
-out-of-process COM driver. The out-of-process path remains the default.
+> [!IMPORTANT]
+> SOLIDWORKS and its interop assemblies are proprietary and are not included with MCP_CAD. A licensed local installation is required. This project is independent and is not affiliated with, endorsed by, or sponsored by Dassault Systèmes or SOLIDWORKS.
 
-## Layout
+## Architecture
 
+```text
+MCP client
+    |
+    | stdio
+    v
+Python MCP server
+    |
+    | local named pipe (newline-delimited JSON)
+    v
+MCP CAD Bridge add-in inside SLDWORKS.exe
+    |
+    v
+SOLIDWORKS API
 ```
-McpCadAddin.cs            ISwAddin lifecycle (ConnectToSW/DisconnectFromSW) + COM registration
-Log.cs                    local-only diagnostic log (%LOCALAPPDATA%\MCP_CAD\addin.log)
-Ipc/Messages.cs           request/response wire DTOs
-Ipc/NamedPipeServer.cs    background pipe listener (newline-delimited JSON)
-Ipc/Dispatcher.cs         marshals calls onto SolidWorks' main thread via OnIdleNotify
-Operations/SolidWorksOps.cs   the constrained op surface (ping, capabilities, + ported tools)
-Operations/SwOpError.cs   bilingual error mapped to the Python exception classes
+
+Important files:
+
+```text
+McpCadAddin.cs                 Add-in lifecycle and COM registration
+Log.cs                         Local diagnostic log
+Ipc/Messages.cs                Request and response data objects
+Ipc/NamedPipeServer.cs         Named-pipe listener
+Ipc/Dispatcher.cs              SOLIDWORKS main-thread dispatch
+Operations/SolidWorksOps.cs    Implemented operation surface
+Operations/SwOpError.cs        Error mapping
+register.ps1                   Elevated registration helper
+unregister.ps1                 Elevated removal helper
 ```
+
+The diagnostic log is stored at `%LOCALAPPDATA%\MCP_CAD\addin.log`.
+
+## Requirements
+
+- Windows with a licensed local SOLIDWORKS installation.
+- The .NET SDK for `dotnet build`.
+- .NET Framework 4.8 at runtime because the add-in targets `net48`.
+- SOLIDWORKS interop assemblies under the installed `api\redist` directory.
+- An elevated PowerShell for COM registration and removal.
+
+No particular SOLIDWORKS release is claimed as supported. Build against the interop assemblies installed on the target development workstation and validate required operations on a non-production document.
 
 ## Build
 
-Requires the .NET SDK (`dotnet`). Targeting `net48` on a machine with only the
-.NET 4.8 *runtime* works because the reference assemblies come from a NuGet
-package (`Microsoft.NETFramework.ReferenceAssemblies`) — no Visual Studio or
-targeting pack needed.
+From the repository root:
 
 ```powershell
 dotnet build addin\MCP_CAD.Addin.csproj -c Release
 ```
 
-Output: `addin\bin\Release\MCP_CAD.Addin.dll`.
+Default output:
 
-The SolidWorks interop assemblies are referenced from the local install at
-`C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\api\redist`. Override for a
-different install path:
-
-```powershell
-dotnet build addin\MCP_CAD.Addin.csproj -c Release -p:SolidWorksRedist="D:\...\api\redist"
+```text
+addin\bin\Release\MCP_CAD.Addin.dll
 ```
 
-> Windows-on-ARM note: SOLIDWORKS runs as an emulated **x64** process. The
-> add-in builds **AnyCPU** (architecture-neutral IL) and JITs to x64 inside the
-> host, so it loads correctly. Register with the **64-bit** RegAsm (below).
+The project defaults to this interop directory:
 
-## Register (one-time, elevated)
-
-`RegAsm` writes the COM CLSID entries; the add-in's `[ComRegisterFunction]` then
-adds the SolidWorks discovery/startup keys:
-
-- `HKLM\SOFTWARE\SolidWorks\Addins\{B6B3B9F0-1E2D-4C7A-9A3E-7C1F2D4E8A60}`
-- `HKCU\Software\SolidWorks\AddInsStartup\{B6B3B9F0-1E2D-4C7A-9A3E-7C1F2D4E8A60}`
-
-Run in an **elevated** PowerShell (use the 64-bit RegAsm so the HKLM write lands
-in the 64-bit view that 64-bit SOLIDWORKS reads):
-
-```powershell
-$regasm = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe"
-& $regasm /codebase "<repo>\addin\bin\Release\MCP_CAD.Addin.dll"
+```text
+C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\api\redist
 ```
 
-Unregister:
+Override it when SOLIDWORKS is installed elsewhere:
 
 ```powershell
-& $regasm /unregister "<repo>\addin\bin\Release\MCP_CAD.Addin.dll"
+dotnet build addin\MCP_CAD.Addin.csproj -c Release -p:SolidWorksRedist="D:\path\to\api\redist"
 ```
 
-## Verify
+The project builds AnyCPU managed code. Register it with the 64-bit .NET Framework `RegAsm` because the supported host process and registry view are 64-bit.
 
-1. Launch SolidWorks 2026 → **Tools ▸ Add-Ins** lists **MCP CAD Bridge**
-   (and `%LOCALAPPDATA%\MCP_CAD\addin.log` shows a `ConnectToSW ok` line).
-2. Ping the bridge from Python (SolidWorks open):
+## Register
+
+Close SOLIDWORKS, open PowerShell as Administrator, change to the repository root, and run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File addin\register.ps1
+```
+
+The script registers the built Release DLL by default and checks the SOLIDWORKS discovery and startup registry keys. To register another configuration:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File addin\register.ps1 -Configuration Debug
+```
+
+Registration writes system and user registry entries. Review `register.ps1` before running it in a managed environment.
+
+## Enable and verify
+
+1. Start SOLIDWORKS.
+2. Open **Tools > Add-Ins** and enable **MCP CAD Bridge** if it is not already enabled.
+3. Check `%LOCALAPPDATA%\MCP_CAD\addin.log` for a successful connection entry.
+4. From the repository root, run the bridge smoke test:
+
    ```powershell
    uv run python tools\addin_ping.py
    ```
-   Expect `{"ok": true, "result": {"pong": true, "sw": "2026", ...}}`.
-3. Run the MCP server against the add-in:
+
+   The script sends two rounds of `ping` and `capabilities`. It exits nonzero if either request fails.
+
+5. Start the MCP server with the add-in selected:
+
    ```powershell
-   $env:MCP_CAD_USE_ADDIN = "1"; uv run mcp_cad
+   $env:MCP_CAD_USE_ADDIN = "1"
+   uv run mcp_cad
    ```
-   `verify_setup` reports the active backend as the in-process add-in.
+
+6. Through an MCP client, invoke `verify_setup`. The backend check should identify the in-process add-in when its handshake succeeds. If the handshake fails, the client reports that it is using the out-of-process COM fallback.
+
+## Troubleshooting
+
+### Build cannot find interop assemblies
+
+Confirm the actual SOLIDWORKS `api\redist` directory and pass it with `-p:SolidWorksRedist="..."`. The interop files are intentionally not stored in this repository.
+
+### Add-in does not appear in SOLIDWORKS
+
+- Confirm that registration ran from an elevated PowerShell.
+- Confirm that `addin\bin\Release\MCP_CAD.Addin.dll` exists.
+- Review `addin\register.log`.
+- Close and reopen SOLIDWORKS after registration.
+
+### Pipe test fails
+
+- Confirm **MCP CAD Bridge** is enabled in **Tools > Add-Ins**.
+- Inspect `%LOCALAPPDATA%\MCP_CAD\addin.log`.
+- Close modal dialogs in SOLIDWORKS.
+- Make sure another stale SOLIDWORKS process is not holding the expected add-in instance.
+
+### Server uses COM instead of the add-in
+
+Confirm `MCP_CAD_USE_ADDIN=1` is present in the environment inherited by the MCP server and `MCP_CAD_USE_MOCK` is not set. Restart the MCP client after changing its server environment.
+
+## Unregister
+
+Close SOLIDWORKS. From an elevated PowerShell at the repository root:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File addin\unregister.ps1
+```
+
+The script invokes 64-bit `RegAsm /unregister` when the DLL is present and removes the SOLIDWORKS registration keys. Review `addin\register.log` if removal fails.
+
+After unregistering, remove `MCP_CAD_USE_ADDIN` from the MCP client configuration. The default live backend will then be pywin32 COM.
