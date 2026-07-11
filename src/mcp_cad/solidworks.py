@@ -7444,7 +7444,7 @@ class WinComSolidWorksClient:
         (feature-tree + one deferred rebuild); this is the marshallable subset.
         Best-effort — a lever that won't set is skipped. ALWAYS pair with
         end_batch (call it in a finally). ISldWorks.Visible is left alone: the
-        resident copilot must stay visible to the designer (human-in-the-loop).
+        operator must stay in the loop (human-in-the-loop).
 
         Ref-counted: a nested begin_batch (a composite inside run_feature_plan's
         batch) just bumps the count; only the outermost open actually suppresses
@@ -12256,7 +12256,7 @@ class WinComSolidWorksClient:
         GetIDsOfNames resolves its DISPID (the same wall as the IEdge/IFace
         family). We go through DISPID + InvokeTypes, resolving the DISPID
         dynamically with the verified-live value as a fallback. Verified live on
-        SW 2026 ES (validation/live_assembly_face_probe.py): returns the body,
+        SW 2026 ES: returns the body,
         whose faces + normals then read normally. GetBody2 is not a member here
         and GetModelDoc2 hits the same name-invoke wall, so this is the route.
         """
@@ -12297,8 +12297,7 @@ class WinComSolidWorksClient:
         The component body is fetched via _component_body (DISPID + InvokeTypes —
         late binding can't invoke IComponent2.GetBody by name; this was the root
         cause of the app-test 2026-06-22 assembly-mate failures). Returns None
-        when the body can't be reached. Verified live via
-        validation/live_assembly_face_probe.py.
+        when the body can't be reached. Verified live on SW 2026 ES.
         """
         body = self._component_body(com_component)
         if body is None:

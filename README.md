@@ -2,7 +2,7 @@
 
 MCP_CAD is a local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for controlled SOLIDWORKS automation. It exposes typed operations for parts, assemblies, configurations, drawings, inspection, verification, and reusable automation plans.
 
-The core server communicates over standard input/output and can be used by any MCP client that supports local stdio servers. It does not require a particular model provider. An optional bundled desktop copilot is also included; that component uses the Anthropic API and is documented separately below.
+The core server communicates over standard input/output and can be used by any MCP client that supports local stdio servers. It does not require a particular model provider.
 
 > [!IMPORTANT]
 > SOLIDWORKS is proprietary software and is not included with MCP_CAD. A licensed local installation is required for live CAD operation. This project is independent and is not affiliated with, endorsed by, or sponsored by Dassault Systèmes or SOLIDWORKS.
@@ -16,7 +16,6 @@ The core server communicates over standard input/output and can be used by any M
 - A local part index for reuse-oriented searches.
 - A deterministic in-memory mock for development without SOLIDWORKS.
 - An optional C# in-process add-in backend.
-- An optional Anthropic-powered desktop copilot and Windows packaging workflow.
 
 Call the MCP tool `list_capabilities` for the authoritative runtime tool inventory. See [docs/TOOLS.md](docs/TOOLS.md) for detailed tool documentation.
 
@@ -45,12 +44,12 @@ macOS and Linux can run the mock backend for development, but cannot use the liv
 
 ## Install
 
-Clone the repository, then install the core server and development dependencies:
+Clone the repository, then install the core server:
 
 ```bash
 git clone <repository-url> MCP_CAD
 cd MCP_CAD
-uv sync --extra dev
+uv sync
 ```
 
 Start the server directly in mock mode to confirm that the Python entry point loads:
@@ -103,20 +102,6 @@ An inactive-document warning from `verify_setup` is expected when no part or ass
 
 The default live path is the out-of-process pywin32 COM backend. The C# add-in is optional; see [addin/README.md](addin/README.md) for build, registration, verification, and removal instructions.
 
-## Optional bundled copilot
-
-The `mcp_cad_copilot` package supplies a local desktop chat interface and an agent loop that starts the MCP server as a subprocess. Unlike the core MCP server, this optional component uses the Anthropic API.
-
-Install and run it from source:
-
-```powershell
-uv sync --extra copilot --extra dev
-$env:ANTHROPIC_API_KEY = "<your-key>"
-uv run mcp_cad_copilot
-```
-
-Set the key only in a user-controlled secret store or environment. Do not commit it, include it in screenshots or logs, or print it for verification. Packaging instructions for a Windows executable are in [packaging/README.md](packaging/README.md).
-
 ## Privacy and safety boundary
 
 MCP_CAD runs locally and exposes a bounded set of CAD operations; it does not itself provide a hosted model service. However, an MCP client or model provider may receive prompts, tool arguments, tool results, captured images, filenames, metadata, or other context that the client chooses to send. Review the client and provider configuration before using confidential designs.
@@ -129,15 +114,15 @@ token scanning are not a sandbox.
 
 ## Development
 
-Run the SOLIDWORKS-free test suite (the copilot extra is required because the
-suite collects the copilot FastAPI tests):
+Lint and confirm the mock backend loads:
 
 ```bash
-uv sync --extra dev --extra copilot
-uv run pytest
+uv sync
+uvx ruff check .
+MCP_CAD_USE_MOCK=1 uv run mcp_cad
 ```
 
-The default pytest configuration collects `tests/`. Scripts under `validation/` and several tools under `tools/` require a live SOLIDWORKS session and must be run explicitly.
+`tools/addin_ping.py` requires a live SOLIDWORKS session with the add-in enabled and must be run explicitly.
 
 When adding a CAD operation, keep the protocol seam aligned:
 
@@ -145,16 +130,14 @@ When adding a CAD operation, keep the protocol seam aligned:
 2. Implement deterministic mock behavior.
 3. Implement the pywin32 COM behavior.
 4. If appropriate, add or port the operation in the C# add-in.
-5. Expose the operation as an MCP tool and add tests.
+5. Expose the operation as an MCP tool.
 
 Useful references:
 
 - [docs/TOOLS.md](docs/TOOLS.md) — tool arguments, results, and workflows.
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — installation, configuration, troubleshooting, updates, and removal.
 - [addin/README.md](addin/README.md) — optional in-process backend.
-- [packaging/README.md](packaging/README.md) — optional desktop copilot packaging.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — component boundaries and runtime flow.
-- [docs/PUBLIC_RELEASE_CHECKLIST.md](docs/PUBLIC_RELEASE_CHECKLIST.md) — pre-publication release gates.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development and pull-request guidance.
 - [SECURITY.md](SECURITY.md) — private reporting and security boundaries.
 - [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) — vendored assets and dependency notices.

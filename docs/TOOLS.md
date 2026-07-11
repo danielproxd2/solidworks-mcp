@@ -256,7 +256,7 @@ not as proof that a particular SOLIDWORKS Toolbox component is installed.
 
 **Related:** `build_variant_family` (one call replaces N `modify_dimension` calls when building a configuration family).
 
-**Example** (`tests/test_solidworks.py:20`):
+**Example:**
 ```python
 client.modify_dimension("Boss-Extrude1", "D1", 30.0)
 ```
@@ -313,7 +313,7 @@ client.modify_dimension("Boss-Extrude1", "D1", 30.0)
 
 **Common workflow:** Insert two parts → mate them with `add_concentric_mate` / `add_coincident_mate` / `stack_components`.
 
-**Example** (`tests/test_solidworks.py:117`):
+**Example:**
 ```python
 c1 = client.insert_component("C:/parts/bracket_L.sldprt")
 c2 = client.insert_component("C:/parts/bracket_L.sldprt")
@@ -1447,12 +1447,12 @@ save_as(r"C:\CAD\output\bracket_v1.SLDPRT")
 
 **Returns:** `{"closed": bool, "name": str, "was_modified": bool}`. `name` is the document title with trailing `*` stripped. `was_modified=True` indicates `force=True` was needed.
 
-**Common workflow:** the iterative rebuild loop — `save_as` → `close_active_document` → `new_part` → rebuild. Without `close_active_document`, the second `save_as` collides on the still-open file and SW raises a save error. (Surfaced by the MCP validation loop — see `validation/mcp_verification/PROPOSED_TOOLS.md`.)
+**Common workflow:** the iterative rebuild loop — `save_as` → `close_active_document` → `new_part` → rebuild. Without `close_active_document`, the second `save_as` collides on the still-open file and SW raises a save error.
 
 **Implementation notes:**
 - Dirty check: `IModelDoc2.GetSaveFlag` (a property under late binding).
 - Clean close: `ISldWorks.CloseDoc(title)` — late binding works (no DISPID ceremony).
-- Force close: `ISldWorks.QuitDoc(title)` — the SW API for silent discard. We tried `IModelDoc2.SetSaveFlag(False)` first; that method only SETS the dirty flag (no bool arg accepted). `QuitDoc` is the correct mechanism. See `scripts/diag_close_doc.py` for the empirical reproduction.
+- Force close: `ISldWorks.QuitDoc(title)` — the SW API for silent discard. We tried `IModelDoc2.SetSaveFlag(False)` first; that method only SETS the dirty flag (no bool arg accepted). `QuitDoc` is the correct mechanism.
 
 **Raises:**
 - `SolidWorksError` if no document is active.

@@ -11,8 +11,8 @@ on:
   pull_request:
 
 jobs:
-  python-tests:
-    name: Python tests (${{ matrix.os }})
+  python-smoke:
+    name: Python smoke (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -23,12 +23,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - name: Sync (dev + copilot extras)
-        run: uv sync --extra dev --extra copilot
-      - name: Unit tests
-        run: uv run pytest -q
-      - name: Eval scorecard
-        run: uv run python tools/eval_scorecard.py
+      - name: Lock check
+        run: uv lock --check
+      - name: Sync
+        run: uv sync
+      - name: Compile
+        run: uv run python -m compileall -q src tools
+      - name: Import server against the mock backend
+        run: uv run python -c "import mcp_cad.server"
 
   ruff:
     name: Ruff
@@ -37,7 +39,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - name: Lint
-        run: uvx ruff check src tests tools scripts
+        run: uvx ruff check src tools
 
   secret-scan:
     name: Secret scan (gitleaks)

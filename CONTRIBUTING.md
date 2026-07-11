@@ -5,8 +5,8 @@ issue to discuss a change before a large PR is appreciated.
 
 > **Note on scope.** SolidWorks is proprietary and is not included with this
 > project. Much of the codebase can only be exercised end-to-end on Windows with a
-> licensed SolidWorks install, but the entire Python test suite runs without it
-> against an in-memory mock — see below.
+> licensed SolidWorks install, but the server also runs without it against an
+> in-memory mock — see below.
 
 ## Repository components
 
@@ -15,16 +15,14 @@ Treat these as separate but connected components:
 | Component | Path | Language | Runs without SolidWorks? |
 |---|---|---|---|
 | MCP tool server | `src/mcp_cad/` | Python ≥ 3.10 | Yes (mock backend) |
-| Copilot runtime + Axon frontend | `src/mcp_cad_copilot/` | Python + vendored JS/JSX | Yes |
 | In-process SolidWorks add-in | `addin/` | C# / .NET Framework 4.8 | No (needs Windows + SolidWorks) |
-| Packaging (Windows exe) | `packaging/` | PyInstaller | Windows only |
 
 ## Development setup
 
 ```bash
 git clone <your-fork-url>
 cd solidworks-mcp
-uv sync --extra dev --extra copilot   # dev = pytest; copilot = FastAPI/anthropic/pywebview
+uv sync
 ```
 
 Develop against the mock on any OS:
@@ -36,16 +34,16 @@ MCP_CAD_USE_MOCK=1 uv run mcp_cad
 Copy `.env.example` to `.env` for local configuration. `pywin32` (the live COM
 backend) installs only on Windows via the `platform_system=='Windows'` marker.
 
-## Running tests
+## Validating changes
 
 ```bash
-MCP_CAD_USE_MOCK=1 uv run pytest -q          # full unit suite (no SolidWorks)
-uv run python tools/eval_scorecard.py         # deterministic eval scorecard
+uvx ruff check src tools                       # lint
+uv run python -m compileall -q src tools       # compile check
+MCP_CAD_USE_MOCK=1 uv run mcp_cad              # server loads against the mock
 ```
 
-The suite runs on macOS/Linux/Windows. A small number of `pywin32`-dependent tests
-skip automatically on non-Windows hosts. `validation/` and `tools/addin_*` scripts
-require a live SolidWorks install and are **not** collected by pytest.
+`tools/addin_ping.py` requires a live SolidWorks install with the add-in enabled
+and must be run explicitly.
 
 **Do not claim SolidWorks integration is tested unless you actually ran it against a
 compatible SolidWorks install.** The mock proves protocol/logic, not live COM behavior.
@@ -82,7 +80,7 @@ adapter in `src/mcp_cad/addin_client.py`.
 
 - Keep PRs focused and reviewable.
 - Include what changed, why, and how you validated it (commands + results).
-- Ensure `uv run pytest -q` passes.
+- Ensure `uvx ruff check src tools` passes and the server starts in mock mode.
 
 By contributing, you agree your contributions are licensed under the same license as
 this project.

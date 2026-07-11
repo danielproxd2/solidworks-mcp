@@ -1,6 +1,6 @@
 # Deployment guide
 
-This guide covers installation and operation of the core MCP_CAD stdio server. It also explains the optional in-process add-in and bundled desktop copilot.
+This guide covers installation and operation of the core MCP_CAD stdio server. It also explains the optional in-process add-in.
 
 > [!IMPORTANT]
 > SOLIDWORKS is proprietary software and is not distributed with MCP_CAD. Live operation requires a licensed local installation. MCP_CAD is an independent project and is not affiliated with, endorsed by, or sponsored by Dassault Systèmes or SOLIDWORKS.
@@ -31,7 +31,6 @@ The repository does not claim compatibility with a particular SOLIDWORKS release
 Optional components:
 
 - The C# add-in requires the .NET SDK to build, .NET Framework 4.8 at runtime, and access to the SOLIDWORKS interop assemblies installed on the workstation.
-- The bundled desktop copilot requires the `copilot` dependencies and an Anthropic API key.
 
 ## Install the core server
 
@@ -40,10 +39,10 @@ From a terminal:
 ```bash
 git clone <repository-url> MCP_CAD
 cd MCP_CAD
-uv sync --extra dev
+uv sync
 ```
 
-`uv sync` creates a project environment and installs the package entry points. The `dev` extra adds pytest; omit `--extra dev` on a runtime-only installation.
+`uv sync` creates a project environment and installs the package entry points.
 
 ## Configure an MCP client
 
@@ -117,20 +116,6 @@ For the add-in bridge, with SOLIDWORKS open and the add-in enabled, also run:
 uv run python tools\addin_ping.py
 ```
 
-## Optional bundled copilot
-
-The bundled copilot is separate from the provider-agnostic MCP server. It uses the Anthropic SDK and needs an Anthropic API key.
-
-Install and start it from source:
-
-```powershell
-uv sync --extra copilot --extra dev
-$env:ANTHROPIC_API_KEY = "<your-key>"
-uv run mcp_cad_copilot
-```
-
-Never commit, print, or paste the key into issue reports. Confirm configuration by starting the application and checking its own missing-key error, not by displaying the secret. See [../packaging/README.md](../packaging/README.md) to build a distributable Windows application.
-
 ## Configuration reference
 
 Core backend variables:
@@ -145,8 +130,6 @@ Core backend variables:
 | `MCP_CAD_VIEW_SETTLE_SEC` | Override the delay before a view capture. |
 | `MCP_CAD_MACRO_AUDIT_LOG` | Set the path for best-effort macro audit records. |
 | `MCP_CAD_ENABLE_UNSAFE_MACROS=1` | Explicitly enable arbitrary VBA execution. Disabled by default. |
-
-The optional copilot supports additional `MCP_CAD_COPILOT_*` variables in `src/mcp_cad_copilot/config.py`, including model, effort, host, port, token limit, approval timeout, and session lifetime. Keep the default host (`127.0.0.1`) unless you have assessed the network exposure and added appropriate access controls.
 
 ## Operational notes
 
@@ -189,21 +172,16 @@ The optional copilot supports additional `MCP_CAD_COPILOT_*` variables in `src/m
 - Run `uv run python tools\addin_ping.py`.
 - Confirm that the MCP process has `MCP_CAD_USE_ADDIN=1`.
 
-### The optional copilot reports a missing API key
-
-Set `ANTHROPIC_API_KEY` in the environment that launches the copilot, then start a new process. Do not display the value while troubleshooting.
-
 ## Update
 
 Review upstream changes before updating a workstation used for production CAD work:
 
 ```bash
 git pull --ff-only
-uv sync --extra dev
-uv run pytest
+uv sync
 ```
 
-Restart the MCP client and invoke `verify_setup` after the update. Rebuild the C# add-in or packaged copilot when their source or dependencies change.
+Restart the MCP client and invoke `verify_setup` after the update. Rebuild the C# add-in when its source or dependencies change.
 
 ## Uninstall
 
@@ -215,6 +193,5 @@ Restart the MCP client and invoke `verify_setup` after the update. Rebuild the C
    ```
 
 3. Delete the cloned repository when no local work needs to be retained.
-4. Remove any environment variables or secrets configured specifically for the optional copilot.
 
 The project environment is stored under `.venv` in the repository, so removing the clone removes the Python environment created by `uv sync`.

@@ -14,8 +14,6 @@ Operating rules for automated contributors and maintainers working in this repos
 4. **Protect credentials.** Keep API keys in user-controlled configuration; never log, transmit, or commit them.
 5. **Do not collect design telemetry.** Avoid analytics containing model contents, file names, geometry patterns, or derived design data.
 
-The hooks in `.claude/settings.json` and `scripts/hooks/` provide additional checks, but they are not a security boundary.
-
 ## Architecture
 
 - `src/mcp_cad/server.py` defines FastMCP tools and binds them to the module-level client.
@@ -52,8 +50,6 @@ The live tool catalog and tool docstrings are authoritative. Tool descriptions c
 SOLIDWORKS feature and entity names vary with UI language and modeling history. Fetch names from the live document and pass them back verbatim; never hard-code examples such as `Face<3>` or their localized equivalents. Plane arguments may accept canonical English aliases and localized names for compatibility, but documentation and user-facing guidance should use neutral English unless explaining locale behavior.
 
 ## Agent and tool guidance
-
-Repository agent definitions live under `.claude/agents/`, `.claude/skills/`, and `.codex/agents/`. Agent names and runtime model selection are environment concerns, not product claims.
 
 When delegating a build, provide parsed dimensions and an explicit ordered plan as text. Use one executor for all geometry mutations. Read-only investigation and verification may run separately when they do not contend for the SOLIDWORKS session.
 

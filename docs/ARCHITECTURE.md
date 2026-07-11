@@ -42,14 +42,6 @@ plans.
 - `src/mcp_cad/catalog.py`: offline advisory deep-link generation; it performs
   no live catalog search or download.
 
-## Optional desktop copilot
-
-`src/mcp_cad_copilot` is separate from the provider-agnostic core server. It
-starts the server as a subprocess, uses the Anthropic SDK for its agent loop,
-applies a local approval policy, and serves the bundled React UI through
-FastAPI/SSE. The service is intended for loopback use; it is not a multi-user
-authenticated web service.
-
 ## C# add-in
 
 `addin/` contains the SOLIDWORKS add-in, named-pipe server, dispatcher, and
@@ -57,9 +49,9 @@ in-process operation implementations. It references SOLIDWORKS interop
 assemblies from a licensed local installation; those proprietary assemblies are
 not included.
 
-## Tests and validation
+## Validation
 
-`tests/` is the cross-platform mock-backed suite collected by default. `tools/`
-and `validation/` contain explicit diagnostics and live-host probes. A passing
-mock suite does not establish compatibility with a particular SOLIDWORKS
-release; live Windows validation must be recorded separately.
+The mock backend supports cross-platform development, and `tools/addin_ping.py`
+is a live-host add-in probe. Mock behavior does not establish compatibility with
+a particular SOLIDWORKS release; live Windows validation must be recorded
+separately.

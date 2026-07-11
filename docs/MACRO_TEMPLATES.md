@@ -196,7 +196,7 @@ Gate outcome on a clean fill: 0 no (local paths), 1 no (conf 8), 2 yes (override
    Gate 0 clean. Remember that passing this heuristic does not make the macro safe.
    Summary via `Debug.Print`, not file I/O.
 5. Mark every un-probed COM call `' HOST-PROBE BEFORE TRUSTING` and ship it commented;
-   probe shapes with a read-only `validation/` script before trusting (this lane has
+   probe shapes with a read-only script before trusting (this lane has
    no prior art for most drawing/sheet API, and late binding hides marshalling).
 6. Live-verify on a small fixture folder (≥1 good + 1 read-only) and confirm effects
    by **read-back**, before marking a tier "live". Add a row to the index table.

@@ -14,9 +14,7 @@ body:
       label: Component
       options:
         - Python MCP server (src/mcp_cad)
-        - Copilot runtime / Axon frontend (src/mcp_cad_copilot)
         - C# SolidWorks add-in (addin/)
-        - Packaging (packaging/)
         - Docs / tooling
         - Not sure
     validations:

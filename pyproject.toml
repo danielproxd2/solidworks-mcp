@@ -10,45 +10,12 @@ dependencies = [
     "pillow>=10.0.0",
 ]
 
-[project.optional-dependencies]
-dev = [
-    "pytest>=8.0.0",
-]
-# The resident-copilot backend: our own thin agent loop over the Claude API that
-# orchestrates this MCP server (replaces the Claude Code harness as the product
-# runtime). Kept optional so the core tool-server install stays lean — `mcp` is
-# already a top-level dep and ships the client side the bridge uses.
-copilot = [
-    # Floor at the validated SDK: the agent loop uses adaptive thinking
-    # (thinking={"type":"adaptive"}), output_config.effort, and top-level
-    # cache_control — all recent. 0.49 predates them; 0.109.x is what we run.
-    "anthropic>=0.109",
-    "fastapi",
-    "uvicorn[standard]",
-    "sse-starlette",
-    # Desktop app: render the chat in a native WebView2 window (pulls in
-    # pythonnet for the Windows backend). Headless mode runs without it.
-    "pywebview",
-]
-# Tooling to build the shippable single-exe copilot (packaging/). See
-# packaging/README.md.
-package = [
-    "pyinstaller",
-]
-
 [project.scripts]
 mcp_cad = "mcp_cad.server:main"
-mcp_cad_copilot = "mcp_cad_copilot.__main__:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/mcp_cad", "src/mcp_cad_copilot"]
-
-[tool.pytest.ini_options]
-# Scope default collection to the SolidWorks-free unit suite. Live-SW scripts
-# under validation/ (e.g. test_new_tools_live.py) require a running SolidWorks
-# and are run explicitly, not by a bare `pytest` / CI invocation.
-testpaths = ["tests"]
+packages = ["src/mcp_cad"]
