@@ -6,9 +6,14 @@ The Protocol defines what every SolidWorks client (mock or real-COM) must suppor
 pywin32 COM. The Protocol gives us a clean swap point in `server.py`.
 """
 
+import difflib
+import functools
+import inspect
 import math
 import os
 import tempfile
+import unicodedata
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Protocol
 
@@ -20,24 +25,6 @@ class SolidWorksError(Exception):
 class SolidWorksConnectionError(SolidWorksError):
     """Raised when we cannot attach to a running SolidWorks instance."""
 
-
-def _bilingual(es: str, en: str) -> str:
-    """Format a bilingual error: ``"<Spanish>\\n[en: <English>]"``.
-
-    The product is Spanish-language by mandate (CLAUDE.md), but pre-product
-    debugging happens in English. Pattern: Spanish lead first, dynamic detail
-    (`{e}`, `{title}`, `{path}`, …) appended to the Spanish lead with a `: `
-    separator BEFORE calling this helper, and the English fallback on a new
-    line that does NOT repeat the dynamic detail.
-
-    Convention: never use raw COM verb names (Save3, FeatureCut4, AddMate3,
-    AddComponent5, AddConfiguration2, CreateCornerRectangle, CreateLine,
-    CreateCircleByRadius, CreateSketchSlot, InsertSketch) in the visible
-    message — substitute SW-UI-equivalents (guardar/save, cortar/cut, crear
-    mate/create mate, insertar componente/insert component, crear
-    configuración/create configuration, iniciar croquis/start sketch).
-    """
-    return f"{es}\n[en: {en}]"
 
 
 # SolidWorks COM constants. Verified against the swconst typelib.
@@ -63,11 +50,9 @@ _SW_PREF_DEFAULT_TEMPLATE_ASSEMBLY = 9  # swDefaultTemplateAssembly — verify e
 # tool call (one tool can be several SW steps, or none). It also cannot
 # bring back a closed/lost document.
 _UNDO_NOTE = (
-    "Undo deshace el ÚLTIMO paso de SolidWorks, que puede no ser tu "
-    "última herramienta MCP (una herramienta = varios pasos SW, o "
-    "ninguno). No recupera un documento cerrado. [en: undo reverses "
-    "the LAST SolidWorks step — not necessarily your last MCP tool "
-    "call; it cannot recover a closed document.]"
+    "Undo reverses the LAST SolidWorks step, which may not be your last "
+    "MCP tool call (one tool = several SW steps, or none). It cannot "
+    "recover a closed document."
 )
 _SW_THIS_CONFIGURATION = 1  # swInConfigurationOpts_e.swThisConfiguration
 _SW_SET_VALUE_SUCCESSFUL = 0
@@ -162,10 +147,7 @@ def _resolve_views(views: list[str] | None) -> list[str]:
     for v in resolved:
         if v not in _VIEW_ID_MAP:
             raise ValueError(
-                f"Vista desconocida: {v!r}. Válidas: "
-                f"{sorted(_VIEW_ID_MAP)}.\n"
-                f"[en: unknown view {v!r}; valid: "
-                f"{sorted(_VIEW_ID_MAP)}.]"
+                f"Unknown view {v!r}. Valid: {sorted(_VIEW_ID_MAP)}."
             )
     return resolved
 
@@ -180,7 +162,7 @@ _SECTION_PLANES = {
 def _validate_section_spec(section: dict | None) -> tuple[str, float] | None:
     """Validate a capture_views `section` spec → (plane, offset_mm) or None.
 
-    section = {"plane": front|top|right (or Spanish UI name), "offset_mm": float}.
+    section = {"plane": front|top|right (or a UI-locale alias), "offset_mm": float}.
     A section renders each view through a graphics cut plane so internal cuts
     (pockets, banded/saddle cuts, bores) that the outer silhouette OCCLUDES become
     visible — the comparison a standard projection cannot show. offset_mm is the
@@ -319,11 +301,22 @@ _TYPE_MAP = {
     "Cut-Extrude": "cut_extrude",
     "Chamfer": "chamfer",
     "Revolution": "boss_revolve",
+    "RevCut": "cut_revolve",       # what SW returns (live, SW 2026)
     "CutRevolve": "cut_revolve",
     "Shell": "shell",
     "HoleWzd": "hole_wizard",
-    "Sweep": "boss_sweep",         # provisional — verify GetTypeName2 live
-    "CutSweep": "cut_sweep",       # provisional
+    "Sweep": "boss_sweep",
+    "SweepCut": "cut_sweep",       # what SW returns (live, SW 2026)
+    "CutSweep": "cut_sweep",
+    "Blend": "boss_loft",
+    "BlendCut": "cut_loft",
+    "MoveFace": "move_face",
+    "DelFace": "delete_face",
+    "CombineBodies": "combine_bodies",
+    "MoveCopyBody": "move_body",
+    "SMBaseFlange": "sheet_metal_base",
+    "SM3dBend": "sheet_metal_bend",
+    "MBimport": "imported_body",   # a STEP/IGES/Parasolid import (live, SW 2026)
     # Dimensioned mates (assembly context). Distance/angle mates carry a D1
     # the conversational-edit loop must reach; coincident/concentric mates
     # have no dims and stay out of the dimension surface.
@@ -349,12 +342,14 @@ _DIM_CANDIDATES = {
     "Fillet": ["D1"],               # radius
     "Chamfer": ["D1", "D2"],        # distance, angle
     "Revolution": ["D1"],           # angle
+    "RevCut": ["D1"],               # angle
     "CutRevolve": ["D1"],           # angle
     "Shell": ["D1"],                # wall thickness
     "HoleWzd": ["D1", "D2"],        # diameter, depth (both length, not angle)
     "Sweep": [],                    # sweeps don't have parametric dims —
                                     # geometry is fully driven by the
                                     # profile + path sketches
+    "SweepCut": [],
     "CutSweep": [],
     "MateDistance": ["D1"],         # distance mate offset
     "MateDistanceDim": ["D1"],
@@ -368,6 +363,7 @@ _DIM_CANDIDATES = {
 # length. See _dimension_value_to_protocol_units.
 _ANGLE_DIM_PARAMS = {
     ("Revolution", "D1"),    # revolve sweep angle
+    ("RevCut", "D1"),        # cut-revolve sweep angle
     ("CutRevolve", "D1"),    # cut-revolve sweep angle
     ("Chamfer", "D2"),       # chamfer angle
     ("Extrusion", "D2"),     # extrusion draft angle
@@ -387,6 +383,37 @@ _ANGLE_DIMS_NORMALIZED = {
     ("chamfer", "A1"),
     ("mate_angle", "D1"),
 }
+
+
+_SKETCH_TOL_MM = 0.001
+_SW_SKETCH_ARC = 1  # swSketchSegments_e.swSketchARC (circles too)
+
+
+def _gap_mm(segment, getter: str, asked_mm: tuple[float, float]) -> float:
+    """Distance from one of a sketch segment's points to where it was asked."""
+    p = _com_get(segment, getter)
+    return math.hypot(p.X / _M_PER_MM - asked_mm[0], p.Y / _M_PER_MM - asked_mm[1])
+
+
+def _revolve_cut_args(angle_deg: float, reverse_direction: bool) -> tuple:
+    """Arguments for IFeatureManager.FeatureRevolveCut2, in typelib order.
+
+    The angle comes FIRST. Sending FeatureRevolve2's order here put True in the
+    angle slot, which SW read as -1 rad: every cut came out at 302.7 degrees."""
+    import math
+
+    return (
+        math.radians(angle_deg),      # 1  Angle
+        bool(reverse_direction),      # 2  ReverseDir
+        0.0,                          # 3  Angle2
+        0,                            # 4  RevType (0 = one direction)
+        0,                            # 5  Options
+        True,                         # 6  UseFeatScope
+        True,                         # 7  UseAutoSelect
+        False,                        # 8  AssemblyFeatureScope
+        False,                        # 9  AutoSelectComponents
+        False,                        # 10 PropagateFeatureToParts
+    )
 
 
 def _dimension_value_to_protocol_units(
@@ -438,9 +465,8 @@ _SELECT_BY_ID2_ARGS = (
 _SW_END_COND_BLIND = 0
 _SW_END_COND_THROUGH_ALL = 1
 _SW_END_COND_UPTO_NEXT = 2  # legacy swEndCondThroughNext alias; NOT exposed —
-                            # the user-facing "Hasta el siguiente" UI option
+                            # the user-facing "Up To Next" UI option
                             # maps to swEndCondUpToNext (=11), not this value.
-_SW_END_COND_UPTO_VERTEX = 3
 _SW_END_COND_UPTO_SURFACE = 4
 _SW_END_COND_OFFSET_FROM_SURFACE = 5
 _SW_END_COND_MID_PLANE = 6        # symmetric: D1 is TOTAL depth, split equally
@@ -454,7 +480,7 @@ _SW_END_COND_THROUGH_ALL_BOTH = 9  # cut through everything in BOTH directions
                                    # inverted/wrong cut volume in this binding
                                    # (the cut keeps the cylinder and removes
                                    # everything else).
-_SW_END_COND_UP_TO_NEXT = 11      # the user-facing "Hasta el siguiente" UI
+_SW_END_COND_UP_TO_NEXT = 11      # the user-facing "Up To Next" UI
                                    # option (distinct from the legacy =2 alias
                                    # `_SW_END_COND_UPTO_NEXT`).
 
@@ -579,10 +605,11 @@ _DISPID_ICURVE_CIRCLE_PARAMS: int | None = None
 # `face.GetSurface`, `surf.IsPlane`); DISPID + InvokeTypes works. Probed
 # empirically on SW Spanish 2024 via _oleobj_.GetIDsOfNames against a
 # block face. Used by list_faces for the face-type / normal / area
-# fallback that Lote 2b couldn't reach.
+# fallback that Milestone 2b couldn't reach.
 _DISPID_IFACE_GET_SURFACE = 3
 _DISPID_IFACE_NORMAL = 1     # property-get (DISPATCH_PROPERTYGET = 2)
 _DISPID_IFACE_GET_AREA = 54
+_DISPID_IFACE_GET_FEATURE = 6  # the feature that made the face; live on SW 2026
 _DISPID_ISURFACE_IS_PLANE = 6
 _DISPID_ISURFACE_IS_CYLINDER = 7
 _DISPID_ISURFACE_IS_CONE = 8
@@ -615,7 +642,7 @@ _DISPID_ICOMPONENT2_GET_BODY = 6
 # InvokeTypes. Signature: (Width R8, Angle R8, Flip BOOL) → void.
 # This is the legacy 3-arg distance-angle chamfer; the newer
 # FeatureChamferType (DISPID 65888) adds a swChamferType_e arg but isn't
-# needed for autoparts v1 (45° distance-angle covers ~99% of cases).
+# needed for v1 (45° distance-angle covers ~99% of cases).
 _DISPID_FEATURE_CHAMFER = 65583
 
 # IFeatureManager.FeatureFillet3 — DISPID 234 in this binding (verified live
@@ -663,41 +690,44 @@ _HOLE_WIZARD5_ARGS = (
 )
 
 # swWzdGeneralHoleTypes_e — verified against the swconst typelib at
-# Temp\gen_py\3.14\4687F359-...x0x34x0.py. NOTE: autoparts-research had
-# wrong values for Tap/PipeTap; the typelib is authoritative.
+# Temp\gen_py\3.14\4687F359-...x0x34x0.py. NOTE: earlier web research had
+# wrong values for Tap/PipeTap; the typelib is authoritative. Only the
+# values the tool surface uses are mirrored here. Do NOT add swWzdHole (=2,
+# plain drilled / clearance): it DOES NOT WORK via API on the SW 2026 ES
+# install (verified empirically against all FTI 0..250) — use
+# add_bolt_circle / extrude_cut instead for clearance through-holes.
 _SW_WZD_COUNTERBORE = 0
 _SW_WZD_COUNTERSINK = 1
-_SW_WZD_HOLE = 2          # plain drilled / clearance — DOES NOT WORK via API
-                          # on SW 2026 ES install (verified empirically against
-                          # all FTI 0..250). Use add_bolt_circle / extrude_cut
-                          # instead for clearance through-holes.
-_SW_WZD_PIPE_TAP = 3
 _SW_WZD_TAP = 4           # tapped (threaded) hole — verified live with FTI=147
-_SW_WZD_LEGACY = 5
 
 # swWzdHoleStandards_e — verified from the typelib.
-_SW_STANDARD_ANSI_INCH = 0
-_SW_STANDARD_ANSI_METRIC = 1
-_SW_STANDARD_DIN = 4
 _SW_STANDARD_ISO = 8
 
-# swWzdHoleStandardFastenerTypes_e — ISO Metric subset, from typelib.
-# Empirically verified: TAP works with 147, COUNTERBORE works with 139.
-# Other FTI values may work for other hole types; this is the v1 subset.
+# swWzdHoleStandardFastenerTypes_e — ISO Metric subset, from typelib. Every
+# (type, size) pair in _HOLE_WIZARD_SIZES was made and measured on SW 2026.
 _SW_FTI_ISO_TAPPED_HOLE = 147
-_SW_FTI_ISO_SOCKET_HEAD_CAP = 139  # for counterbore: socket-head cap screw
+_SW_FTI_ISO_SOCKET_HEAD_CAP = 139  # socket-head cap screw, ISO 4762
+_SW_FTI_ISO_PAN_HEAD = 138         # swStandardISOPan
+_SW_FTI_ISO_CTSK_FLAT_HEAD = 141   # swStandardISOCTSKFlatHead
 
-# Junior-friendly hole_type → (GenericHoleType, FastenerTypeIndex).
+# Friendly hole_type → (GenericHoleType, FastenerTypeIndex).
 _HOLE_TYPE_TO_SW = {
-    "tap":         (_SW_WZD_TAP,        _SW_FTI_ISO_TAPPED_HOLE),
-    "counterbore": (_SW_WZD_COUNTERBORE, _SW_FTI_ISO_SOCKET_HEAD_CAP),
+    "tap":             (_SW_WZD_TAP,         _SW_FTI_ISO_TAPPED_HOLE),
+    "counterbore":     (_SW_WZD_COUNTERBORE, _SW_FTI_ISO_SOCKET_HEAD_CAP),
+    "counterbore_pan": (_SW_WZD_COUNTERBORE, _SW_FTI_ISO_PAN_HEAD),
+    "countersink":     (_SW_WZD_COUNTERSINK, _SW_FTI_ISO_CTSK_FLAT_HEAD),
 }
 _VALID_HOLE_TYPES = tuple(_HOLE_TYPE_TO_SW.keys())
 
-# ISO Metric fastener sizes supported by hole_wizard. SSize string passed
-# verbatim to HoleWizard5; SW Toolbox database resolves dimensions.
-_HOLE_WIZARD_SIZES_TAP = ("M5", "M6", "M8", "M10", "M12")
-_HOLE_WIZARD_SIZES_COUNTERBORE = ("M5", "M6", "M8", "M10")
+# ISO Metric fastener sizes hole_wizard supports per type. The string goes to
+# HoleWizard5 verbatim; the SW Toolbox database resolves the head recess.
+_HEAD_SIZES = ("M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10")
+_HOLE_WIZARD_SIZES = {
+    "tap": (*_HEAD_SIZES, "M12"),
+    "counterbore": _HEAD_SIZES,
+    "counterbore_pan": _HEAD_SIZES,
+    "countersink": _HEAD_SIZES,
+}
 
 # ISO Metric bore-diameter lookup, indexed by (hole_type, size).
 # Single source of truth for both the hole_wizard mock (which fills in
@@ -705,25 +735,138 @@ _HOLE_WIZARD_SIZES_COUNTERBORE = ("M5", "M6", "M8", "M10")
 # late binding) and the add_drill_pattern composite (which uses these
 # to compute the circle radius before extrude_cut, since SW Toolbox
 # lookups don't fire on raw cuts).
-# Sources: ISO 2306 (tap drills, coarse pitch), ISO 273 (clearance
-# medium fit). The "counterbore" entries duplicate clearance values
-# because a counterbore's through-bore IS a clearance hole for the
-# same screw size — kept as separate keys for explicit lookup.
-_ISO_HOLE_BORE_MM = {
-    # Tap drills (ISO 2306)
-    ("tap", "M5"): 4.2, ("tap", "M6"): 5.0, ("tap", "M8"): 6.8,
-    ("tap", "M10"): 8.5, ("tap", "M12"): 10.2,
-    # Clearance (ISO 273 medium fit)
-    ("clearance", "M5"): 5.5, ("clearance", "M6"): 6.6,
-    ("clearance", "M8"): 9.0, ("clearance", "M10"): 11.0,
-    ("clearance", "M12"): 13.5,
-    # Counterbore through-bore = clearance for the same size
-    ("counterbore", "M5"): 5.5, ("counterbore", "M6"): 6.6,
-    ("counterbore", "M8"): 9.0, ("counterbore", "M10"): 11.0,
+# Sources: ISO 2306 (tap drills, coarse pitch), ISO 273 (clearance, medium
+# fit). A counterbore's or countersink's through-bore IS the clearance hole
+# for that screw size.
+_ISO_TAP_DRILL_MM = {
+    "M2": 1.6, "M2.5": 2.05, "M3": 2.5, "M4": 3.3, "M5": 4.2, "M6": 5.0,
+    "M8": 6.8, "M10": 8.5, "M12": 10.2,
 }
+_ISO_CLEARANCE_MM = {
+    "M2": 2.4, "M2.5": 2.9, "M3": 3.4, "M4": 4.5, "M5": 5.5, "M6": 6.6,
+    "M8": 9.0, "M10": 11.0, "M12": 13.5,
+}
+_ISO_HOLE_BORE_MM = {
+    **{("tap", size): d for size, d in _ISO_TAP_DRILL_MM.items()},
+    **{("clearance", size): d for size, d in _ISO_CLEARANCE_MM.items()},
+    **{
+        (kind, size): _ISO_CLEARANCE_MM[size]
+        for kind in ("counterbore", "counterbore_pan", "countersink")
+        for size in _HOLE_WIZARD_SIZES[kind]
+    },
+}
+# Depth of the screw-head recess SW cuts for each size (mm), measured on SW 2026.
+# Only for refusing a blind hole that is shallower: SW cuts the full recess
+# anyway and leaves a pillar standing in it, without an error.
+_HEAD_RECESS_DEPTH_MM = {
+    kind: dict(zip(_HEAD_SIZES, depths))
+    for kind, depths in {
+        "counterbore": (2.4, 2.9, 3.4, 4.4, 5.4, 6.4, 8.6, 10.6),
+        "counterbore_pan": (1.6, 2.1, 2.4, 3.1, 3.7, 4.6, 6.0, 7.5),
+        "countersink": (1.0, 1.3, 1.45, 2.45, 2.45, 3.0, 4.15, 4.5),
+    }.items()
+}
+
+
+def _require_hole_depth(hole_type: str, size: str, end_condition: str, depth_mm: float) -> None:
+    """Blind holes need a depth, and one that clears the screw-head recess."""
+    if end_condition != "blind":
+        return
+    if depth_mm <= 0:
+        raise ValueError("depth_mm must be positive when end_condition='blind'")
+    recess = _HEAD_RECESS_DEPTH_MM.get(hole_type, {}).get(size, 0.0)
+    if depth_mm <= recess:
+        raise ValueError(
+            f"depth_mm={depth_mm} is not deeper than the {size} {hole_type} recess "
+            f"({recess} mm). depth_mm is the TOTAL depth, recess included: go "
+            "deeper, or use end_condition='through_all'."
+        )
+
+
+def _hole_positions_on_face(
+    positions_mm: list | None,
+    centroid_mm: list[float],
+    normal: list[float] | None,
+    box_mm: list[float] | None,
+) -> list[list[float]]:
+    """The hole centers, in part coordinates. Default: the face's centroid.
+
+    Refuses a point off the face's plane or outside its bounding box, and repeated
+    points, so a wrong coordinate is an error and never a hole somewhere else."""
+    if positions_mm is None:
+        return [[float(v) for v in centroid_mm]]
+    if not isinstance(positions_mm, (list, tuple)) or not positions_mm:
+        raise ValueError("positions_mm must be a non-empty list of [x, y, z] points")
+    out: list[list[float]] = []
+    for i, p in enumerate(positions_mm):
+        if not isinstance(p, (list, tuple)) or len(p) != 3:
+            raise ValueError(
+                f"positions_mm[{i}] must be [x, y, z] in part coordinates; got {p!r}"
+            )
+        q = [float(v) for v in p]
+        if normal is not None:
+            off = sum((q[k] - float(centroid_mm[k])) * normal[k] for k in range(3))
+            if abs(off) > 0.01:
+                raise ValueError(
+                    f"positions_mm[{i}]={q} is {abs(off):.3f} mm off the plane of "
+                    f"the face at {list(centroid_mm)}"
+                )
+        if box_mm is not None and any(
+            not box_mm[k] - 0.01 <= q[k] <= box_mm[k + 3] + 0.01 for k in range(3)
+        ):
+            raise ValueError(
+                f"positions_mm[{i}]={q} is outside the face at {list(centroid_mm)}"
+            )
+        if any(max(abs(a - b) for a, b in zip(q, r)) < 0.01 for r in out):
+            raise ValueError(f"positions_mm[{i}]={q} repeats an earlier position")
+        out.append(q)
+    return out
+
+
 # Backward-compat alias — kept so existing hole_wizard mock code works
 # without a same-PR rename. New code should use _ISO_HOLE_BORE_MM.
 _MOCK_HOLE_DIAMETER_MM = _ISO_HOLE_BORE_MM
+
+# HoleWizard5: "not specified, use the standard's value". 0.0 is NOT a default —
+# SW takes it literally: a tap with Diameter 0.0 is cut at 25.4 mm whatever the
+# size, and a counterbore with ScrewFit 0.0 gets a close-fit bore. Live, SW 2026.
+_HOLE_WIZARD_UNSET = -1.0
+# swWzdHoleCosmeticThreadTypes_e. SW's own default (None = 0) bores the threaded
+# length out to the NOMINAL size; with a cosmetic thread the hole stays at tap drill.
+_SW_COSMETIC_THREAD_WITH_CALLOUT = 1
+
+
+def _hole_wizard5_args(
+    hole_type: str, size: str, end_condition: str, depth_mm: float, thread_class: str
+) -> tuple:
+    """The 27 HoleWizard5 arguments, in order. The bore diameter is always sent,
+    so the hole cut is the one reported; the rest is left to the standard, except
+    a blind tap's thread depth: the standard 2 x nominal, capped at the hole depth."""
+    generic_hole_type, fastener_type_index = _HOLE_TYPE_TO_SW[hole_type]
+    blind = end_condition == "blind"
+    values = [_HOLE_WIZARD_UNSET] * 12  # Value1-12; meaning depends on hole type
+    if hole_type == "tap":
+        if blind:
+            values[0] = min(2.0 * float(size[1:]), float(depth_mm)) * _M_PER_MM
+        values[6] = float(_SW_COSMETIC_THREAD_WITH_CALLOUT)
+    return (
+        generic_hole_type,                       # 1  GenericHoleType
+        _SW_STANDARD_ISO,                        # 2  StandardIndex (ISO)
+        fastener_type_index,                     # 3  FTI
+        size,                                    # 4  SSize ("M8" etc.)
+        _SW_END_COND_BLIND if blind else _SW_END_COND_THROUGH_ALL,  # 5 (VT_I2)
+        _ISO_HOLE_BORE_MM[(hole_type, size)] * _M_PER_MM,           # 6 Diameter (m)
+        float(depth_mm) * _M_PER_MM if blind else _HOLE_WIZARD_UNSET,  # 7 Depth (m)
+        _HOLE_WIZARD_UNSET,                      # 8  Length (slot only)
+        *values,                                 # 9-20 Value1-12
+        thread_class if hole_type == "tap" else "",  # 21 ThreadClass
+        False,                                   # 22 RevDir
+        True,                                    # 23 FeatureScope
+        True,                                    # 24 AutoSelect
+        False,                                   # 25 AssemblyFeatureScope
+        False,                                   # 26 AutoSelectComponents
+        False,                                   # 27 PropagateFeatureToParts
+    )
 
 # IFeatureManager.InsertProtrusionSwept4 — DISPID 256, 20 args. Verified
 # from gen_py at Temp\gen_py\3.14\83A33D31-...x0x34x0.py:24342. Late
@@ -759,8 +902,8 @@ _INSERT_CUT_SWEPT5_ARGS = (
     (3, 1),                              # Direction
 )
 
-# Spanish-locale default reference plane names (Pieza1's locale).
-# These map to standard SW UI names: Alzado=Front, Planta=Top, Vista lateral=Right.
+# SolidWorks UI-locale aliases for the default reference planes (e.g. a
+# Spanish-language install): Alzado=Front, Planta=Top, Vista lateral=Right.
 _REFERENCE_PLANES_ES = {
     "front": "Alzado",
     "top":   "Planta",
@@ -769,7 +912,7 @@ _REFERENCE_PLANES_ES = {
 _VALID_PLANE_NAMES = tuple(_REFERENCE_PLANES_ES.keys()) + tuple(_REFERENCE_PLANES_ES.values())
 
 # Cross-locale synonyms per canonical plane key. Plane names are stored in the
-# DOCUMENT (not the install), so a Spanish SW routinely opens parts that carry
+# DOCUMENT (not the install), so a localized SW routinely opens parts that carry
 # "Front Plane"/"Top Plane"/"Right Plane" (imported files, English templates).
 # Selection helpers walk these candidates in order; first selectable name wins.
 _PLANE_SYNONYMS = {
@@ -777,6 +920,15 @@ _PLANE_SYNONYMS = {
     "top":   ("Planta", "Top Plane", "Top"),
     "right": ("Vista lateral", "Right Plane", "Right"),
 }
+
+
+# Every spelling of the 3 default planes accepted across locales, lowercased.
+# The mock validates against this so the dual-input plane-name contract stays
+# aligned with the WinCom candidate walk below.
+_PLANE_NAME_ALIASES = frozenset(
+    set(_PLANE_SYNONYMS)
+    | {c.lower() for cands in _PLANE_SYNONYMS.values() for c in cands}
+)
 
 
 def _plane_name_candidates(name: str) -> list[str]:
@@ -841,6 +993,26 @@ _ADD_MATE3_ARGS = (
 )
 
 
+def _com_get(obj, name: str):
+    """A no-arg COM getter that may return an OBJECT.
+
+    Late binding hands back the object already, and `_call` would then call it
+    again (its default member) and raise "Member not found"."""
+    value = getattr(obj, name)
+    if hasattr(value, "_oleobj_") or not callable(value):
+        return value
+    return value()
+
+
+def _wrap_com(obj):
+    """A usable object from a bare COM pointer (anything else is returned)."""
+    if not hasattr(obj, "Invoke"):
+        return obj
+    from win32com.client import Dispatch
+
+    return Dispatch(obj)
+
+
 def _call(maybe_method):
     """Invoke a no-arg COM method, or return its already-evaluated value.
 
@@ -851,6 +1023,65 @@ def _call(maybe_method):
     so call sites stay readable: `_call(model.GetTitle)`.
     """
     return maybe_method() if callable(maybe_method) else maybe_method
+
+
+def _same_doc_path(a: str, b: str) -> bool:
+    """True when two document paths name the same file the way SolidWorks sees
+    it: Windows semantics (case-insensitive, `/` == `\\`, `..` collapsed) even
+    on a non-Windows dev box, since SW paths are always Windows paths."""
+    import ntpath
+
+    def _norm(p: str) -> str:
+        return ntpath.normcase(ntpath.normpath(str(p).strip()))
+
+    return bool(a) and bool(b) and _norm(a) == _norm(b)
+
+
+def _feature_name_or(com_feature, fallback: str) -> str:
+    """Read IFeature.Name defensively, falling back to a placeholder.
+
+    Used right after a feature is successfully created: a failed name read
+    must not turn that success into an exception.
+    """
+    try:
+        return str(_call(com_feature.Name))
+    except Exception:
+        return fallback
+
+
+def _invoke_dispid(obj, member: str, default_dispid: int, flags: int = 1):
+    """Invoke a COM member pywin32 late binding can't reach by name.
+
+    Several SW interfaces hit the "Member not found" name-invoke wall
+    (IComponent2.GetBody, IFeature.GetSpecificFeature2 on newer mate types,
+    IMateEntity2.ReferenceComponent, ...) even though GetIDsOfNames resolves
+    their DISPID. This is the ONE copy of the DISPID+InvokeTypes+Dispatch
+    ceremony: resolve the DISPID by name (falling back to the verified-live
+    `default_dispid`), invoke with `flags` (1 = DISPATCH_METHOD,
+    2 = DISPATCH_PROPERTYGET) expecting a VT_DISPATCH return, and wrap the
+    result in a dynamic dispatch. Returns None when every route fails.
+    """
+    try:
+        ole = obj._oleobj_
+    except Exception:
+        return None
+    dispid = default_dispid
+    try:
+        dispid = ole.GetIDsOfNames(0, member)
+    except Exception:
+        pass
+    for did in dict.fromkeys((dispid, default_dispid)):
+        try:
+            raw = ole.InvokeTypes(did, 0, flags, (9, 0), ())
+        except Exception:
+            continue
+        if raw is not None:
+            try:
+                import win32com.client.dynamic
+                return win32com.client.dynamic.Dispatch(raw)
+            except Exception:
+                return raw
+    return None
 
 
 # HRESULTs that mean "the SolidWorks COM channel is dead" — the process was
@@ -891,12 +1122,37 @@ def _is_dead_com(exc: Exception) -> bool:
     return (hr & 0xFFFFFFFF) in _DEAD_COM_HRESULTS
 
 
+# "SW is alive but can't take this call right now" (modal dialog, long rebuild).
+#   0x80010001 RPC_E_CALL_REJECTED, 0x8001010A RPC_E_SERVERCALL_RETRYLATER
+_BUSY_COM_HRESULTS = frozenset({0x80010001, 0x8001010A})
+
+
+def _handle_is_dead(sw: object) -> bool:
+    """True if a cached Application handle no longer reaches SolidWorks.
+
+    Asks the raw IDispatch for a name the Application always has. This can't be
+    done through the pywin32 wrapper: `CDispatch.__getattr__` swallows the COM
+    error of a failed name lookup and raises a bare AttributeError, so a dead
+    channel looks like a missing member and `_is_dead_com` never sees it. Any
+    failure other than "busy" means the handle is unusable. No side effects.
+    """
+    ole = getattr(sw, "_oleobj_", None)
+    if ole is None:
+        return False
+    try:
+        ole.GetIDsOfNames("ActiveDoc")
+    except Exception as exc:  # noqa: BLE001
+        hr = getattr(exc, "hresult", None)
+        return not (isinstance(hr, int) and (hr & 0xFFFFFFFF) in _BUSY_COM_HRESULTS)
+    return False
+
+
 _VALID_COMPONENT_STATES = ("suppressed", "resolved", "lightweight")
 
 # Maps a face-position string to (axis, sign) in the component's LOCAL frame.
 # "top" = +Y normal (standard SW convention with Y up in the Front plane sketch),
 # "front" = -Z normal (the original sketch face for an extrusion in +Z direction).
-# These conventions assume Pieza-style box geometry; rotated components in the
+# These conventions assume simple box-part geometry; rotated components in the
 # assembly may need the LLM to specify the "world" frame instead — currently
 # unsupported.
 _FACE_POSITIONS = {
@@ -908,6 +1164,8 @@ _FACE_POSITIONS = {
     "back":   ("Z", +1),
 }
 _VALID_FACE_POSITIONS = tuple(_FACE_POSITIONS.keys())
+# Reverse map for failure diagnosis: (axis, sign) -> position name.
+_POSITION_BY_AXIS_SIGN = {v: k for k, v in _FACE_POSITIONS.items()}
 
 # For each face position, the opposite-direction face on the same axis.
 _OPPOSITE_FACE = {
@@ -1119,6 +1377,119 @@ def _validate_pattern_feature_names(
         )
 
 
+# Neutral formats open_document imports (ISldWorks.LoadFile4) as a new part.
+_IMPORT_EXTENSIONS = (".step", ".stp", ".igs", ".iges", ".x_t", ".x_b", ".sat")
+
+_BOSS_END_CONDITIONS = {"blind": 0, "through_all": 1, "up_to_next": 2, "mid_plane": 6}
+
+
+def _validate_draft_deg(draft_deg: float) -> None:
+    if not -89.0 < draft_deg < 89.0:
+        raise ValueError(f"draft_deg must be between -89 and 89; got {draft_deg}")
+
+
+def _vector3(name: str, value) -> list[float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ValueError(f"{name} must be [x, y, z]; got {value!r}")
+    return [float(v) for v in value]
+
+
+def _validate_plane_points(points_mm) -> list[list[float]]:
+    """Three points that are not on one line."""
+    if not isinstance(points_mm, (list, tuple)) or len(points_mm) != 3:
+        raise ValueError("points_mm must be exactly three [x, y, z] points")
+    a, b, c = (_vector3("points_mm entry", p) for p in points_mm)
+    u, v = [b[i] - a[i] for i in range(3)], [c[i] - a[i] for i in range(3)]
+    n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]
+    if math.hypot(*n) <= 1e-6 * max(math.hypot(*u) * math.hypot(*v), 1e-9):
+        raise ValueError("points_mm are on one line; they do not define a plane")
+    return [a, b, c]
+
+
+def _validate_rigid_move(
+    translate_mm, rotate_axis, rotate_deg: float, rotate_point_mm,
+) -> tuple[list[float], list[float], list[float]]:
+    """(translation, rotation point, rotation in degrees per axis) of a move."""
+    t = _vector3("translate_mm", translate_mm) if translate_mm is not None else [0.0] * 3
+    r = [0.0] * 3
+    if rotate_deg:
+        if rotate_axis not in ("x", "y", "z"):
+            raise ValueError("rotate_axis must be 'x', 'y' or 'z' when rotate_deg is given")
+        r["xyz".index(rotate_axis)] = float(rotate_deg)
+    elif rotate_axis is not None:
+        raise ValueError("rotate_axis was given without rotate_deg")
+    return t, _vector3("rotate_point_mm", rotate_point_mm or [0, 0, 0]), r
+
+
+def _validate_face_indices(face_indices) -> None:
+    if not isinstance(face_indices, (list, tuple)) or not face_indices:
+        raise ValueError("no faces given: pass face_indices or a selector")
+    for f in face_indices:
+        if not isinstance(f, dict) or "index" not in f:
+            raise ValueError(
+                f"face_indices entries must be {{'body_name', 'index'}} from list_faces; got {f!r}"
+            )
+
+
+def _validate_move_faces(offset_mm, translate_mm, rotate_axis, rotate_deg, rotate_point_mm):
+    """Exactly one of offset / translate / rotate; returns _validate_rigid_move's tuple."""
+    modes = [bool(offset_mm), translate_mm is not None, bool(rotate_deg)]
+    if sum(modes) != 1:
+        raise ValueError("pass exactly one of offset_mm (non-zero), translate_mm or rotate_deg")
+    move = _validate_rigid_move(translate_mm, rotate_axis, rotate_deg, rotate_point_mm)
+    if translate_mm is not None and not any(move[0]):
+        raise ValueError("translate_mm must not be all zeros")
+    return move
+
+
+_COMBINE_OPERATIONS = {"add": 15903, "subtract": 15902, "common": 15901}  # swBodyOperationType_e
+
+
+def _validate_combine(operation: str, body_names) -> None:
+    if operation not in _COMBINE_OPERATIONS:
+        raise ValueError(f"operation must be one of {sorted(_COMBINE_OPERATIONS)}; got {operation!r}")
+    if not isinstance(body_names, (list, tuple)) or len(set(body_names)) < 2:
+        raise ValueError("body_names needs at least two different bodies (the first is the main body)")
+
+
+def _validate_move_body(translate_mm, rotate_axis, rotate_deg, rotate_point_mm, copies: int):
+    if copies < 0:
+        raise ValueError(f"copies must be 0 (move) or more; got {copies}")
+    move = _validate_rigid_move(translate_mm, rotate_axis, rotate_deg, rotate_point_mm)
+    if not any(move[0]) and not any(move[2]):
+        raise ValueError("pass translate_mm and/or rotate_axis + rotate_deg")
+    return move
+
+
+def _validate_spline_points(points_mm) -> list[list[float]]:
+    if not isinstance(points_mm, (list, tuple)) or len(points_mm) < 2:
+        raise ValueError("points_mm needs at least two [x, y] points")
+    points = []
+    for p in points_mm:
+        if not isinstance(p, (list, tuple)) or len(p) != 2:
+            raise ValueError(f"spline points are [x, y] in the sketch; got {p!r}")
+        points.append([float(p[0]), float(p[1])])
+    if any(a == b for a, b in zip(points, points[1:])):
+        raise ValueError("two consecutive spline points are the same")
+    return points
+
+
+def _validate_sheet_metal(k_factor: float, **positive: float) -> None:
+    for name, value in positive.items():
+        if value <= 0:
+            raise ValueError(f"{name} must be positive; got {value}")
+    if not 0.0 < k_factor <= 1.0:
+        raise ValueError(f"k_factor must be in (0, 1]; got {k_factor}")
+
+
+def _validate_loft(profile_sketch_names, guide_sketch_names) -> None:
+    if not isinstance(profile_sketch_names, (list, tuple)) or len(profile_sketch_names) < 2:
+        raise ValueError("profile_sketch_names needs at least two sketches, in loft order")
+    names = [*profile_sketch_names, *(guide_sketch_names or [])]
+    if len(set(names)) != len(names):
+        raise ValueError("every profile and guide must be a different sketch")
+
+
 def _validate_ref_plane_addressing(
     offset_from: str | None,
     face_centroid_mm: list[float] | None,
@@ -1127,8 +1498,8 @@ def _validate_ref_plane_addressing(
     """Shared validation for create_reference_plane inputs.
 
     A reference plane can be addressed two ways:
-      1. offset_from: a default plane name ("front"/"top"/"right" or
-         Spanish UI alias) — produces a plane parallel to that source
+      1. offset_from: a default plane name ("front"/"top"/"right" or a
+         UI-locale alias) — produces a plane parallel to that source
          plane at the given offset.
       2. face_centroid_mm: a 3-element [x, y, z] in mm — produces a
          plane parallel to the face whose centroid matches, offset by
@@ -1162,6 +1533,18 @@ def _validate_ref_plane_addressing(
                 f"face_centroid_mm must be a 3-element [x, y, z] "
                 f"list/tuple; got {face_centroid_mm!r}"
             )
+
+
+def _arc_direction(start_angle_deg: float, end_angle_deg: float, direction: str) -> str:
+    """'ccw' / 'cw'; "minor" becomes whichever of the two sweeps less than 180."""
+    if direction in ("ccw", "cw"):
+        return direction
+    if direction != "minor":
+        raise ValueError(f"direction must be 'ccw', 'cw' or 'minor'; got {direction!r}")
+    sweep = (end_angle_deg - start_angle_deg) % 360.0
+    if abs(sweep - 180.0) < 1e-6:
+        raise ValueError("a half circle has no shorter side: pass direction 'ccw' or 'cw'")
+    return "ccw" if sweep < 180.0 else "cw"
 
 
 def _arc_sweep_deg(
@@ -1423,6 +1806,7 @@ class Feature:
     name: str
     type: str
     dimensions: dict[str, float]
+    note: str | None = None  # something the caller should know about the result
 
 
 @dataclass
@@ -1448,6 +1832,9 @@ class Component:
     # place_and_mate verify against. None when the transform isn't readable.
     origin_mm: list[float] | None = None       # [x, y, z] of the part origin
     rotation_rows: list[float] | None = None   # 9 row-major 3x3 entries
+    # SW auto-fixes the first inserted component; a fixed component with no
+    # mates is the skeleton, not a floating part (verify_assembly_report).
+    fixed: bool = False
 
 
 @dataclass
@@ -1495,20 +1882,100 @@ class AssemblyInfo:
 # whose failure mode is "delete what was created." Shared so the mock, COM, and
 # add-in paths agree on the vocabulary.
 _BATCH_MUTATING_OPS = frozenset({
-    "create_sketch", "create_sketch_on_face", "edit_sketch", "set_sketch_exact_mode",
+    "create_sketch", "create_sketch_on_face", "set_sketch_exact_mode",
     "create_rectangle", "create_circle", "create_line", "create_arc", "create_slot",
     "add_sketch_dimension", "add_sketch_relation", "add_sketch_fillet", "add_sketch_chamfer",
     "create_reference_plane", "create_reference_axis",
     "extrude_sketch", "extrude_cut", "revolve_sketch", "revolve_cut",
     "sweep_sketch", "sweep_cut", "shell_part", "fillet", "chamfer", "hole_wizard",
     "linear_pattern", "circular_pattern", "mirror_feature",
+    "create_spline", "loft_sketches", "sheet_metal_base", "sheet_metal_bend",
+    "move_faces", "delete_faces", "combine_bodies", "move_body",
 })
 _BATCH_READONLY_OPS = frozenset({
     "get_bounding_box", "get_mass_properties", "get_active_part_info",
     "list_edges", "list_faces",
 })
 _BATCH_ALLOWED_OPS = _BATCH_MUTATING_OPS | _BATCH_READONLY_OPS
+# swDeleteSelectionOptions_e, read from swconst.tlb: Children=1, Absorbed=2,
+# Advanced=4. Absorbed also deletes the sketch a feature consumed, even one that
+# predates the batch (seen live), so the rollback must never pass it.
+_SW_DELETE_CHILDREN = 1
 _BATCH_FORBIDDEN = frozenset({"execute_batch", "begin_batch", "end_batch"})
+# A batch may not change a sketch that existed before it: the rollback deletes
+# only what the batch created, so edits to an existing sketch would survive a
+# failure under rolled_back=true. edit_sketch is refused outright, and drawing
+# ops must follow a sketch the batch opened itself (see _preflight_batch_ops).
+_PREBATCH_SKETCH_HINT = (
+    "A rollback can't undo changes to a sketch that existed before the batch: "
+    "run edit_sketch and the edits to that sketch as single calls, then batch the rest."
+)
+_BATCH_SKETCH_OPENING_OPS = frozenset({"create_sketch", "create_sketch_on_face"})
+_BATCH_SKETCH_CONTENT_OPS = frozenset({
+    "create_rectangle", "create_circle", "create_line", "create_arc", "create_slot",
+    "create_spline",
+    "add_sketch_dimension", "add_sketch_relation", "add_sketch_fillet", "add_sketch_chamfer",
+})
+
+
+def _exact_batch_ops(parsed: list[tuple[str, dict]]) -> set[int]:
+    """Indices of the drawing ops a batch draws in exact mode (AddToDB).
+
+    A batch gives every coordinate, so they are drawn as given. Left on,
+    automatic relations move earlier segments while later ones are added and a
+    closed outline of lines and arcs comes out open (live: a rounded L of 12
+    segments would not extrude). Not for a sketch that asks for relations,
+    dimensions or sketch fillets (they need merged endpoints), nor when the batch
+    sets the mode itself."""
+    if any(tool == "set_sketch_exact_mode" for tool, _ in parsed):
+        return set()
+    exact: set[int] = set()
+    group: list[int] = []
+    solver = False
+    for i, (tool, _args) in enumerate([*parsed, ("", {})]):
+        if tool in _BATCH_SKETCH_CONTENT_OPS:
+            solver = solver or tool.startswith("add_sketch_")
+            group.append(i)
+        else:
+            if not solver:
+                exact.update(group)
+            group, solver = [], False
+    return exact
+
+
+def _coerce_batch_op(i: int, op) -> tuple[str, dict]:
+    """Validate ONE execute_batch entry (see _coerce_batch_ops); raises ValueError."""
+    if not isinstance(op, dict) or "tool" not in op:
+        raise ValueError(f"execute_batch: ops[{i}] must be a dict with a 'tool' key")
+    tool = op["tool"]
+    if not isinstance(tool, str) or not tool.strip():
+        raise ValueError(f"execute_batch: ops[{i}].tool must be a non-empty string")
+    if tool.startswith("_") or tool in _BATCH_FORBIDDEN:
+        # Underscore-prefixed names would reach private client helpers
+        # (_connect, _route, ...); batch-control tools would recurse.
+        raise ValueError(
+            f"execute_batch: ops[{i}].tool {tool!r} is not allowed inside a batch"
+        )
+    if tool == "edit_sketch":
+        raise ValueError(
+            f"execute_batch: ops[{i}].tool 'edit_sketch' is not allowed inside a batch. "
+            + _PREBATCH_SKETCH_HINT
+        )
+    if tool not in _BATCH_ALLOWED_OPS:
+        # Allow-list, not deny-list: only ops the delete-created-features
+        # rollback can fully revert (geometry/sketch/feature + reads) may ride
+        # in a batch. Document/config/material/dimension/assembly ops would
+        # escape rollback, so they must run outside a batch.
+        raise ValueError(
+            f"execute_batch: ops[{i}].tool {tool!r} is not a batch-safe op. "
+            "Batches accept only sketch/reference/feature creation + read-only "
+            "ops (so an all-or-nothing rollback can revert a failure). Run "
+            "document/config/material/dimension/assembly ops outside a batch."
+        )
+    args = op.get("args") or {}
+    if not isinstance(args, dict):
+        raise ValueError(f"execute_batch: ops[{i}].args must be a dict")
+    return tool, args
 
 
 def _coerce_batch_ops(ops) -> list[tuple[str, dict]]:
@@ -1521,35 +1988,282 @@ def _coerce_batch_ops(ops) -> list[tuple[str, dict]]:
     """
     if not isinstance(ops, list):
         raise ValueError("execute_batch: 'ops' must be a list of {tool, args} dicts")
-    out: list[tuple[str, dict]] = []
+    return [_coerce_batch_op(i, op) for i, op in enumerate(ops)]
+
+
+# Ops that accept the single-call `selector` vocabulary inside a batch too
+# (tool -> selector kind). The Protocol methods take concrete addresses, so the
+# Python batch loops resolve the selector at dispatch time (the add-in resolves
+# in-process); the args it replaces are mutually exclusive with it.
+_BATCH_SELECTOR_TOOLS = {
+    "chamfer": "edge", "fillet": "edge", "create_sketch_on_face": "face",
+    "move_faces": "faces", "delete_faces": "faces",
+}
+_BATCH_SELECTOR_EXCLUSIVE = {
+    "faces": ("face_indices",),
+    "edge": ("edge_midpoints_mm", "edge_indices", "edge_circles"),
+    "face": ("face_centroid_mm",),
+}
+_PROTOCOL_SIG_CACHE: dict[str, inspect.Signature] = {}
+
+
+def _check_batch_op_args(tool: str, args: dict, addin_batch: bool = False) -> str | None:
+    """Bind one op's args against the target Protocol method signature (plus the
+    batch `selector` extension). Returns a problem description, or None if OK.
+    `addin_batch`: the batch runs in the add-in, the only path that resolves an
+    edge selector's scope 'new'/'last_feature'; the Python loops reject it here."""
+    sig = _PROTOCOL_SIG_CACHE.get(tool)
+    if sig is None:
+        sig = inspect.signature(getattr(SolidWorksClient, tool))
+        _PROTOCOL_SIG_CACHE[tool] = sig
+    accepted = [n for n in sig.parameters if n != "self"]
+    kind = _BATCH_SELECTOR_TOOLS.get(tool)
+    if kind:
+        accepted.append("selector")
+    a = dict(args)
+    if kind and "selector" in a:
+        sel = a.pop("selector")
+        both = [k for k in _BATCH_SELECTOR_EXCLUSIVE[kind] if a.get(k)]
+        if both:
+            return f"'selector' is mutually exclusive with {both}"
+        try:
+            if kind == "edge":
+                # scope new/last_feature is valid in-batch on the add-in path
+                # only (schema-check everything else with it stripped); the
+                # mock/COM loops would fail it mid-batch, so refuse it up front.
+                if isinstance(sel, dict) and sel.get("scope") in ("new", "last_feature"):
+                    if not addin_batch:
+                        return (
+                            f"selector scope {sel['scope']!r}: scope 'new'/'last_feature' "
+                            "requires the add-in batch path (this backend resolves "
+                            "selectors in Python) — use a filter, scope 'body:<name>' "
+                            "or edge_indices"
+                        )
+                    sel = {k: v for k, v in sel.items() if k != "scope"}
+                resolve_edge_selector([], sel)
+            else:
+                resolve_face_selector([], sel)
+        except ValueError as e:
+            return f"bad selector: {e}"
+        if kind == "face":
+            a["face_centroid_mm"] = [0.0, 0.0, 0.0]  # stands in for the resolved face
+        elif kind == "faces":
+            a["face_indices"] = [{"index": 0}]  # stands in for the resolved faces
+    unexpected = [k for k in a if k not in sig.parameters or k == "self"]
+    if unexpected:
+        return f"unexpected arg(s) {unexpected}; accepted: {accepted}"
+    try:
+        sig.bind(None, **a)
+    except TypeError:
+        missing = [
+            n for n, p in sig.parameters.items()
+            if n != "self" and p.default is inspect.Parameter.empty and n not in a
+        ]
+        return f"missing arg(s) {missing}; accepted: {accepted}"
+    return None
+
+
+def _preflight_batch_ops(ops, addin_batch: bool = False) -> dict | None:
+    """Validate a WHOLE op-list before any SolidWorks call: tool allow-list +
+    each op's args bound against its Protocol signature + no drawing before the
+    batch opened a sketch of its own (else it would draw into a sketch that
+    predates the batch, which the rollback can't undo). Returns the in-band
+    failure dict for the first bad op (nothing executed, applied=0), or None.
+    Raises ValueError only when `ops` itself is not a list. `addin_batch`: see
+    _check_batch_op_args (False = the stricter mock/COM-loop check)."""
+    if not isinstance(ops, list):
+        raise ValueError("execute_batch: 'ops' must be a list of {tool, args} dicts")
+    opened_sketch = False
     for i, op in enumerate(ops):
-        if not isinstance(op, dict) or "tool" not in op:
-            raise ValueError(f"execute_batch: ops[{i}] must be a dict with a 'tool' key")
-        tool = op["tool"]
-        if not isinstance(tool, str) or not tool.strip():
-            raise ValueError(f"execute_batch: ops[{i}].tool must be a non-empty string")
-        if tool.startswith("_") or tool in _BATCH_FORBIDDEN:
-            # Underscore-prefixed names would reach private client helpers
-            # (_connect, _route, ...); batch-control tools would recurse.
-            raise ValueError(
-                f"execute_batch: ops[{i}].tool {tool!r} is not allowed inside a batch"
-            )
-        if tool not in _BATCH_ALLOWED_OPS:
-            # Allow-list, not deny-list: only ops the delete-created-features
-            # rollback can fully revert (geometry/sketch/feature + reads) may ride
-            # in a batch. Document/config/material/dimension/assembly ops would
-            # escape rollback, so they must run outside a batch.
-            raise ValueError(
-                f"execute_batch: ops[{i}].tool {tool!r} is not a batch-safe op. "
-                "Batches accept only sketch/reference/feature creation + read-only "
-                "ops (so an all-or-nothing rollback can revert a failure). Run "
-                "document/config/material/dimension/assembly ops outside a batch."
-            )
-        args = op.get("args") or {}
-        if not isinstance(args, dict):
-            raise ValueError(f"execute_batch: ops[{i}].args must be a dict")
-        out.append((tool, args))
+        tool = op.get("tool") if isinstance(op, dict) else None
+        try:
+            tool, args = _coerce_batch_op(i, op)
+        except ValueError as e:
+            problem = str(e).replace("execute_batch: ", "")
+        else:
+            problem = _check_batch_op_args(tool, args, addin_batch)
+            if problem is None and tool in _BATCH_SKETCH_CONTENT_OPS and not opened_sketch:
+                problem = ("it draws into a sketch, but no earlier op in this batch opened "
+                           "one (create_sketch / create_sketch_on_face). " + _PREBATCH_SKETCH_HINT)
+            late = sorted(n for n in _batch_references(args) if n >= i) if problem is None else []
+            if late:
+                problem = f"${late[0]} must refer to an EARLIER op of this batch"
+            if problem is None:
+                opened_sketch = opened_sketch or tool in _BATCH_SKETCH_OPENING_OPS
+                continue
+        return {
+            "ok": False,
+            "failed_index": i,
+            "failed_tool": tool,
+            "error": f"op {i} {tool}: {problem}",
+            "applied": 0,
+        }
+    return None
+
+
+def _selector_edge_indices(client, selector: dict) -> tuple[list[dict], dict]:
+    """Resolve a declarative edge selector against `client.list_edges()` into
+    concrete (body_name, index) addresses + a {n, sample_points_mm} report.
+    Raises if malformed or nothing matches — never fillets the wrong edge."""
+    matched = resolve_edge_selector(client.list_edges(), selector)
+    if not matched:
+        raise SolidWorksError(("The selector matched no edges. Check geom/axis/radius, or use "
+            "list_edges to inspect the available edges."))
+    edge_indices = [
+        {"body_name": m.get("body_name"), "index": m.get("index")} for m in matched
+    ]
+    report = {
+        "n": len(matched),
+        "sample_points_mm": [_selector_rep_point(m) for m in matched[:5]],
+    }
+    return edge_indices, report
+
+
+def _selector_face_centroids(client, selector: dict) -> tuple[list[dict], list, dict]:
+    """Face twin of _selector_edge_indices over `client.list_faces()`: returns
+    (matched_faces, centroids, report). Raises if malformed or nothing matches."""
+    matched = resolve_face_selector(client.list_faces(), selector)
+    if not matched:
+        raise SolidWorksError(("The face selector matched no faces. Check geom/normal_axis/axis/area, or use "
+            "list_faces to inspect."))
+    centroids = [m.get("centroid_mm") for m in matched]
+    report = {"n": len(matched), "sample_points_mm": centroids[:5]}
+    return matched, centroids, report
+
+
+def _selector_face_indices(client, selector: dict) -> tuple[list[dict], dict]:
+    """Like _selector_edge_indices, for tools that take face_indices. Indices tell
+    coaxial faces apart; their centroids (box midpoints) can be the same point."""
+    matched, _centroids, report = _selector_face_centroids(client, selector)
+    return [{"body_name": m.get("body_name"), "index": m.get("index")} for m in matched], report
+
+
+def _single_face_centroid(matched: list, centroids: list):
+    """A sketch needs EXACTLY one face; raise the shared ambiguity error else."""
+    if len(matched) != 1:
+        raise SolidWorksError((f"The selector matched {len(matched)} faces; a sketch needs EXACTLY one. "
+            "Add pick:'first' or refine the filter (normal_axis/axis/area)."))
+    return centroids[0]
+
+
+def _batch_references(args: dict) -> set[int]:
+    """Op indices referred to as "$N" anywhere in the top level of `args`."""
+    found = set()
+    for v in args.values():
+        for x in v if isinstance(v, list) else [v]:
+            if isinstance(x, str) and x[:1] == "$" and x[1:].isdigit():
+                found.add(int(x[1:]))
+    return found
+
+
+def _resolve_batch_references(args: dict, results: list[dict]) -> dict:
+    """Replace "$N" by the name of what op N of this batch created (a feature,
+    sketch, plane or axis). Those names depend on the SolidWorks language and on
+    the features already there, so they cannot be written in advance."""
+    if not _batch_references(args):
+        return args
+
+    def swap(x):
+        if not (isinstance(x, str) and x[:1] == "$" and x[1:].isdigit()):
+            return x
+        out = results[int(x[1:])]["result"]
+        name = out.get("name") if isinstance(out, dict) else None
+        if not name:
+            raise ValueError(f"{x} refers to an op that did not create anything with a name")
+        return name
+
+    return {k: [swap(x) for x in v] if isinstance(v, list) else swap(v) for k, v in args.items()}
+
+
+def _resolve_batch_selector(client, tool: str, args: dict) -> tuple[dict, dict | None]:
+    """Dispatch-time selector resolution for the Python batch loops (mock/COM):
+    reads the LIVE edges/faces (earlier ops may have just created them) and
+    swaps `selector` for the concrete address the Protocol method takes, exactly
+    as the single-call server tools do. Returns (args, selector_report|None)."""
+    kind = _BATCH_SELECTOR_TOOLS.get(tool)
+    if not kind or "selector" not in args:
+        return args, None
+    args = dict(args)
+    selector = args.pop("selector")
+    if kind == "edge":
+        args["edge_indices"], report = _selector_edge_indices(client, selector)
+    elif kind == "faces":
+        args["face_indices"], report = _selector_face_indices(client, selector)
+    else:
+        matched, centroids, report = _selector_face_centroids(client, selector)
+        args["face_centroid_mm"] = _single_face_centroid(matched, centroids)
+    return args, report
+
+
+def _batch_rollback_report(
+    pre_names: list[str] | None,
+    post_names: list[str] | None,
+    removed: int,
+    features_remaining: int,
+) -> dict:
+    """Truthful post-rollback fields shared by every backend's failure dict:
+    rolled_back only when the tree is back to its pre-batch names; the names the
+    batch left behind otherwise, plus missing_features (pre-batch names gone
+    after the rollback — an over-eager undo) when any. features_remaining uses
+    the receipt measure."""
+    missing: list[str] = []
+    if pre_names is None or post_names is None:
+        leftover: list[str] = []
+        rolled = False
+    else:
+        pre_set, post_set = set(pre_names), set(post_names)
+        leftover = [n for n in post_names if n not in pre_set]
+        missing = [n for n in pre_names if n not in post_set]
+        rolled = not leftover and not missing and len(post_names) == len(pre_names)
+    out = {
+        "rolled_back": rolled,
+        "rollback_removed": max(0, int(removed)),
+        "rollback_leftover": leftover,
+        "features_remaining": features_remaining,
+    }
+    if not rolled:
+        out["leftover_features"] = leftover
+    if missing:
+        out["missing_features"] = missing
     return out
+
+
+def _sketch_state_note(active: bool, name: str | None, expected: str | None) -> str:
+    """Tail for a failed sketch-consuming feature, built from a LIVE read
+    AFTER the failure — never an assumed re-open. The C# add-in emits the
+    same shape: 'sketch_state: active=<true|false> name=<name|none>'."""
+    state = f"sketch_state: active={'true' if active else 'false'} name={name or 'none'}"
+    # "Croquis?" = open but its name is unreadable: can't prove it differs.
+    if active and (expected is None or name in (expected, "Croquis?")):
+        return f"{state}. Sketch '{name}' is open for editing."
+    if active:
+        return f"{state}. A different sketch is open (not '{expected}')."
+    target = f"edit_sketch('{expected}')" if expected else "edit_sketch"
+    return f"{state}. The sketch is NOT open: reopen it with {target} before fixing the profile."
+
+
+def _stamp_sketch_after_rollback(failure: dict, state: tuple[bool, str | None] | None) -> dict:
+    """Stamp the LIVE post-rollback sketch state on a batch failure dict.
+
+    A failed extrude/cut's error carries a 'sketch_state:' tail read at the
+    failure — BEFORE the batch rollback, which then removes that very sketch,
+    so acting on the tail (edit_sketch, fix the profile) loops. ``state`` is
+    (active, name) re-read AFTER the rollback, or None when that read failed:
+    the key is then omitted, never guessed. Adds sketch_state_after_rollback
+    {active, name} and, on an error text carrying the tail, a clause saying
+    which read is which. The C# add-in's ExecuteBatch emits the same."""
+    if state is None:
+        return failure
+    active = bool(state[0])
+    name = state[1] if active else None
+    failure["sketch_state_after_rollback"] = {"active": active, "name": name}
+    err = failure.get("error")
+    if isinstance(err, dict):
+        after = f"active={'true' if active else 'false'} name={name or 'none'}"
+        text = err.get("message")
+        if isinstance(text, str) and "sketch_state:" in text:
+            err["message"] = text + f" (read BEFORE the rollback; after it: {after})"
+    return failure
 
 
 def _batch_jsonify(value):
@@ -1575,9 +2289,26 @@ _SELECTOR_AXIS_INDEX = {"x": 0, "y": 1, "z": 2}
 _SELECTOR_TOP_KEYS = frozenset({"type", "filter", "sort", "pick", "scope"})
 _SELECTOR_FILTER_KEYS = frozenset({
     "geom", "axis", "min_mm", "max_mm", "at_mm", "tol_mm",
-    "radius_mm", "radius_tol_mm", "body",
+    "radius_mm", "radius_tol_mm", "body", "within_mm", "closed",
 })
 _SELECTOR_SORT_KEYS = frozenset({"axis", "dir"})
+
+
+def _selector_region(flt: dict) -> list[float] | None:
+    """The filter's within_mm box [x0, y0, z0, x1, y1, z1], or None."""
+    box = flt.get("within_mm")
+    if box is None:
+        return None
+    if not isinstance(box, (list, tuple)) or len(box) != 6 or any(
+        float(box[i]) > float(box[i + 3]) for i in range(3)
+    ):
+        raise ValueError("selector.filter.within_mm must be [x0,y0,z0,x1,y1,z1] with min <= max")
+    return [float(v) for v in box]
+
+
+def _in_region(point, box: list[float]) -> bool:
+    return point is not None and all(
+        box[i] - 1e-3 <= float(point[i]) <= box[i + 3] + 1e-3 for i in range(3))
 
 
 def _selector_rep_point(edge: dict) -> list | None:
@@ -1599,9 +2330,11 @@ def resolve_edge_selector(edges: list[dict], selector: dict) -> list[dict]:
         "geom": "circle"|"line"|"arc"|"other"|"any",  # match edge["type"]
         "body": "<body_name>",                        # restrict to one body
         "radius_mm": float, "radius_tol_mm": float,   # circle radius (default tol 0.1)
+        "closed": bool,                               # full circles only / open edges only
         "axis": "x"|"y"|"z",                          # position axis for the next 3
         "at_mm": float, "tol_mm": float,              # position == at_mm ± tol (default 0.5)
         "min_mm": float, "max_mm": float,             # OR position within [min,max]
+        "within_mm": [x0, y0, z0, x1, y1, z1],        # its position inside this box
       },
       "sort": {"axis": "x"|"y"|"z"|"radius", "dir": "asc"|"desc"},
       "pick": "all"|"first"|"last"|<int>|[<int>, ...] # into the filtered+sorted list
@@ -1651,9 +2384,26 @@ def resolve_edge_selector(edges: list[dict], selector: dict) -> list[dict]:
         axis_idx = _SELECTOR_AXIS_INDEX.get(str(axis_key).lower())
         if axis_idx is None:
             raise ValueError("selector.filter.axis must be 'x', 'y' or 'z'")
+    _positional = [k for k in ("at_mm", "min_mm", "max_mm") if k in flt]
+    if _positional and axis_idx is None:
+        raise ValueError(
+            f"selector.filter has position key(s) {_positional} but no 'axis' "
+            "— pass axis 'x'|'y'|'z', otherwise the position filter would "
+            "silently match every edge"
+        )
+
+    region = _selector_region(flt)
 
     def _passes(edge: dict) -> bool:
         etype = str(edge.get("type", "other")).lower()
+        if region is not None and not _in_region(_selector_rep_point(edge), region):
+            return False
+        if "closed" in flt and bool(flt["closed"]) != (
+                edge.get("center_mm") is not None and edge.get("midpoint_mm") is None):
+            return False
+        # list_edges calls every circular edge "circle"; an arc is one that is not closed.
+        if geom == "arc" and etype == "circle" and edge.get("midpoint_mm") is not None:
+            etype = "arc"
         if geom != "any" and etype != geom:
             return False
         if "body" in flt and edge.get("body_name") != flt["body"]:
@@ -1733,6 +2483,7 @@ _FACE_TOP_KEYS = frozenset({"type", "filter", "sort", "pick", "scope"})
 _FACE_FILTER_KEYS = frozenset({
     "geom", "axis", "min_mm", "max_mm", "at_mm", "tol_mm",
     "normal_axis", "min_area_mm2", "max_area_mm2", "body",
+    "radius_mm", "radius_tol_mm", "within_mm", "direction",
 })
 # face normal pointing "along" one of the signed world axes (planar faces)
 _NORMAL_AXES = {
@@ -1756,6 +2507,9 @@ def resolve_face_selector(faces: list[dict], selector: dict) -> list[dict]:
         "normal_axis": "+x"|"-x"|"+y"|"-y"|"+z"|"-z",   # planar: normal points along
         "axis": "x"|"y"|"z", "at_mm"/"tol_mm" or "min_mm"/"max_mm",  # centroid pos
         "min_area_mm2": float, "max_area_mm2": float,
+        "radius_mm": float, "radius_tol_mm": float,     # cylindrical (default tol 0.1)
+        "direction": "x"|"y"|"z",                       # cylinder/cone axis runs along
+        "within_mm": [x0, y0, z0, x1, y1, z1],          # the WHOLE face inside this box
       },
       "sort": {"axis": "x"|"y"|"z"|"area", "dir": "asc"|"desc"},
       "pick": "all"|"first"|"last"|<int>|[<int>, ...],
@@ -1796,6 +2550,13 @@ def resolve_face_selector(faces: list[dict], selector: dict) -> list[dict]:
         axis_idx = _SELECTOR_AXIS_INDEX.get(str(flt["axis"]).lower())
         if axis_idx is None:
             raise ValueError("selector.filter.axis must be 'x', 'y' or 'z'")
+    _positional = [k for k in ("at_mm", "min_mm", "max_mm") if k in flt]
+    if _positional and axis_idx is None:
+        raise ValueError(
+            f"selector.filter has position key(s) {_positional} but no 'axis' "
+            "— pass axis 'x'|'y'|'z', otherwise the position filter would "
+            "silently match every face"
+        )
     na_idx = na_sign = None
     if flt.get("normal_axis") is not None:
         na = _NORMAL_AXES.get(str(flt["normal_axis"]).lower())
@@ -1803,7 +2564,27 @@ def resolve_face_selector(faces: list[dict], selector: dict) -> list[dict]:
             raise ValueError("selector.filter.normal_axis must be +x/-x/+y/-y/+z/-z")
         na_idx, na_sign = na
 
+    region = _selector_region(flt)
+    direction = None
+    if flt.get("direction") is not None:
+        direction = _SELECTOR_AXIS_INDEX.get(str(flt["direction"]).lower())
+        if direction is None:
+            raise ValueError("selector.filter.direction must be 'x', 'y' or 'z'")
+
     def _passes(face: dict) -> bool:
+        if region is not None:
+            fb = face.get("box_mm") or [*(face.get("centroid_mm") or [math.inf] * 3)] * 2
+            if not (_in_region(fb[:3], region) and _in_region(fb[3:], region)):
+                return False
+        if direction is not None:
+            a = face.get("axis")
+            if a is None or abs(float(a[direction])) < 0.999:
+                return False
+        if "radius_mm" in flt:
+            r = face.get("radius_mm")
+            if r is None or abs(float(r) - float(flt["radius_mm"])) > float(
+                flt.get("radius_tol_mm", 0.1)):
+                return False
         if geom != "any" and str(face.get("type", "other")).lower() != geom:
             return False
         if "body" in flt and face.get("body_name") != flt["body"]:
@@ -1926,6 +2707,266 @@ def _describe_feature_from_features(feature_name: str, features, source: str) ->
     }
 
 
+def _norm_material_text(text: str) -> str:
+    """Casefold + strip diacritics so 'aleacion' matches 'Aleación' (UI-locale names)."""
+    decomposed = unicodedata.normalize("NFD", text)
+    return "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
+
+
+def _parse_sldmat(path: str) -> dict[str, list[str]]:
+    """Parse a .sldmat XML database into {classification: [material names]}.
+
+    The .sldmat schema: root <mstns:materials> (namespaced) containing
+    UN-namespaced <classification name="..."> elements, each holding
+    <material name="..."> children. Files ship UTF-16 with an XML
+    declaration, which ElementTree honors. Raises on unreadable/invalid
+    files — callers decide whether that is fatal.
+    """
+    import xml.etree.ElementTree as ET
+
+    root = ET.parse(path).getroot()
+    catalog: dict[str, list[str]] = {}
+    for cls in root.iter("classification"):
+        cls_name = cls.get("name") or "(unclassified)"
+        names = [m.get("name") for m in cls.iter("material") if m.get("name")]
+        if names:
+            catalog.setdefault(cls_name, []).extend(names)
+    return catalog
+
+
+def _build_materials_result(
+    databases: list[tuple[str, dict[str, list[str]] | None, str | None]],
+    query: str | None,
+    limit: int,
+) -> dict:
+    """Shared list_materials body (mock + COM): filter, cap, and shape.
+
+    `databases` is a list of (path, catalog, error) — catalog is
+    {classification: [names]} for a parsed DB, error a message for an
+    unreadable one. A query matches a material when its normalized text
+    appears in the material name OR its classification name.
+    """
+    if query is not None and not isinstance(query, str):
+        raise ValueError(f"query must be a string or None; got {type(query).__name__}")
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError(f"limit must be a positive int; got {limit!r}")
+
+    norm_query = _norm_material_text(query) if query and query.strip() else ""
+    out_dbs: list[dict] = []
+    matched = 0
+    returned = 0
+    for path, catalog, error in databases:
+        if error is not None:
+            out_dbs.append({"path": path, "error": error})
+            continue
+        kept: dict[str, list[str]] = {}
+        count = 0
+        db_matched = 0
+        for cls_name, names in (catalog or {}).items():
+            cls_hit = norm_query and norm_query in _norm_material_text(cls_name)
+            for name in names:
+                if norm_query and not cls_hit and norm_query not in _norm_material_text(name):
+                    continue
+                matched += 1
+                db_matched += 1
+                if returned < limit:
+                    kept.setdefault(cls_name, []).append(name)
+                    returned += 1
+                    count += 1
+        if kept or db_matched or not norm_query:
+            # Per-DB `matched` keeps a limit-truncated DB honest: without it,
+            # a DB whose hits fell past the cap reads as having 0 materials
+            # (or, with a query, would vanish from the output entirely).
+            out_dbs.append(
+                {
+                    "path": path,
+                    "classifications": kept,
+                    "material_count": count,
+                    "matched": db_matched,
+                }
+            )
+    return {
+        "databases": out_dbs,
+        "matched": matched,
+        "returned": returned,
+        "truncated": matched > returned,
+        "query": query or "",
+    }
+
+
+# SolidWorks UI-locale aliases for common system materials: English name ->
+# the name a Spanish-language install uses. A HINT table only: an
+# alias is applied solely when it is present in the install's live catalog
+# (list_materials), so an entry can never invent a material. Literal
+# translations — a wrong entry is inert (absent from the catalog), not harmful.
+_MATERIAL_ALIASES_EN_ES = {
+    "Alloy Steel": "Acero aleado",
+    "Alloy Steel (SS)": "Acero aleado (SN)",
+    "Cast Alloy Steel": "Acero aleado fundido",
+    "Cast Carbon Steel": "Acero al carbono fundido",
+    "Plain Carbon Steel": "Acero al carbono no aleado",
+    "Cast Stainless Steel": "Acero inoxidable fundido",
+    "Wrought Stainless Steel": "Acero inoxidable forjado",
+    "AISI 1045 Steel": "Acero AISI 1045",
+    "1060 Alloy": "Aleación 1060",
+    "6061 Alloy": "Aleación 6061",
+    "6061-T6 Aluminum": "Aleación 6061-T6",
+    "6061-T6 (SS)": "Aleación 6061-T6 (SN)",
+    "7075-T6 (SS)": "Aleación 7075-T6 (SN)",
+    "Gray Cast Iron": "Fundición gris",
+    "Ductile Iron": "Fundición dúctil",
+    "Malleable Cast Iron": "Fundición maleable",
+    "Brass": "Latón",
+    "Copper": "Cobre",
+}
+_MATERIAL_ALIASES_NORM: dict[str, str] = {}
+for _en, _es in _MATERIAL_ALIASES_EN_ES.items():
+    _MATERIAL_ALIASES_NORM[_norm_material_text(_en)] = _es
+    _MATERIAL_ALIASES_NORM[_norm_material_text(_es)] = _en
+
+
+def _material_catalog_names(listing: dict) -> list[str]:
+    """Flatten a list_materials result into its material names (dedup, ordered)."""
+    names: list[str] = []
+    for db in (listing or {}).get("databases", []):
+        for cls_names in (db.get("classifications") or {}).values():
+            for n in cls_names:
+                if n not in names:
+                    names.append(n)
+    return names
+
+
+def _material_alias_for(name: str, catalog: list[str]) -> str | None:
+    """Deterministic locale alias for `name` that EXISTS in `catalog`, else None:
+    (1) the same name modulo case/accents, (2) the UI-locale alias table, (3) the
+    "(SS)"<->"(SN)" suffix swap. Never returns a name absent from the catalog."""
+    by_norm = {_norm_material_text(c): c for c in catalog}
+    norm = _norm_material_text(name.strip())
+    hit = by_norm.get(norm)
+    if hit is not None:
+        return hit if hit != name else None
+    alias = _MATERIAL_ALIASES_NORM.get(norm)
+    if alias is not None and _norm_material_text(alias) in by_norm:
+        return by_norm[_norm_material_text(alias)]
+    for a, b in (("(ss)", "(sn)"), ("(sn)", "(ss)")):
+        if norm.endswith(a):
+            swapped = by_norm.get(norm[: -len(a)] + b)
+            if swapped is not None:
+                return swapped
+    return None
+
+
+def _closest_material_names(name: str, catalog: list[str], n: int = 5) -> list[str]:
+    """Up to `n` catalog names closest to `name` (accent/case-insensitive)."""
+    by_norm = {_norm_material_text(c): c for c in catalog}
+    close = difflib.get_close_matches(
+        _norm_material_text(name), list(by_norm), n=n, cutoff=0.4
+    )
+    return [by_norm[c] for c in close]
+
+
+# Substring every backend's "name not applied" error carries (mock, COM, and
+# the C# add-in) — the ONLY failure the alias retry reacts to; a missing
+# document / bad database path is re-raised untouched.
+_MATERIAL_NOT_APPLIED_EN = "did not apply material"
+
+
+def apply_material_with_alias(client, name: str, database_path: str | None = None) -> dict:
+    """set_material with a deterministic locale fallback, shared by every backend:
+    try `name`; if SolidWorks does not apply it, retry ONCE with the catalog's
+    known UI-locale alias (e.g. 'Alloy Steel' -> 'Acero aleado' on a
+    Spanish-language install).
+    On a miss, raise listing the closest catalog names — never an invented one.
+    Every raise carries the backend's own error text (incl. the material that
+    is currently applied), flattened to one line."""
+    try:
+        return client.set_material(name=name, database_path=database_path)
+    except SolidWorksError as first:
+        if _MATERIAL_NOT_APPLIED_EN not in str(first):
+            raise
+        try:
+            catalog = _material_catalog_names(
+                client.list_materials(database_path=database_path, limit=100000)
+            )
+        except Exception:  # noqa: BLE001 — no readable catalog: report the original
+            raise first
+        # Detail = the backend's own message, flattened to one line. (A legacy
+        # add-in DLL's {type, es, en} error already arrives English-only: see
+        # addin_client._normalize_error.)
+        first_detail = " ".join(str(first).split())
+        if name in catalog:
+            # Exact catalog name, still not applied: no alias can help — the
+            # database (path) is the suspect, not the spelling.
+            raise SolidWorksError(
+                f"Material {name!r} exists in the catalog but SolidWorks did "
+                f"not apply it — check database_path. Detail: {first_detail}"
+            ) from first
+        alias = _material_alias_for(name, catalog)
+        if alias is None:
+            closest = _closest_material_names(name, catalog)
+            raise SolidWorksError(
+                f"SolidWorks did not apply material {name!r} and the catalog "
+                f"has no alias for it. Closest: {closest}. Pass a "
+                f"list_materials name verbatim. Detail: {first_detail}"
+            ) from first
+        try:
+            result = client.set_material(name=alias, database_path=database_path)
+        except SolidWorksError as retry:
+            retry_detail = " ".join(str(retry).split())
+            raise SolidWorksError(
+                f"Requested {name!r} → alias {alias!r}: "
+                + (retry_detail or "the alias was not applied either.")
+            ) from retry
+        if isinstance(result, dict):
+            result = {**result, "requested": name}
+        return result
+
+
+# Stamped on get_mass_properties when a sketch is in edit mode at read time —
+# the numbers are unreliable until it is exited (the C# add-in emits the same).
+_MASS_SKETCH_OPEN = {
+    "sketch_open": True,
+    "warning": "A sketch is open for editing: mass may be unreliable; exit "
+               "it and re-read.",
+}
+
+
+def _ensure_parent_dir(path: str) -> list[str]:
+    """save_as creates a missing parent folder (exist_ok) so a fresh output path
+    doesn't cost a failed save + a retry. Shared by the mock and COM drivers.
+    Returns the folders THIS call created, outermost first (the result's
+    created_dirs; _remove_created_dirs undoes them if the save then fails)."""
+    parent = os.path.dirname(path)
+    if not parent:
+        return []
+    missing: list[str] = []
+    d = os.path.abspath(parent)
+    while d and not os.path.isdir(d):
+        missing.insert(0, d)
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as e:
+        _remove_created_dirs([m for m in missing if os.path.isdir(m)])
+        raise SolidWorksError(
+            f"Could not create the destination folder {parent!r}: {e}"
+        ) from e
+    return missing
+
+
+def _remove_created_dirs(created: list[str]) -> None:
+    """Undo _ensure_parent_dir after a failed save: rmdir deepest-first, empty
+    folders only (never touches anything the failed save may have left)."""
+    for d in reversed(created):
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+
+
 class SolidWorksClient(Protocol):
     """What every SolidWorks client (mock or real-COM) must implement."""
 
@@ -1939,7 +2980,7 @@ class SolidWorksClient(Protocol):
 
     def list_dimensions(self) -> list[dict]: ...
 
-    # --- Lote 1: assemblies + configurations ---
+    # --- Milestone 1: assemblies + configurations ---
 
     def get_active_assembly_info(self) -> AssemblyInfo: ...
 
@@ -2117,6 +3158,8 @@ class SolidWorksClient(Protocol):
 
     def open_document(self, path: str) -> dict: ...
 
+    def is_document_open(self, path: str) -> bool: ...
+
     def close_active_document(self, force: bool = False) -> dict: ...
 
     # --- Custom properties (batch automation lane, Tier 1) ---
@@ -2145,7 +3188,7 @@ class SolidWorksClient(Protocol):
 
     def undo(self) -> dict: ...
 
-    # --- Lote 2: sketch primitives & extrusion (create new geometry) ---
+    # --- Milestone 2: sketch primitives & extrusion (create new geometry) ---
 
     def create_sketch(self, plane_name: str) -> dict: ...
 
@@ -2183,6 +3226,63 @@ class SolidWorksClient(Protocol):
         offset_mm: float = 0.0,
         *,
         face_centroid_mm: list[float] | None = None,
+        points_mm: list[list[float]] | None = None,
+    ) -> dict: ...
+
+    def create_spline(self, points_mm: list[list[float]]) -> dict: ...
+
+    def loft_sketches(
+        self,
+        profile_sketch_names: list[str],
+        *,
+        guide_sketch_names: list[str] | None = None,
+        cut: bool = False,
+        merge: bool = True,
+    ) -> Feature: ...
+
+    def sheet_metal_base(
+        self,
+        thickness_mm: float,
+        bend_radius_mm: float,
+        k_factor: float = 0.5,
+        reverse_direction: bool = False,
+    ) -> Feature: ...
+
+    def sheet_metal_bend(
+        self,
+        angle_deg: float,
+        radius_mm: float,
+        fixed_point_mm: list[float],
+        k_factor: float = 0.5,
+        reverse_direction: bool = False,
+    ) -> Feature: ...
+
+    # Direct editing: the only way to change a body that has no feature history
+    # (an imported STEP). Faces are {"body_name", "index"} from list_faces.
+    def move_faces(
+        self,
+        face_indices: list[dict],
+        *,
+        offset_mm: float = 0.0,
+        translate_mm: list[float] | None = None,
+        rotate_axis: str | None = None,
+        rotate_deg: float = 0.0,
+        rotate_point_mm: list[float] | None = None,
+    ) -> dict: ...
+
+    def delete_faces(self, face_indices: list[dict]) -> dict: ...
+
+    def combine_bodies(self, operation: str, body_names: list[str]) -> dict: ...
+
+    def move_body(
+        self,
+        body_name: str,
+        *,
+        translate_mm: list[float] | None = None,
+        rotate_axis: str | None = None,
+        rotate_deg: float = 0.0,
+        rotate_point_mm: list[float] | None = None,
+        copies: int = 0,
     ) -> dict: ...
 
     def extrude_sketch(
@@ -2191,6 +3291,8 @@ class SolidWorksClient(Protocol):
         end_condition: str = "blind",
         reverse_direction: bool = False,
         merge: bool = True,
+        draft_deg: float = 0.0,
+        start_offset_mm: float = 0.0,
     ) -> Feature: ...
 
     def extrude_cut(
@@ -2204,6 +3306,7 @@ class SolidWorksClient(Protocol):
         start_condition: str = "sketch_plane",
         start_offset_mm: float = 0.0,
         start_flip: bool = False,
+        draft_deg: float = 0.0,
     ) -> Feature: ...
 
     def create_reference_axis(
@@ -2252,6 +3355,7 @@ class SolidWorksClient(Protocol):
         *,
         edge_indices: list[dict] | None = None,
         edge_circles: list[dict] | None = None,
+        skip_refused: bool = False,
     ) -> Feature: ...
 
     def fillet(
@@ -2262,6 +3366,7 @@ class SolidWorksClient(Protocol):
         *,
         edge_indices: list[dict] | None = None,
         edge_circles: list[dict] | None = None,
+        skip_refused: bool = False,
     ) -> Feature: ...
 
     def list_faces(
@@ -2305,6 +3410,13 @@ class SolidWorksClient(Protocol):
         database_path: str | None = None,
     ) -> dict: ...
 
+    def list_materials(
+        self,
+        query: str | None = None,
+        database_path: str | None = None,
+        limit: int = 200,
+    ) -> dict: ...
+
     def get_mass_properties(self) -> dict: ...
 
     def get_bounding_box(self) -> dict: ...
@@ -2318,13 +3430,14 @@ class SolidWorksClient(Protocol):
 
     def hole_wizard(
         self,
-        hole_type: str,                          # "tap" | "counterbore"
-        size: str,                               # "M5" | "M6" | "M8" | "M10" | "M12"
+        hole_type: str,                          # key of _HOLE_WIZARD_SIZES
+        size: str,                               # "M2" ... "M12", per hole_type
         face_centroid_mm: list[float],           # face from list_faces()
         *,
         end_condition: str = "blind",            # "blind" | "through_all"
         depth_mm: float = 0.0,                   # required for blind
         thread_class: str = "6H",                # ISO 965 — only for tap
+        positions_mm: list[list[float]] | None = None,  # [x, y, z] on the face
     ) -> Feature: ...
 
     def sweep_sketch(
@@ -2386,12 +3499,12 @@ class MockSolidWorksClient:
             mates=[],
         )
         self._mate_counter = 0
-        # Lote 2 sketch-mode state. Mock tracks an in-sketch flag and the
+        # Milestone 2 sketch-mode state. Mock tracks an in-sketch flag and the
         # rectangles drawn in the active sketch so extrude_sketch can
         # materialize them as a Feature on the mock part.
         self._mock_in_sketch_mode = False
         self._mock_active_sketch: str | None = None
-        # Sketch-origin tracking (Lote 3 commit 4): "plane" or "face",
+        # Sketch-origin tracking (Milestone 3 commit 4): "plane" or "face",
         # set when entering sketch mode; reset on extrude. Used to flip
         # the default extrude direction for face-anchored cuts.
         self._mock_sketch_origin: str | None = None
@@ -2439,12 +3552,6 @@ class MockSolidWorksClient:
         self._last_revolve_cut: dict | None = None
         self._last_shell_part: dict | None = None
         self._last_hole_wizard: dict | None = None
-        # PR #4: opt-in non-extreme face for hole_wizard validation testing.
-        # When set to a face-dict (matching list_faces' return shape), the
-        # mock appends it to list_faces and hole_wizard's pre-call check
-        # will reject any centroid matching this face. Default None = no
-        # step face (cube faces only).
-        self._mock_step_face: dict | None = None
         self._last_sweep_sketch: dict | None = None
         self._last_sweep_cut: dict | None = None
         # Material is stored as (name, database_path) — None until set_material
@@ -2612,7 +3719,7 @@ class MockSolidWorksClient:
             })
         return out
 
-    # --- Lote 1: assemblies + configurations ---
+    # --- Milestone 1: assemblies + configurations ---
 
     def get_active_assembly_info(self) -> AssemblyInfo:
         return self._assembly
@@ -2645,6 +3752,8 @@ class MockSolidWorksClient:
             name=instance_name, path=file_path, suppressed=False,
             origin_mm=[float(x_mm), float(y_mm), float(z_mm)],
             rotation_rows=[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            # SW auto-fixes the first inserted component; mirror it.
+            fixed=not self._assembly.components,
         )
         self._assembly.components.append(component)
         self._assembly.is_modified = True
@@ -2682,6 +3791,7 @@ class MockSolidWorksClient:
             "origin_mm": list(component.origin_mm),
             "rotation_rows": list(component.rotation_rows or []),
             "moved": True,
+            "fixed": component.fixed,
         }
 
     def add_concentric_mate(
@@ -2950,41 +4060,73 @@ class MockSolidWorksClient:
         the mock feature list back to its pre-batch length and report the failure
         in-band (mirrors the add-in's dict shape)."""
         parsed = _coerce_batch_ops(ops)
-        pre = len(self._part.features) if getattr(self, "_part", None) is not None else 0
+        preflight = _preflight_batch_ops(ops)
+        if preflight is not None:
+            return preflight  # bad args: nothing executed
+        part = getattr(self, "_part", None)
+        pre = len(part.features) if part is not None else 0
+        pre_names = [f.name for f in part.features] if part is not None else None
+        # Snapshot ALL the state a partial batch can mutate — bodies and
+        # sketch-mode flags too, or a failed batch wedges the mock in sketch
+        # mode and the retry's create_sketch fails.
+        pre_state = (
+            len(part.bodies) if part is not None else 0,
+            self._mock_in_sketch_mode,
+            self._mock_active_sketch,
+        )
         results: list[dict] = []
         for i, (tool, args) in enumerate(parsed):
             fn = getattr(self, tool, None)
             if not callable(fn):
                 return self._batch_failure(
-                    i, tool, pre, results, "ValueError",
-                    f"herramienta desconocida en el batch: {tool}",
-                    f"unknown tool in batch: {tool}")
+                    i, tool, pre, pre_state, results, "ValueError",
+                    f"unknown tool in batch: {tool}", pre_names)
             try:
+                # Selector ops resolve against the LIVE edges/faces at dispatch
+                # time (a prior op may have just created them) — same vocabulary
+                # as the single-call tools; the add-in does this in-process.
+                args = _resolve_batch_references(args, results)
+                args, report = _resolve_batch_selector(self, tool, args)
                 r = fn(**args)
-            except (ValueError, SolidWorksError) as e:
+            except (TypeError, ValueError, SolidWorksError) as e:
+                # TypeError included: a bad/unknown kwarg must roll back like
+                # any other validation failure, never escape mid-batch.
                 return self._batch_failure(
-                    i, tool, pre, results, type(e).__name__, str(e), str(e))
-            results.append({"index": i, "tool": tool, "result": _batch_jsonify(r)})
+                    i, tool, pre, pre_state, results, type(e).__name__, str(e),
+                    pre_names)
+            out = _batch_jsonify(r)
+            if report is not None and isinstance(out, dict):
+                out["selector_matched"] = report
+            results.append({"index": i, "tool": tool, "result": out})
         return {"ok": True, "count": len(results), "results": results, "rebuilt": False}
 
-    def _batch_failure(self, idx, tool, pre, results, etype, es, en) -> dict:
-        rolled = False
+    def _batch_failure(self, idx, tool, pre, pre_state, results, etype, message,
+                       pre_names=None) -> dict:
+        removed = 0
         part = getattr(self, "_part", None)
         if part is not None:
+            removed = max(0, len(part.features) - pre)
             try:
                 del part.features[pre:]
-                rolled = True
+                del part.bodies[pre_state[0]:]
+                self._mock_in_sketch_mode = pre_state[1]
+                self._mock_active_sketch = pre_state[2]
             except Exception:  # noqa: BLE001
-                rolled = False
-        return {
+                removed = 0
+        post_names = [f.name for f in part.features] if part is not None else None
+        # Re-read AFTER the restore: an extrude/cut error's sketch_state tail
+        # describes the pre-rollback state (see _stamp_sketch_after_rollback).
+        return _stamp_sketch_after_rollback({
             "ok": False,
             "failed_index": idx,
             "failed_tool": tool,
-            "error": {"type": etype, "es": es, "en": en},
-            "rolled_back": rolled,
+            "error": {"type": etype, "message": message},
+            **_batch_rollback_report(
+                pre_names, post_names, removed,
+                len(post_names) if post_names is not None else -1),
             "applied_before_failure": results,
             "rebuilt": False,
-        }
+        }, self._mock_sketch_state())
 
     def set_component_suppression(
         self,
@@ -3161,6 +4303,18 @@ class MockSolidWorksClient:
         # Stores the path so subsequent save_active_document calls return it.
         if not isinstance(path, str) or not path.strip():
             raise ValueError("path must be a non-empty string")
+        created = _ensure_parent_dir(path)  # mirrors the live drivers' makedirs
+        # Props recorded under the old key travel with the doc to its new path
+        # (SW SaveAs keeps them); the never-saved "" bucket is a MOVE so props
+        # can't leak into the next unsaved doc.
+        if path != self._mock_saved_path:
+            current = self._mock_doc_props.get(self._mock_saved_path)
+            if current is not None:
+                self._mock_doc_props[path] = {
+                    cfg: dict(props) for cfg, props in current.items()
+                }
+                if self._mock_saved_path == "":
+                    del self._mock_doc_props[""]
         self._mock_saved_path = path
         self._part.is_modified = False
         self._assembly.is_modified = False
@@ -3170,6 +4324,7 @@ class MockSolidWorksClient:
             "saved": True,
             "errors": 0,
             "warnings": 0,
+            "created_dirs": created,
         }
 
     def open_document(self, path: str) -> dict:
@@ -3187,14 +4342,12 @@ class MockSolidWorksClient:
             doc_type = "assembly"
         elif lower.endswith(".slddrw"):
             doc_type = "drawing"
+        elif lower.endswith(_IMPORT_EXTENSIONS):
+            doc_type = "part"
         else:
             raise SolidWorksError(
-                _bilingual(
-                    f"Extensión no soportada en {path!r}. Usa "
-                    ".SLDPRT, .SLDASM o .SLDDRW.",
-                    "Unsupported extension. Use .SLDPRT, .SLDASM, "
-                    "or .SLDDRW.",
-                )
+                f"Unsupported extension in {path!r}. Use .SLDPRT, .SLDASM, .SLDDRW, "
+                f"or a neutral file ({', '.join(_IMPORT_EXTENSIONS)})."
             )
         # Derive a display title from the path's stem.
         leaf = path.replace("\\", "/").rsplit("/", 1)[-1]
@@ -3205,14 +4358,7 @@ class MockSolidWorksClient:
         self._part = PartInfo(
             name=stem, is_modified=False, features=[], bodies=[]
         )
-        self._mock_in_sketch_mode = False
-        self._mock_active_sketch = None
-        self._mock_sketch_origin = None
-        self._mock_sketch_rectangles = []
-        self._mock_sketch_circles = []
-        self._mock_sketch_arcs = []
-        self._mock_sketch_lines = []
-        self._mock_material = None
+        self._reset_mock_document_state()
         self._mock_saved_path = path
         self._mock_active_doc_kind = doc_type
         return {
@@ -3224,6 +4370,14 @@ class MockSolidWorksClient:
             "warnings": 0,
         }
 
+    def is_document_open(self, path: str) -> bool:
+        # The Mock tracks ONE document: `path` is "open" iff it is the active
+        # doc's file (set by open_document / save_as, cleared by close / new).
+        # Mirrors WinCom's GetOpenDocumentByName read, same path semantics.
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("path must be a non-empty string")
+        return _same_doc_path(self._mock_saved_path, path)
+
     def close_active_document(self, force: bool = False) -> dict:
         # Close the active part (mirrors WinCom semantics). Mock has both
         # a part and an assembly; we close the part as the "active" doc
@@ -3232,13 +4386,8 @@ class MockSolidWorksClient:
         was_modified = bool(self._part.is_modified)
         if was_modified and not force:
             raise SolidWorksError(
-                _bilingual(
-                    f"El documento {name!r} tiene cambios sin guardar. "
-                    "Llama save_active_document primero o pasa force=True "
-                    "para descartar.",
-                    f"Active document {name!r} has unsaved changes. Call "
-                    "save_active_document first or pass force=True to discard.",
-                )
+                (f"Active document {name!r} has unsaved changes. Call "
+                    "save_active_document first or pass force=True to discard.")
             )
         # Reset to a "no active doc" representation — mirrors SW state
         # after CloseDoc: no active document until new_part / open. The
@@ -3247,6 +4396,15 @@ class MockSolidWorksClient:
         self._part = PartInfo(
             name="", is_modified=False, features=[], bodies=[]
         )
+        self._reset_mock_document_state()
+        self._mock_saved_path = ""
+        # Un-saved-doc custom props ("" key) die with the doc that owned them.
+        self._mock_doc_props.pop("", None)
+        return {"closed": True, "name": name, "was_modified": was_modified}
+
+    def _reset_mock_sketch_state(self) -> None:
+        """Leave sketch mode and drop staged sketch entities — used on new
+        document and after a sketch-consuming feature materializes."""
         self._mock_in_sketch_mode = False
         self._mock_active_sketch = None
         self._mock_sketch_origin = None
@@ -3254,9 +4412,20 @@ class MockSolidWorksClient:
         self._mock_sketch_circles = []
         self._mock_sketch_arcs = []
         self._mock_sketch_lines = []
+
+    def _reset_mock_document_state(self) -> None:
+        """Document-scoped state dies with the document: sketch mode,
+        material, sketch dims/chamfers/fillets/relations, and the equation
+        table. Without this reset, list_dimensions on a fresh doc would
+        report the previous document's sketch dimensions."""
+        self._reset_mock_sketch_state()
         self._mock_material = None
-        self._mock_saved_path = ""
-        return {"closed": True, "name": name, "was_modified": was_modified}
+        self._mock_sketch_dimensions = {}
+        self._mock_sketch_dim_counters = {}
+        self._mock_sketch_chamfers = []
+        self._mock_sketch_fillets = []
+        self._mock_sketch_relations = []
+        self._mock_global_variables = {}
 
     # --- Document lifecycle: create new docs, undo ---
 
@@ -3268,25 +4437,10 @@ class MockSolidWorksClient:
         self._part = PartInfo(
             name="Pieza1", is_modified=False, features=[], bodies=[]
         )
-        self._mock_in_sketch_mode = False
-        self._mock_active_sketch = None
-        self._mock_sketch_origin = None
-        self._mock_sketch_rectangles = []
-        self._mock_sketch_circles = []
-        self._mock_sketch_arcs = []
-        self._mock_sketch_lines = []
-        self._mock_material = None
+        self._reset_mock_document_state()
         self._mock_saved_path = ""
-        # Document-scoped registries: sketch dims/chamfers/fillets/relations
-        # and the equation table belong to the document, not the session —
-        # without this reset, list_dimensions on a fresh part reports the
-        # previous document's sketch dimensions.
-        self._mock_sketch_dimensions = {}
-        self._mock_sketch_dim_counters = {}
-        self._mock_sketch_chamfers = []
-        self._mock_sketch_fillets = []
-        self._mock_sketch_relations = []
-        self._mock_global_variables = {}
+        # Un-saved-doc custom props ("" key) belong to the doc being replaced.
+        self._mock_doc_props.pop("", None)
         self._mock_active_doc_kind = "part"
         return {"name": self._part.name, "type": "part", "created": True}
 
@@ -3318,7 +4472,10 @@ class MockSolidWorksClient:
         # honestly rather than pretending — the real EditUndo2 is just
         # as coarse and can no-op.
         if self._part.features:
-            self._part.features.pop()
+            popped = self._part.features.pop()
+            # A body materialized by the popped feature goes with it.
+            if popped.name in self._part.bodies:
+                self._part.bodies.remove(popped.name)
             self._part.is_modified = True
             return {"undone": True, "note": _UNDO_NOTE}
         return {"undone": False, "note": _UNDO_NOTE}
@@ -3347,17 +4504,14 @@ class MockSolidWorksClient:
         self._part.is_modified = True
         return {"rolled_back_to": None, "ok": True}
 
-    # --- Lote 2: sketch primitives & extrusion ---
+    # --- Milestone 2: sketch primitives & extrusion ---
 
     def create_sketch(self, plane_name: str) -> dict:
-        # Accept the 3 default planes (English or Spanish aliases) AND any
+        # Accept the 3 default planes (English or UI-locale aliases) AND any
         # user-created reference plane name produced by create_reference_plane
         # in this mock session. The strict default-only check used to live
         # here, but it locked out the reference-plane-then-sketch workflow.
-        is_default = (
-            plane_name.lower() in _VALID_PLANE_NAMES
-            or plane_name in _VALID_PLANE_NAMES
-        )
+        is_default = (plane_name or "").strip().lower() in _PLANE_NAME_ALIASES
         is_known_ref = plane_name in self._mock_reference_planes
         if not is_default and not is_known_ref:
             raise ValueError(
@@ -3365,13 +4519,23 @@ class MockSolidWorksClient:
                 f"returned by a prior create_reference_plane call; "
                 f"got {plane_name!r}"
             )
-        if self._mock_in_sketch_mode:
-            raise SolidWorksError(
-                "A sketch is already active. Finish it via extrude_sketch "
-                "(or call create_sketch only after the previous one is consumed)."
-            )
+        # An already-active sketch is COMMITTED (exited un-consumed) and a new
+        # one entered — mirrors the WinCom driver, whose auto-commit is the
+        # canonical two-standalone-sketches path sweep_sketch/sweep_cut need.
+        # The prior sketch's name stays valid for later edit_sketch/sweep use.
+        sketch_name, closed = self._mock_enter_new_sketch("plane")
+        out = {"name": sketch_name, "plane": plane_name, "sketch_active": True}
+        if closed:
+            out["closed_prior_sketch"] = closed
+        return out
+
+    def _mock_enter_new_sketch(self, origin: str) -> tuple[str, str | None]:
+        """Exit any open sketch (reported as closed_prior_sketch) and enter a new
+        one — the shared create_sketch / create_sketch_on_face path, mirroring
+        the WinCom/add-in exit-then-enter guard."""
+        closed = self._mock_active_sketch if self._mock_in_sketch_mode else None
         self._mock_in_sketch_mode = True
-        self._mock_sketch_origin = "plane"
+        self._mock_sketch_origin = origin
         self._mock_sketch_counter += 1
         sketch_name = f"Croquis{self._mock_sketch_counter}"
         self._mock_active_sketch = sketch_name
@@ -3379,7 +4543,24 @@ class MockSolidWorksClient:
         self._mock_sketch_circles = []
         self._mock_sketch_arcs = []
         self._mock_sketch_lines = []
-        return {"name": sketch_name, "plane": plane_name}
+        return sketch_name, closed
+
+    def _mock_sketch_has_profile(self) -> bool:
+        return bool(
+            self._mock_sketch_rectangles
+            or self._mock_sketch_circles
+            or self._mock_sketch_lines
+            or self._mock_sketch_arcs
+        )
+
+    def _mock_sketch_state(self) -> tuple[bool, str | None]:
+        """(active, name) of the mock's sketch edit mode — WinCom._sketch_state's twin."""
+        name = self._mock_active_sketch if self._mock_in_sketch_mode else None
+        return bool(name), name
+
+    def _mock_sketch_state_note(self) -> str:
+        """Live sketch_state tail for a failed extrude (see _sketch_state_note)."""
+        return _sketch_state_note(*self._mock_sketch_state(), self._mock_active_sketch)
 
     def edit_sketch(self, sketch_name: str) -> dict:
         # Accept any Croquis{n} produced this session (1 <= n <= counter).
@@ -3395,14 +4576,8 @@ class MockSolidWorksClient:
                 f"Unknown sketch {sketch_name!r}; no such sketch was created "
                 f"this session."
             )
-        if (
-            self._mock_in_sketch_mode
-            and self._mock_active_sketch != sketch_name
-        ):
-            raise SolidWorksError(
-                "A different sketch is already active. Finish it first "
-                "(extrude_sketch) before editing another."
-            )
+        # A different active sketch is exited first and the requested one
+        # opened — mirrors the WinCom driver (same rationale as create_sketch).
         self._mock_in_sketch_mode = True
         self._mock_active_sketch = sketch_name
         self._mock_sketch_origin = "plane"
@@ -3465,10 +4640,7 @@ class MockSolidWorksClient:
             )
         if radius_mm <= 0:
             raise ValueError(f"radius_mm must be positive; got {radius_mm}")
-        if direction not in ("ccw", "cw"):
-            raise ValueError(
-                f"direction must be 'ccw' or 'cw'; got {direction!r}"
-            )
+        direction = _arc_direction(start_angle_deg, end_angle_deg, direction)
         if start_angle_deg == end_angle_deg:
             raise ValueError(
                 "start_angle_deg and end_angle_deg must differ "
@@ -3535,11 +4707,18 @@ class MockSolidWorksClient:
         offset_mm: float = 0.0,
         *,
         face_centroid_mm: list[float] | None = None,
+        points_mm: list[list[float]] | None = None,
     ) -> dict:
-        _validate_ref_plane_addressing(
-            offset_from, face_centroid_mm, offset_mm
-        )
-        if offset_from is not None:
+        if points_mm is not None:
+            if offset_from is not None or face_centroid_mm or offset_mm:
+                raise ValueError("points_mm defines the plane alone; drop the other arguments")
+            _validate_plane_points(points_mm)
+            parent = "3 points"
+        else:
+            _validate_ref_plane_addressing(offset_from, face_centroid_mm, offset_mm)
+        if points_mm is not None:
+            pass
+        elif offset_from is not None:
             # Mirror the live behavior: locale keywords resolve through the
             # synonym table; any other non-empty string is accepted verbatim
             # (plane names are per-document — e.g. "Top Plane", "Plano1").
@@ -3552,30 +4731,12 @@ class MockSolidWorksClient:
                 )
             parent = candidates[0]
         else:
-            # Validate centroid against synthesized faces. Mock tolerates
-            # any centroid that matches one returned by list_faces (within
-            # 0.01 mm).
-            target = (
-                float(face_centroid_mm[0]),
-                float(face_centroid_mm[1]),
-                float(face_centroid_mm[2]),
+            # Validate centroid against synthesized faces (shared 0.01 mm
+            # matcher; first match wins — no uniqueness requirement here).
+            match = self._find_mock_face_by_centroid(
+                face_centroid_mm, unique=False
             )
-            matches = []
-            for f in self.list_faces():
-                c = f["centroid_mm"]
-                if (
-                    (c[0] - target[0]) ** 2
-                    + (c[1] - target[1]) ** 2
-                    + (c[2] - target[2]) ** 2
-                ) ** 0.5 <= 0.01:
-                    matches.append(f)
-            if not matches:
-                raise SolidWorksError(
-                    f"No face found within 0.01 mm of centroid "
-                    f"{face_centroid_mm!r}. Re-run list_faces() to "
-                    "discover the current face centroids."
-                )
-            parent = f"Cara@{matches[0]['body_name']}"
+            parent = f"Cara@{match['body_name']}"
 
         if not hasattr(self, "_mock_ref_plane_counter"):
             self._mock_ref_plane_counter = 0
@@ -3721,28 +4882,26 @@ class MockSolidWorksClient:
         end_condition: str = "blind",
         reverse_direction: bool = False,
         merge: bool = True,
+        draft_deg: float = 0.0,
+        start_offset_mm: float = 0.0,
     ) -> Feature:
         if depth_mm <= 0:
             raise ValueError(f"depth_mm must be positive; got {depth_mm}")
-        if end_condition not in ("blind", "through_all"):
+        if end_condition not in _BOSS_END_CONDITIONS:
             raise ValueError(
-                f"end_condition must be 'blind' or 'through_all'; got {end_condition!r}"
+                f"end_condition must be one of {list(_BOSS_END_CONDITIONS)}; got {end_condition!r}"
             )
+        _validate_draft_deg(draft_deg)
         if not self._mock_in_sketch_mode:
             raise SolidWorksError(
                 "No active sketch to extrude. Call create_sketch + a "
                 "primitive (rectangle/circle/line) first."
             )
-        if not (
-            self._mock_sketch_rectangles
-            or self._mock_sketch_circles
-            or self._mock_sketch_lines
-            or self._mock_sketch_arcs
-        ):
+        if not self._mock_sketch_has_profile():
+            note = self._mock_sketch_state_note()
             raise SolidWorksError(
-                "Active sketch has no closed profile. Call "
-                "create_rectangle, create_circle, create_line, or "
-                "create_arc first."
+                "Active sketch has no closed profile (add a "
+                f"rectangle/circle/line/arc). {note}"
             )
         # Materialize as a Feature in the part. Use the first rectangle's
         # width as D2 if present; otherwise fall back to the first circle's
@@ -3780,16 +4939,12 @@ class MockSolidWorksClient:
             "end_condition": end_condition,
             "reverse_direction": bool(reverse_direction),
             "merge": bool(merge),
+            "draft_deg": float(draft_deg),
+            "start_offset_mm": float(start_offset_mm),
         }
         self._part.is_modified = True
         # Exit sketch mode
-        self._mock_in_sketch_mode = False
-        self._mock_sketch_origin = None
-        self._mock_active_sketch = None
-        self._mock_sketch_rectangles = []
-        self._mock_sketch_circles = []
-        self._mock_sketch_arcs = []
-        self._mock_sketch_lines = []
+        self._reset_mock_sketch_state()
         return feat
 
     def extrude_cut(
@@ -3803,6 +4958,7 @@ class MockSolidWorksClient:
         start_condition: str = "sketch_plane",
         start_offset_mm: float = 0.0,
         start_flip: bool = False,
+        draft_deg: float = 0.0,
     ) -> Feature:
         _validate_extrude_cut_args(
             depth_mm=depth_mm,
@@ -3813,9 +4969,17 @@ class MockSolidWorksClient:
             start_condition=start_condition,
             start_offset_mm=start_offset_mm,
         )
+        _validate_draft_deg(draft_deg)
         if not self._mock_in_sketch_mode:
             raise SolidWorksError(
                 "No active sketch to cut. Call create_sketch + a primitive first."
+            )
+        if not self._mock_sketch_has_profile():
+            # Live SW's cut returns no feature for an empty sketch; the failed
+            # op leaves the sketch open — report that from the live state.
+            note = self._mock_sketch_state_note()
+            raise SolidWorksError(
+                f"The cut-extrude produced no geometry: the sketch is empty. {note}"
             )
         # Mock doesn't model 3D geometry, so we don't validate that the sketch
         # actually intersects existing solid material — just record the cut.
@@ -3842,16 +5006,11 @@ class MockSolidWorksClient:
             "start_condition": start_condition,
             "start_offset_mm": float(start_offset_mm),
             "start_flip": bool(start_flip),
+            "draft_deg": float(draft_deg),
         }
         self._part.is_modified = True
         # Exit sketch mode
-        self._mock_in_sketch_mode = False
-        self._mock_sketch_origin = None
-        self._mock_active_sketch = None
-        self._mock_sketch_rectangles = []
-        self._mock_sketch_circles = []
-        self._mock_sketch_arcs = []
-        self._mock_sketch_lines = []
+        self._reset_mock_sketch_state()
         return feat
 
     def list_edges(self, body_name: str | None = None) -> list[dict]:
@@ -3939,6 +5098,7 @@ class MockSolidWorksClient:
         *,
         edge_indices: list[dict] | None = None,
         edge_circles: list[dict] | None = None,
+        skip_refused: bool = False,
     ) -> Feature:
         _validate_edge_addressing(
             edge_midpoints_mm, edge_indices, edge_circles
@@ -3985,6 +5145,7 @@ class MockSolidWorksClient:
         *,
         edge_indices: list[dict] | None = None,
         edge_circles: list[dict] | None = None,
+        skip_refused: bool = False,
     ) -> Feature:
         _validate_edge_addressing(
             edge_midpoints_mm, edge_indices, edge_circles
@@ -4090,20 +5251,13 @@ class MockSolidWorksClient:
                     "radius_mm": float(dia) / 2.0,
                     "axis": [0.0, 0.0, 1.0],
                     "concave": True,  # a hole_wizard bore wall is concave by definition
+                    "feature": feat.name,
                     # box_mm None on the mock: through-vs-blind stays describe-driven
                     # (D2 signal) here; the geometric path is exercised on live SW and
                     # in the through_from_faces unit tests with explicit boxes.
                     "box_mm": None,
                 })
                 cyl_index += 1
-        # PR #4 testing hook: opt-in non-extreme face for hole_wizard
-        # validation. When set (via the `_mock_step_face` attribute), it
-        # appears alongside the 6 synthesized cube faces so a test can
-        # feed its centroid to hole_wizard and exercise the rejection.
-        if self._mock_step_face is not None:
-            step = dict(self._mock_step_face)
-            if body_name is None or step.get("body_name") == body_name:
-                faces.append(step)
         return faces
 
     def describe_feature(self, feature_name: str) -> dict:
@@ -4111,25 +5265,12 @@ class MockSolidWorksClient:
             feature_name, self._part.features, "mock"
         )
 
-    def create_sketch_on_face(
-        self, face_centroid_mm: list[float]
+    def _find_mock_face_by_centroid(
+        self, face_centroid_mm, unique: bool = True
     ) -> dict:
-        # Validate centroid is a 3-element list/tuple.
-        if (
-            not isinstance(face_centroid_mm, (list, tuple))
-            or len(face_centroid_mm) != 3
-        ):
-            raise ValueError(
-                f"face_centroid_mm must be a 3-element [x, y, z] "
-                f"list/tuple; got {face_centroid_mm!r}"
-            )
-        if self._mock_in_sketch_mode:
-            raise SolidWorksError(
-                "A sketch is already active. Finish it via extrude_sketch "
-                "(or call create_sketch_on_face only after the previous "
-                "sketch is consumed)."
-            )
-        # Find a matching face from list_faces.
+        """Match a centroid against the synthesized list_faces() set within
+        the shared 0.01 mm tolerance — the one durable face address. Raises
+        the standard no-match (and, when unique=True, ambiguous) errors."""
         target = (
             float(face_centroid_mm[0]),
             float(face_centroid_mm[1]),
@@ -4146,36 +5287,54 @@ class MockSolidWorksClient:
         if not matches:
             raise SolidWorksError(
                 f"No face found within 0.01 mm of centroid "
-                f"{face_centroid_mm!r}. Re-run list_faces() to discover "
-                "the current face centroids (geometry may have changed)."
+                f"{list(target)!r}. Re-run list_faces() to discover the "
+                "current face centroids (geometry may have changed)."
             )
-        if len(matches) > 1:
+        if unique and len(matches) > 1:
             raise SolidWorksError(
-                f"Centroid {face_centroid_mm!r} matched multiple faces. "
+                f"Centroid {list(target)!r} matched multiple faces. "
                 "Tighten the coordinate."
             )
-        # Enter sketch mode (mirrors create_sketch).
-        self._mock_in_sketch_mode = True
-        self._mock_sketch_origin = "face"
-        self._mock_sketch_counter += 1
-        sketch_name = f"Croquis{self._mock_sketch_counter}"
-        self._mock_active_sketch = sketch_name
-        self._mock_sketch_rectangles = []
-        self._mock_sketch_circles = []
-        self._mock_sketch_arcs = []
-        self._mock_sketch_lines = []
+        return matches[0]
+
+    def create_sketch_on_face(
+        self, face_centroid_mm: list[float]
+    ) -> dict:
+        # Validate centroid is a 3-element list/tuple.
+        if (
+            not isinstance(face_centroid_mm, (list, tuple))
+            or len(face_centroid_mm) != 3
+        ):
+            raise ValueError(
+                f"face_centroid_mm must be a 3-element [x, y, z] "
+                f"list/tuple; got {face_centroid_mm!r}"
+            )
+        # An already-active sketch is committed and the new one entered —
+        # mirrors the WinCom driver (see create_sketch).
+        target = (
+            float(face_centroid_mm[0]),
+            float(face_centroid_mm[1]),
+            float(face_centroid_mm[2]),
+        )
+        match = self._find_mock_face_by_centroid(face_centroid_mm)
+        # Enter sketch mode (mirrors create_sketch: exit any open one first).
+        sketch_name, closed = self._mock_enter_new_sketch("face")
         # Compute sketch-axis mapping so the LLM can translate sketch
         # coords to world coords without guessing — closes the
         # face-anchored-sketch convention failure mode.
         axis_mapping = _make_sketch_axis_mapping(
-            matches[0].get("normal"), list(target)
+            match.get("normal"), list(target)
         )
-        return {
+        out = {
             "name": sketch_name,
             "face_centroid_mm": list(target),
-            "body_name": matches[0]["body_name"],
+            "body_name": match["body_name"],
             "sketch_axis_mapping": axis_mapping,
+            "sketch_active": True,
         }
+        if closed:
+            out["closed_prior_sketch"] = closed
+        return out
 
     def revolve_sketch(
         self,
@@ -4220,13 +5379,7 @@ class MockSolidWorksClient:
         }
         self._part.is_modified = True
         # Exit sketch mode.
-        self._mock_in_sketch_mode = False
-        self._mock_sketch_origin = None
-        self._mock_active_sketch = None
-        self._mock_sketch_rectangles = []
-        self._mock_sketch_circles = []
-        self._mock_sketch_arcs = []
-        self._mock_sketch_lines = []
+        self._reset_mock_sketch_state()
         return feat
 
     def revolve_cut(
@@ -4270,13 +5423,7 @@ class MockSolidWorksClient:
         }
         self._part.is_modified = True
         # Exit sketch mode.
-        self._mock_in_sketch_mode = False
-        self._mock_sketch_origin = None
-        self._mock_active_sketch = None
-        self._mock_sketch_rectangles = []
-        self._mock_sketch_circles = []
-        self._mock_sketch_arcs = []
-        self._mock_sketch_lines = []
+        self._reset_mock_sketch_state()
         return feat
 
     def shell_part(
@@ -4295,7 +5442,6 @@ class MockSolidWorksClient:
         # shell (whole body hollowed, no openings).
         resolved_centroids: list[list[float]] = []
         if face_centroids_mm:
-            faces = self.list_faces()
             for centroid in face_centroids_mm:
                 if (
                     not isinstance(centroid, (list, tuple))
@@ -4305,32 +5451,10 @@ class MockSolidWorksClient:
                         "Each entry in face_centroids_mm must be a "
                         f"3-element [x, y, z] list; got {centroid!r}"
                     )
-                target = (
-                    float(centroid[0]),
-                    float(centroid[1]),
-                    float(centroid[2]),
+                self._find_mock_face_by_centroid(centroid)
+                resolved_centroids.append(
+                    [float(centroid[0]), float(centroid[1]), float(centroid[2])]
                 )
-                matches: list[dict] = []
-                for f in faces:
-                    c = f["centroid_mm"]
-                    dx = c[0] - target[0]
-                    dy = c[1] - target[1]
-                    dz = c[2] - target[2]
-                    if (dx * dx + dy * dy + dz * dz) ** 0.5 <= 0.01:
-                        matches.append(f)
-                if not matches:
-                    raise SolidWorksError(
-                        f"No face found within 0.01 mm of centroid "
-                        f"{list(target)!r}. Re-run list_faces() to "
-                        "discover the current face centroids "
-                        "(geometry may have changed)."
-                    )
-                if len(matches) > 1:
-                    raise SolidWorksError(
-                        f"Centroid {list(target)!r} matched multiple "
-                        "faces. Tighten the coordinate."
-                    )
-                resolved_centroids.append(list(target))
         feature_name = f"Vaciado{1 + sum(1 for f in self._part.features if f.type == 'shell')}"
         feat = Feature(
             name=feature_name,
@@ -4360,6 +5484,15 @@ class MockSolidWorksClient:
             )
         previous_name = self._mock_material[0] if self._mock_material else None
         resolved_db = database_path or ""
+        # Behave like a localized (e.g. Spanish-language) install: only a name present in the
+        # (mock) catalog applies; anything else is SW's "not applied" failure,
+        # which apply_material_with_alias turns into a catalog alias retry.
+        catalog = _material_catalog_names(
+            self.list_materials(database_path=database_path, limit=100000)
+        )
+        if name not in catalog:
+            raise SolidWorksError(
+                f"SolidWorks {_MATERIAL_NOT_APPLIED_EN} {name!r} (not in the catalog).")
         self._mock_material = (name, resolved_db)
         self._part.is_modified = True
         return {
@@ -4368,6 +5501,64 @@ class MockSolidWorksClient:
             "previous": previous_name,
             "database": resolved_db,
         }
+
+    # Fixed fake catalog mirroring a Spanish-language install's system DB (UI-locale
+    # names; accented classification names exercise the diacritic-insensitive query).
+    _MOCK_MATERIAL_DBS: list[tuple[str, dict[str, list[str]]]] = [
+        (
+            r"C:\mock\sldmaterials\solidworks materials.sldmat",
+            {
+                "Acero": [
+                    "AISI 1020",
+                    "Acero AISI 1045",
+                    "Acero aleado",
+                    "Acero al carbono fundido",
+                ],
+                "Aleaciones de aluminio": [
+                    "Aleación 6061-T6",
+                    "Aleación 7075-T6 (SN)",
+                ],
+                "Plásticos": ["Nylon 6/10", "ABS"],
+            },
+        ),
+        (
+            r"C:\mock\sldmaterials\materiales personalizados.sldmat",
+            {"Aceros del taller": ["Acero 4140 templado"]},
+        ),
+    ]
+
+    def list_materials(
+        self,
+        query: str | None = None,
+        database_path: str | None = None,
+        limit: int = 200,
+    ) -> dict:
+        if database_path is not None and not isinstance(database_path, str):
+            raise ValueError(
+                "database_path must be a string or None; "
+                f"got {type(database_path).__name__}"
+            )
+        dbs = self._MOCK_MATERIAL_DBS
+        if database_path is not None:
+            # The mock has no disk: honor the arg by scoping to the fake DB
+            # whose basename matches, else report it as unreadable. ntpath:
+            # SW paths are Windows paths even when the mock runs on Linux CI.
+            import ntpath
+
+            wanted = ntpath.basename(database_path).lower()
+            scoped = [
+                (p, c) for p, c in dbs if ntpath.basename(p).lower() == wanted
+            ]
+            if not scoped:
+                return _build_materials_result(
+                    [(database_path, None, "mock: material database not found")],
+                    query,
+                    limit,
+                )
+            dbs = scoped
+        return _build_materials_result(
+            [(path, catalog, None) for path, catalog in dbs], query, limit
+        )
 
     def get_custom_properties(self, config: str = "") -> dict:
         # Read the active doc's custom properties for `config` ("" = doc-level),
@@ -4436,20 +5627,14 @@ class MockSolidWorksClient:
             raise ValueError("macro_path must be a non-empty string")
         if not os.path.isfile(macro_path):
             raise SolidWorksError(
-                _bilingual(
-                    f"No existe el archivo de macro {macro_path!r}.",
-                    f"Macro file not found: {macro_path!r}.",
-                )
+                f"Macro file not found: {macro_path!r}."
             )
         try:
             with open(macro_path, "r", encoding="utf-8") as fh:
                 fh.read()
         except Exception as exc:  # noqa: BLE001
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo leer la macro {macro_path!r}: {exc}",
-                    f"Could not read macro {macro_path!r}: {exc}",
-                )
+                f"Could not read macro {macro_path!r}: {exc}"
             ) from exc
         self._part.is_modified = True
         return {
@@ -4473,7 +5658,7 @@ class MockSolidWorksClient:
         # Cube principal moments about the centroid: I = (1/6) * m * a²,
         # with a = 100 mm.
         principal_moment = (1.0 / 6.0) * mass_g * (100.0 ** 2)
-        return {
+        out = {
             "mass_g": float(mass_g),
             "volume_mm3": float(volume_mm3),
             "surface_area_mm2": float(surface_area_mm2),
@@ -4485,6 +5670,9 @@ class MockSolidWorksClient:
                 float(principal_moment),
             ],
         }
+        if self._mock_in_sketch_mode:
+            out.update(_MASS_SKETCH_OPEN)
+        return out
 
     def get_bounding_box(self) -> dict:
         # Deterministic fixture box with distinct dx/dy/dz so tests catch
@@ -4532,6 +5720,7 @@ class MockSolidWorksClient:
         end_condition: str = "blind",
         depth_mm: float = 0.0,
         thread_class: str = "6H",
+        positions_mm: list[list[float]] | None = None,
     ) -> Feature:
         # Validate hole_type.
         if hole_type not in _VALID_HOLE_TYPES:
@@ -4541,10 +5730,7 @@ class MockSolidWorksClient:
                 "through-holes (clearance is not supported in v1)."
             )
         # Validate size against the hole_type-specific allowed list.
-        valid_sizes = (
-            _HOLE_WIZARD_SIZES_TAP if hole_type == "tap"
-            else _HOLE_WIZARD_SIZES_COUNTERBORE
-        )
+        valid_sizes = _HOLE_WIZARD_SIZES[hole_type]
         if size not in valid_sizes:
             raise ValueError(
                 f"size {size!r} not supported for hole_type={hole_type!r}; "
@@ -4557,10 +5743,7 @@ class MockSolidWorksClient:
                 f"got {end_condition!r}"
             )
         # Validate depth requirement.
-        if end_condition == "blind" and depth_mm <= 0:
-            raise ValueError(
-                "depth_mm must be positive when end_condition='blind'"
-            )
+        _require_hole_depth(hole_type, size, end_condition, depth_mm)
         # Validate face_centroid_mm shape.
         if (
             not isinstance(face_centroid_mm, (list, tuple))
@@ -4570,96 +5753,38 @@ class MockSolidWorksClient:
                 "face_centroid_mm must be a 3-element [x, y, z] list/tuple; "
                 f"got {face_centroid_mm!r}"
             )
-        # Look up the centroid against list_faces (same 0.01mm tolerance
-        # as create_sketch_on_face / shell_part).
+        # Look up the centroid against list_faces (shared 0.01 mm matcher;
+        # first match wins — same as create_sketch_on_face / shell_part).
         target = (
             float(face_centroid_mm[0]),
             float(face_centroid_mm[1]),
             float(face_centroid_mm[2]),
         )
-        matches: list[dict] = []
-        for f in self.list_faces():
-            c = f["centroid_mm"]
-            d2 = (c[0] - target[0]) ** 2 + (c[1] - target[1]) ** 2 + (c[2] - target[2]) ** 2
-            if d2 ** 0.5 <= 0.01:
-                matches.append(f)
-        if not matches:
-            raise SolidWorksError(
-                f"No face found within 0.01 mm of centroid "
-                f"{list(target)!r}. Re-run list_faces() to discover the "
-                "current face centroids."
-            )
+        matched_face = self._find_mock_face_by_centroid(
+            face_centroid_mm, unique=False
+        )
 
-        # PR #4 pre-call validation (mock side): face must be at the
-        # body's cube extreme along its dominant normal axis. Mock cube
-        # convention: each body is centered at (body_idx * 1000, 0, 0)
-        # with extent ±50 per axis. WinCom uses face.GetBox vs
-        # body.GetBodyBox for the same semantic check.
-        matched_face = matches[0]
-        normal = matched_face.get("normal") or []
-        centroid = matched_face.get("centroid_mm") or []
-        if (
-            len(normal) == 3
-            and len(centroid) == 3
-            and max(abs(n) for n in normal) > 0
-        ):
-            abs_n = [abs(n) for n in normal]
-            dom_axis = abs_n.index(max(abs_n))
-            body_idx = next(
-                (
-                    i
-                    for i, n in enumerate(self._part.bodies)
-                    if n == matched_face.get("body_name")
-                ),
-                0,
-            )
-            cube_center = [body_idx * 1000.0, 0.0, 0.0]
-            expected_extreme = cube_center[dom_axis] + (
-                50.0 if normal[dom_axis] > 0 else -50.0
-            )
-            if abs(centroid[dom_axis] - expected_extreme) > 0.01:
-                axis_name = ["X", "Y", "Z"][dom_axis]
-                body_min = cube_center[dom_axis] - 50.0
-                body_max = cube_center[dom_axis] + 50.0
-                raise SolidWorksError(
-                    _bilingual(
-                        f"face_centroid_mm={face_centroid_mm!r} parece "
-                        "ser una cara intermedia (transición de "
-                        "escalón / cuñero, no cara final del cuerpo). "
-                        f"La cara está en {axis_name}={centroid[dom_axis]:.3f}mm "
-                        f"pero el cuerpo extremo en {axis_name} es "
-                        f"[{body_min:.3f}, {body_max:.3f}]mm. Re-ejecuta "
-                        "list_faces() después del cambio topológico "
-                        "más reciente — los centroides cambian cuando "
-                        "se agregan cortes intermedios.",
-                        f"face_centroid_mm={face_centroid_mm!r} appears "
-                        "to be an intermediate step face "
-                        "(step-transition or keyway face), not a "
-                        f"primary end face. The face sits at "
-                        f"{axis_name}={centroid[dom_axis]:.3f}mm "
-                        f"but the body extends in {axis_name} from "
-                        f"{body_min:.3f} to {body_max:.3f}mm. Re-fetch "
-                        "list_faces() after the most recent topology "
-                        "change — centroids shift when intermediate "
-                        "cuts are added.",
-                    )
-                )
+        positions = _hole_positions_on_face(
+            positions_mm, list(target), matched_face.get("normal"),
+            matched_face.get("box_mm"),
+        )
 
         # Synthetic dimensions from the mock lookup table.
         diameter_mm = _MOCK_HOLE_DIAMETER_MM[(hole_type, size)]
         d2_mm = float(depth_mm) if end_condition == "blind" else 0.0
 
-        # Feature naming mirrors the live SW Spanish names so docstring
-        # examples line up.
-        if hole_type == "tap":
-            name = f"Taladro roscado {size}{1 + sum(1 for f in self._part.features if f.type == 'hole_wizard' and 'tap' in f.dimensions.get('_kind', ''))}"
-        else:  # counterbore
-            n_existing = sum(
-                1 for f in self._part.features
-                if f.type == 'hole_wizard'
-                and f.dimensions.get('_kind', '') == 'counterbore'
-            )
-            name = f"Refrentado {size}{n_existing + 1}"
+        # Feature naming mirrors the names a Spanish-language SW install
+        # produces (UI-locale names) so docstring examples line up.
+        # Count by name prefix — dimensions must stay float-only (list_dimensions
+        # calls float() on every value).
+        prefix = {"tap": "Taladro roscado", "countersink": "Avellanado"}.get(
+            hole_type, "Refrentado"
+        )
+        n_existing = sum(
+            1 for f in self._part.features
+            if f.type == "hole_wizard" and f.name.startswith(prefix)
+        )
+        name = f"{prefix} {size}{n_existing + 1}"
 
         feat = Feature(
             name=name,
@@ -4667,7 +5792,6 @@ class MockSolidWorksClient:
             dimensions={
                 "D1": float(diameter_mm),
                 "D2": d2_mm,
-                "_kind": hole_type,  # internal: lets multi-feature counter
             },
         )
         self._part.features.append(feat)
@@ -4675,6 +5799,7 @@ class MockSolidWorksClient:
             "hole_type": hole_type,
             "size": size,
             "face_centroid_mm": list(target),
+            "positions_mm": positions,
             "end_condition": end_condition,
             "depth_mm": float(depth_mm),
             "thread_class": str(thread_class) if hole_type == "tap" else None,
@@ -4743,6 +5868,139 @@ class MockSolidWorksClient:
         self._part.is_modified = True
         return feat
 
+    # --- sheet metal ---
+
+    def sheet_metal_base(
+        self,
+        thickness_mm: float,
+        bend_radius_mm: float,
+        k_factor: float = 0.5,
+        reverse_direction: bool = False,
+    ) -> Feature:
+        _validate_sheet_metal(k_factor, thickness_mm=thickness_mm, bend_radius_mm=bend_radius_mm)
+        if not self._mock_in_sketch_mode or not self._mock_sketch_has_profile():
+            raise SolidWorksError("No active sketch with a closed outline. Draw the flat pattern first.")
+        feat = self._mock_feature("Brida base", "sheet_metal_base", {"thickness": float(thickness_mm)})
+        self._part.bodies.append(feat.name)
+        self._reset_mock_sketch_state()
+        return feat
+
+    def sheet_metal_bend(
+        self,
+        angle_deg: float,
+        radius_mm: float,
+        fixed_point_mm: list[float],
+        k_factor: float = 0.5,
+        reverse_direction: bool = False,
+    ) -> Feature:
+        _validate_sheet_metal(k_factor, radius_mm=radius_mm, angle_deg=angle_deg)
+        if angle_deg >= 180:
+            raise ValueError(f"angle_deg must be below 180; got {angle_deg}")
+        _vector3("fixed_point_mm", fixed_point_mm)
+        if not any(f.type == "sheet_metal_base" for f in self._part.features):
+            raise SolidWorksError("The part is not sheet metal: start it with sheet_metal_base.")
+        if not self._mock_in_sketch_mode or not self._mock_sketch_lines:
+            raise SolidWorksError("No active sketch with a bend line.")
+        feat = self._mock_feature("Pliegue", "sheet_metal_bend", {"angle": float(angle_deg)})
+        self._reset_mock_sketch_state()
+        return feat
+
+    # --- loft / direct editing ---
+
+    def create_spline(self, points_mm: list[list[float]]) -> dict:
+        points = _validate_spline_points(points_mm)
+        if not self._mock_in_sketch_mode:
+            raise SolidWorksError("No active sketch. Call create_sketch(plane_name) first.")
+        spline = {"points_mm": points, "length_mm": sum(
+            math.dist(a, b) for a, b in zip(points, points[1:]))}
+        self._mock_sketch_lines.append(spline)
+        return spline
+
+    def _mock_feature(self, prefix: str, ftype: str, dimensions: dict | None = None) -> Feature:
+        n = 1 + sum(1 for f in self._part.features if f.type == ftype)
+        feat = Feature(name=f"{prefix}{n}", type=ftype, dimensions=dimensions or {})
+        self._part.features.append(feat)
+        self._part.is_modified = True
+        return feat
+
+    def loft_sketches(
+        self,
+        profile_sketch_names: list[str],
+        *,
+        guide_sketch_names: list[str] | None = None,
+        cut: bool = False,
+        merge: bool = True,
+    ) -> Feature:
+        _validate_loft(profile_sketch_names, guide_sketch_names)
+        feat = self._mock_feature("Recubrir", "cut_loft" if cut else "boss_loft")
+        if not cut and (not self._part.bodies or not merge):
+            self._part.bodies.append(feat.name)
+        self._last_loft = {
+            "profile_sketch_names": list(profile_sketch_names),
+            "guide_sketch_names": list(guide_sketch_names or []),
+            "cut": bool(cut), "merge": bool(merge),
+        }
+        self._reset_mock_sketch_state()
+        return feat
+
+    def _check_mock_faces(self, face_indices: list[dict]) -> None:
+        _validate_face_indices(face_indices)
+        known = {(f["body_name"], f["index"]) for f in self.list_faces()}
+        for f in face_indices:
+            if (f.get("body_name"), f["index"]) not in known:
+                raise SolidWorksError(f"Face {f!r} does not exist. Re-run list_faces().")
+
+    def move_faces(
+        self,
+        face_indices: list[dict],
+        *,
+        offset_mm: float = 0.0,
+        translate_mm: list[float] | None = None,
+        rotate_axis: str | None = None,
+        rotate_deg: float = 0.0,
+        rotate_point_mm: list[float] | None = None,
+    ) -> dict:
+        _validate_move_faces(offset_mm, translate_mm, rotate_axis, rotate_deg, rotate_point_mm)
+        self._check_mock_faces(face_indices)
+        feat = self._mock_feature("MoverCara", "move_face")
+        self._last_move_faces = {
+            "face_indices": [dict(f) for f in face_indices], "offset_mm": float(offset_mm),
+            "translate_mm": translate_mm, "rotate_axis": rotate_axis, "rotate_deg": float(rotate_deg),
+        }
+        return {"name": feat.name, "type": feat.type, "faces": len(face_indices)}
+
+    def delete_faces(self, face_indices: list[dict]) -> dict:
+        self._check_mock_faces(face_indices)
+        feat = self._mock_feature("EliminarCara", "delete_face")
+        self._last_delete_faces = [dict(f) for f in face_indices]
+        return {"name": feat.name, "type": feat.type, "faces": len(face_indices)}
+
+    def combine_bodies(self, operation: str, body_names: list[str]) -> dict:
+        _validate_combine(operation, body_names)
+        missing = [b for b in body_names if b not in self._part.bodies]
+        if missing:
+            raise SolidWorksError(f"Unknown bodies {missing!r}. Available: {self._part.bodies!r}")
+        feat = self._mock_feature("Combinar", "combine_bodies")
+        self._part.bodies = [b for b in self._part.bodies if b not in body_names] + [feat.name]
+        return {"name": feat.name, "type": feat.type, "bodies": list(self._part.bodies)}
+
+    def move_body(
+        self,
+        body_name: str,
+        *,
+        translate_mm: list[float] | None = None,
+        rotate_axis: str | None = None,
+        rotate_deg: float = 0.0,
+        rotate_point_mm: list[float] | None = None,
+        copies: int = 0,
+    ) -> dict:
+        _validate_move_body(translate_mm, rotate_axis, rotate_deg, rotate_point_mm, copies)
+        if body_name not in self._part.bodies:
+            raise SolidWorksError(f"Unknown body {body_name!r}. Available: {self._part.bodies!r}")
+        feat = self._mock_feature("MoverSolido", "move_body")
+        self._part.bodies += [f"{feat.name}[{i + 1}]" for i in range(copies)]
+        return {"name": feat.name, "type": feat.type, "bodies": list(self._part.bodies)}
+
     # --- mock helpers ---
 
     def _add_mate(
@@ -4770,6 +6028,69 @@ class MockSolidWorksClient:
         return mate
 
 
+_DISPID_INSERT_COMBINE = 36  # IFeatureManager.InsertCombineFeature
+_DISPID_IEDGE_GET_CLOSEST_POINT_ON = 18
+_DISPID_IEDGE_GET_CURVE_PARAMS2 = 24
+_DISPID_IEDGE_EVALUATE = 3
+_DISPID_ICURVE_GET_LENGTH3 = 63
+_DISPID_IFACE2_GET_BOX = 55
+_DISPID_IBODY2_GET_EXTREME_POINT = 101
+_DISPID_EXTENSION_SAVE_AS = 93
+_SW_SAVE_AS_SILENT = 1  # swSaveAsOptions_Silent
+# swStepExportSplitPeriodic, swIGESExportSplitPeriodic, swSATExportSplitPeriodic
+_SW_TOGGLE_SPLIT_PERIODIC = {".step": 396, ".stp": 396, ".igs": 568, ".iges": 568, ".sat": 398}
+
+
+def _skipped_note(left: list, total: int) -> str | None:
+    """The `note` for edges a fillet or chamfer did not take."""
+    if not left:
+        return None
+    return (f"SolidWorks skipped {len(left)} of {total} requested edges; still sharp, "
+            f"by midpoint: {_some_points(left)}. One feature works on one "
+            "body: do the others in their own call, or try a smaller size.")
+
+
+def _some_points(points: list) -> str:
+    shown = ", ".join(str([round(float(v), 3) for v in p]) for p in points[:5])
+    return shown + (" ..." if len(points) > 5 else "")
+
+
+def _null_and_r8():
+    """(null dispatch VARIANT, factory for VT_R8 arrays) for late-bound calls."""
+    import pythoncom
+    from win32com.client import VARIANT
+    return VARIANT(pythoncom.VT_DISPATCH, None), (
+        lambda values: VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, [float(v) for v in values])
+    )
+
+
+def _in_one_command(fn):
+    """Run a many-read method with ISldWorks.CommandInProgress on.
+
+    Without it SolidWorks answers each out-of-process call only when it is idle,
+    about 5 ms apiece: list_edges on a 215-edge body took 25 s, and 0.9 s with it.
+    An outer scope (begin_batch) that already set the flag is left alone."""
+    @functools.wraps(fn)
+    def run(self, *args, **kwargs):
+        try:
+            self._connect()
+            sw = self._sw
+            if sw.CommandInProgress:
+                return fn(self, *args, **kwargs)
+            sw.CommandInProgress = True
+        except Exception:  # noqa: BLE001 - only a speed-up; fn reports real errors
+            return fn(self, *args, **kwargs)
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            try:
+                sw.CommandInProgress = False
+            except Exception:  # noqa: BLE001
+                pass
+
+    return run
+
+
 class WinComSolidWorksClient:
     """Drives a running SolidWorks instance via pywin32 COM. Windows-only.
 
@@ -4781,7 +6102,7 @@ class WinComSolidWorksClient:
 
     def __init__(self) -> None:
         self._sw = None  # IDispatch handle, set by _connect()
-        # Sketch-origin tracking (Lote 3 commit 4): set by create_sketch
+        # Sketch-origin tracking (Milestone 3 commit 4): set by create_sketch
         # ("plane") and create_sketch_on_face ("face"); read by
         # extrude_sketch / extrude_cut to flip the default direction
         # for face-anchored cuts (which almost always want to cut INTO
@@ -4806,9 +6127,16 @@ class WinComSolidWorksClient:
         automate the makepy process". Late binding works fine; we just have
         to handle pywin32's quirk where no-arg COM methods are exposed as
         properties (see `_call`).
+
+        A cached handle is probed first, so a SolidWorks restart is picked up
+        by whichever call comes next. Safe ahead of a mutation: this runs before
+        the operation starts, so nothing is replayed.
         """
         if self._sw is not None:
-            return
+            if not _handle_is_dead(self._sw):
+                return
+            self._sw = None
+            self._sketch_origin = None  # belonged to the SW session that ended
         try:
             from win32com.client import GetActiveObject
             import win32com.client.dynamic
@@ -4900,6 +6228,7 @@ class WinComSolidWorksClient:
             self._connect()
             return fn()
 
+    @_in_one_command
     def get_active_part_info(self) -> PartInfo:
         model = self._active_part()
         title = self._part_title(model)
@@ -4971,13 +6300,8 @@ class WinComSolidWorksClient:
         result = dim.SetSystemValue3(value_native, _SW_THIS_CONFIGURATION, None)
         if result != _SW_SET_VALUE_SUCCESSFUL:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo modificar la dimensión {path_short!r} "
-                    f"(código={result}). Puede ser de solo lectura o estar "
-                    "controlada por una ecuación.",
-                    "Could not modify the dimension. It may be read-only or "
-                    "driven by an equation.",
-                )
+                f"Could not modify dimension {path_short!r} (code={result}). "
+                "It may be read-only or driven by an equation."
             )
         if not _call(model.EditRebuild3):
             raise SolidWorksError(
@@ -5002,7 +6326,7 @@ class WinComSolidWorksClient:
 
         Assembly context: the same feature walk surfaces the mates' D1
         (distance offset / angle) — the dims a conversational mate edit
-        ("sepáralos 30mm") needs. Component-internal dims are NOT reachable
+        ("move them 30mm apart") needs. Component-internal dims are NOT reachable
         from the assembly doc (they'd need part-qualified paths); open the
         part to edit those.
         """
@@ -5016,6 +6340,13 @@ class WinComSolidWorksClient:
             except Exception:
                 continue
             is_sketch = type_str == "ProfileFeature"
+            # Same names as the mock ("boss_extrude", "mate_distance", ...);
+            # unmapped SW type names pass through verbatim.
+            owner_type = (
+                "sketch" if is_sketch
+                else self._normalized_type(com_feat, type_str)
+                if type_str in _TYPE_MAP else type_str
+            )
             candidates = list(_DIM_CANDIDATES.get(type_str, ()))
             sweep = 30 if is_sketch else 8
             for n in range(1, sweep + 1):
@@ -5041,13 +6372,7 @@ class WinComSolidWorksClient:
                 out.append({
                     "path": path,
                     "owner": name,
-                    # Normalize via _TYPE_MAP so mock and live agree
-                    # ("boss_extrude", "mate_distance", ...); unmapped SW
-                    # type names pass through verbatim.
-                    "owner_type": (
-                        "sketch" if is_sketch
-                        else _TYPE_MAP.get(type_str, type_str)
-                    ),
+                    "owner_type": owner_type,
                     "name": cand,
                     "value": _dimension_value_to_protocol_units(
                         value_native, type_str, cand
@@ -5056,7 +6381,7 @@ class WinComSolidWorksClient:
                 })
         return out
 
-    # --- Lote 1: assemblies + configurations ---
+    # --- Milestone 1: assemblies + configurations ---
 
     def get_active_assembly_info(self) -> AssemblyInfo:
         model = self._active_assembly()
@@ -5116,15 +6441,16 @@ class WinComSolidWorksClient:
         # Fallback: pre-open the source file so SW has it in memory, then retry.
         # Verified on SW 2026 (34.2.1): AddComponent5 returns None for files not
         # already loaded; opening them first makes the call succeed.
+        preopened_title = ""
         if new_comp is None:
-            _sw_doc_part = 1
             try:
-                self._sw.OpenDoc(file_path, _sw_doc_part)
+                # The 2-arg OpenDoc raises "Member not found" on SW 2026 even
+                # though its DISPID resolves (see open_document's caveat) — the
+                # old fallback silently did nothing. Use the verified OpenDoc6
+                # path; a pre-open failure surfaces via the retry below.
+                preopened_title = str(self.open_document(file_path).get("name") or "")
             except Exception:
-                try:
-                    self._sw.OpenDoc(file_path, 2)  # try assembly type too
-                except Exception:
-                    pass
+                pass
             new_comp = model.AddComponent5(
                 file_path,
                 _SW_ADD_COMP_CURRENT_CONFIG,
@@ -5137,13 +6463,8 @@ class WinComSolidWorksClient:
             )
         if new_comp is None:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo insertar el componente {file_path!r} — "
-                    "puede que el archivo no exista o el documento activo no "
-                    "sea un ensamble.",
-                    "Could not insert component — file may be missing or the "
-                    "active document is not an assembly.",
-                )
+                f"Could not insert component {file_path!r} — the file may be "
+                "missing or the active document is not an assembly."
             )
         # The returned IComponent2 has Name2 (full path-style) and Name (short).
         try:
@@ -5153,6 +6474,17 @@ class WinComSolidWorksClient:
                 name = new_comp.Name
             except Exception:
                 name = file_path
+        # Close the window WE pre-opened: OpenDoc6's window creation completes
+        # async and steals focus back from the assembly even after ActivateDoc2
+        # (verified live on SW 2026). CloseDoc destroys only the window — the
+        # doc stays loaded in memory as an assembly reference, so the inserted
+        # component is unaffected. Skipped when the part was already open
+        # before this call (preopened_title empty).
+        if preopened_title:
+            try:
+                self._sw.CloseDoc(preopened_title)
+            except Exception:
+                pass
         # OpenDoc-fallback path can leave the just-opened part as the active
         # doc instead of the assembly. Re-activate the assembly so subsequent
         # mate / inspection calls operate on the right document.
@@ -5163,10 +6495,13 @@ class WinComSolidWorksClient:
             current_title = _call(current.GetTitle) if current else ""
             current_title = (current_title or "").rstrip("*").rstrip()
             if asm_title and current_title != asm_title:
-                self._sw.ActivateDoc2(asm_title, False, 0)
+                self._activate_doc(asm_title)
         except Exception:
             pass
-        return Component(name=str(name), path=file_path, suppressed=False)
+        return Component(
+            name=str(name), path=file_path, suppressed=False,
+            fixed=self._component_is_fixed(new_comp),
+        )
 
     def add_concentric_mate(
         self,
@@ -5274,22 +6609,14 @@ class WinComSolidWorksClient:
             new_index = eq_mgr.Add2(-1, equation, True)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo agregar la variable global {name!r} "
-                    f"(ecuación {equation!r}): {e}",
-                    f"Could not add global variable {name!r} (equation {equation!r}).",
-                )
+                f"Could not add global variable {name!r} (equation "
+                f"{equation!r}): {e}"
             ) from e
         if new_index is None or new_index < 0:
             raise SolidWorksError(
-                _bilingual(
-                    f"IEquationMgr.Add2 returned {new_index} para {equation!r}. "
-                    f"Verifica que el nombre no exista ya y que la ecuación "
-                    f"esté bien formada.",
-                    f"IEquationMgr.Add2 returned {new_index} for {equation!r}. "
+                (f"IEquationMgr.Add2 returned {new_index} for {equation!r}. "
                     f"Check that the name is not already used and the equation "
-                    f"string is well-formed.",
-                )
+                    f"string is well-formed.")
             )
 
         # Trigger a rebuild so dimensions referencing this variable update.
@@ -5343,6 +6670,24 @@ class WinComSolidWorksClient:
 
         new_equation = _format_equation_string(name, new_value, effective_units)
 
+        # Capture the ORIGINAL equation before deleting: if Add2 then fails,
+        # delete-then-add must not destroy the variable (every dimension driven
+        # by it would dangle) — restore it best-effort before raising.
+        try:
+            original_eq = eq_mgr.Equation(index)
+            if not isinstance(original_eq, str):
+                original_eq = None
+        except Exception:
+            original_eq = None
+
+        def _restore_original() -> None:
+            if not original_eq:
+                return
+            try:
+                eq_mgr.Add2(index, original_eq, True)
+            except Exception:  # noqa: BLE001 — the caller raises the real error
+                pass
+
         # Delete the old equation, then Add2 a new one at the SAME index so
         # solve order is preserved. Add2(index, eq, solve) — index=-1 means
         # append; passing the old index inserts before that position.
@@ -5350,28 +6695,21 @@ class WinComSolidWorksClient:
             eq_mgr.Delete(index)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo eliminar la ecuación previa para {name!r}: {e}",
-                    f"Could not delete previous equation for {name!r}: {e}",
-                )
+                f"Could not delete previous equation for {name!r}: {e}"
             ) from e
         try:
             new_index = eq_mgr.Add2(index, new_equation, True)
         except Exception as e:
+            _restore_original()
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo reinsertar la variable global {name!r} "
-                    f"con ecuación {new_equation!r}: {e}",
-                    f"Could not re-insert global variable {name!r}: {e}",
-                )
+                f"Could not re-insert global variable {name!r} with equation "
+                f"{new_equation!r} (previous equation restore attempted): {e}"
             ) from e
         if new_index is None or new_index < 0:
+            _restore_original()
             raise SolidWorksError(
-                _bilingual(
-                    f"IEquationMgr.Add2 returned {new_index} para la ecuación "
-                    f"actualizada {new_equation!r}.",
-                    f"IEquationMgr.Add2 returned {new_index} for {new_equation!r}.",
-                )
+                (f"IEquationMgr.Add2 returned {new_index} for {new_equation!r} "
+                    "(previous equation restore attempted).")
             )
 
         try:
@@ -5464,35 +6802,21 @@ class WinComSolidWorksClient:
             )
             if not ok:
                 raise SolidWorksError(
-                    _bilingual(
-                        f"No se pudo seleccionar el segmento de croquis en "
-                        f"({entity_x_mm}, {entity_y_mm}, {entity_z_mm}) mm. "
-                        f"Verifica que el punto cae sobre la entidad y que el "
-                        f"croquis está abierto.",
-                        f"Could not select sketch segment at ({entity_x_mm}, "
+                    (f"Could not select sketch segment at ({entity_x_mm}, "
                         f"{entity_y_mm}, {entity_z_mm}) mm. Verify the point "
-                        f"lies on the entity and the sketch is open.",
-                    )
+                        f"lies on the entity and the sketch is open.")
                 )
 
             try:
                 disp_dim = model.AddDimension2(text_x_m, text_y_m, 0.0)
             except Exception as e:
                 raise SolidWorksError(
-                    _bilingual(
-                        f"AddDimension2 falló: {e}",
-                        f"AddDimension2 failed: {e}",
-                    )
+                    f"AddDimension2 failed: {e}"
                 ) from e
             if disp_dim is None:
                 raise SolidWorksError(
-                    _bilingual(
-                        "AddDimension2 devolvió None — el croquis puede no "
-                        "estar en modo edición o el punto no cayó sobre una "
-                        "entidad.",
-                        "AddDimension2 returned None — sketch may not be in "
-                        "edit mode or the point did not land on an entity.",
-                    )
+                    ("AddDimension2 returned None — sketch may not be in "
+                        "edit mode or the point did not land on an entity.")
                 )
         finally:
             try:
@@ -5502,19 +6826,18 @@ class WinComSolidWorksClient:
             except Exception:
                 pass
 
-        # Find the newly-added dim name by diffing the enumeration.
+        # Find the newly-added dim name by diffing the enumeration. If the diff
+        # is empty the new dim is NOT visible (stale enumeration) — raise
+        # rather than guess: the old highest-existing-Dn fallback silently
+        # overwrote the WRONG dimension's value below.
         after_dims = self._enumerate_sketch_dim_names(model, sketch_name)
         new_dims = [d for d in after_dims if d not in before_dims]
         if not new_dims:
-            # Fallback: pick the highest-index Dn@sketch as the new one.
-            new_dims = sorted(after_dims, key=lambda n: int(n.split("@")[0][1:]))
-        if not new_dims:
             raise SolidWorksError(
-                _bilingual(
-                    "No se pudo recuperar el nombre de la nueva dimensión "
-                    f"del croquis {sketch_name!r}.",
-                    f"Could not recover new sketch dimension name on {sketch_name!r}.",
-                )
+                ("AddDimension2 responded but the new dimension is not "
+                    f"visible in {sketch_name!r}'s enumeration — not guessing "
+                    "(picking the highest Dn would modify the wrong dim). "
+                    "Retry the call.")
             )
         dim_name = new_dims[-1]
 
@@ -5531,12 +6854,8 @@ class WinComSolidWorksClient:
             result = param.SetSystemValue3(value_m, _SW_THIS_CONFIGURATION, None)
             if result != _SW_SET_VALUE_SUCCESSFUL:
                 raise SolidWorksError(
-                    _bilingual(
-                        f"No se pudo ajustar el valor de la dimensión "
-                        f"{dim_name!r} a {value_mm} mm (código={result}).",
-                        f"Could not set new sketch dimension {dim_name!r} to "
-                        f"{value_mm} mm (code={result}).",
-                    )
+                    (f"Could not set new sketch dimension {dim_name!r} to "
+                        f"{value_mm} mm (code={result}).")
                 )
         return dim_name
 
@@ -5587,14 +6906,9 @@ class WinComSolidWorksClient:
         )
         if not ok:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo seleccionar las dos líneas de croquis en "
-                    f"({line1_x_mm}, {line1_y_mm}) y ({line2_x_mm}, "
-                    f"{line2_y_mm}) mm. Verifica que ambos puntos caen sobre "
-                    f"segmentos del croquis activo.",
-                    "Could not select both sketch lines. Verify both points "
-                    "lie on segments of the active sketch.",
-                )
+                f"Could not select both sketch lines at ({line1_x_mm}, "
+                f"{line1_y_mm}) and ({line2_x_mm}, {line2_y_mm}) mm. Verify "
+                "both points lie on segments of the active sketch."
             )
 
         # swSketchChamferType_EqualDistance = 1
@@ -5604,26 +6918,15 @@ class WinComSolidWorksClient:
             result = sm.CreateChamfer(chamfer_type, distance_m, distance_m)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"ISketchManager.CreateChamfer falló: {e}. Tu instalación "
-                    f"puede no exponer este método vía late binding; "
-                    f"considera dibujar el chamfer manualmente como dos "
-                    f"líneas acortadas más una línea conectora.",
-                    "ISketchManager.CreateChamfer failed. Your install may "
-                    "not expose this via late binding; consider drawing the "
-                    "chamfer manually.",
-                )
+                f"ISketchManager.CreateChamfer failed: {e}. Your install may "
+                "not expose this via late binding; consider drawing the "
+                "chamfer manually as two shortened lines plus a connecting line."
             ) from e
 
         if result is None or (isinstance(result, int) and result == 0):
             raise SolidWorksError(
-                _bilingual(
-                    "CreateChamfer devolvió None/0 — los segmentos seleccionados "
-                    "pueden no ser adyacentes o el chamfer pasa fuera de los "
-                    "puntos finales de las líneas.",
-                    "CreateChamfer returned None — selected segments may not "
-                    "be adjacent, or chamfer would extend beyond endpoints.",
-                )
+                ("CreateChamfer returned None — selected segments may not "
+                    "be adjacent, or chamfer would extend beyond endpoints.")
             )
 
         return {
@@ -5678,14 +6981,9 @@ class WinComSolidWorksClient:
         )
         if not ok:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo seleccionar las dos líneas de croquis en "
-                    f"({line1_x_mm}, {line1_y_mm}) y ({line2_x_mm}, "
-                    f"{line2_y_mm}) mm. Verifica que ambos puntos caen sobre "
-                    f"segmentos del croquis activo.",
-                    "Could not select both sketch lines. Verify both points "
-                    "lie on segments of the active sketch.",
-                )
+                f"Could not select both sketch lines at ({line1_x_mm}, "
+                f"{line1_y_mm}) and ({line2_x_mm}, {line2_y_mm}) mm. Verify "
+                "both points lie on segments of the active sketch."
             )
 
         # swConstrainedCornersAction_e — 0 keeps/removes corner constraints as
@@ -5697,25 +6995,15 @@ class WinComSolidWorksClient:
             result = sm.CreateFillet(radius_m, constrained_corners)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"ISketchManager.CreateFillet falló: {e}. Tu instalación "
-                    f"puede no exponer este método vía late binding; "
-                    f"considera dibujar el redondeo a mano con create_arc.",
-                    "ISketchManager.CreateFillet failed. Your install may not "
-                    "expose this via late binding; consider drawing the "
-                    "fillet manually with create_arc.",
-                )
+                f"ISketchManager.CreateFillet failed: {e}. Your install may not "
+                "expose this via late binding; consider drawing the fillet "
+                "manually with create_arc."
             ) from e
 
         if result is None or (isinstance(result, int) and result == 0):
             raise SolidWorksError(
-                _bilingual(
-                    "CreateFillet devolvió None/0 — los segmentos seleccionados "
-                    "pueden no ser adyacentes o el radio excede la longitud de "
-                    "las líneas.",
-                    "CreateFillet returned None — selected segments may not be "
-                    "adjacent, or the radius exceeds the line lengths.",
-                )
+                ("CreateFillet returned None — selected segments may not be "
+                    "adjacent, or the radius exceeds the line lengths.")
             )
 
         return {
@@ -5773,14 +7061,9 @@ class WinComSolidWorksClient:
         ok = self._select_sketch_segments_nearest(model, pts, mark=0)
         if not ok:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo seleccionar los segmentos de croquis en "
-                    f"{pts} mm para la relación {rel!r}. Verifica que cada "
-                    f"punto cae sobre una entidad y el croquis está abierto.",
-                    f"Could not select sketch segments at {pts} mm for "
+                (f"Could not select sketch segments at {pts} mm for "
                     f"relation {rel!r}. Verify each point lies on an entity "
-                    f"and the sketch is open.",
-                )
+                    f"and the sketch is open.")
             )
 
         constraint = _SKETCH_RELATION_MAP[rel]
@@ -5788,10 +7071,7 @@ class WinComSolidWorksClient:
             model.SketchAddConstraints(constraint)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"SketchAddConstraints({constraint}) falló: {e}.",
-                    f"SketchAddConstraints({constraint}) failed: {e}.",
-                )
+                f"SketchAddConstraints({constraint}) failed: {e}."
             ) from e
 
         return {
@@ -5809,12 +7089,8 @@ class WinComSolidWorksClient:
             sk = sm.ActiveSketch
             if sk is None:
                 raise SolidWorksError(
-                    _bilingual(
-                        "No hay croquis abierto. Llama a create_sketch o "
-                        "create_sketch_on_face antes de agregar dimensiones.",
-                        "No sketch is open. Call create_sketch or "
-                        "create_sketch_on_face before adding dimensions.",
-                    )
+                    ("No sketch is open. Call create_sketch or "
+                        "create_sketch_on_face before adding dimensions.")
                 )
             # ISketch inherits from IFeature, so .Name works.
             name = sk.Name
@@ -5825,10 +7101,7 @@ class WinComSolidWorksClient:
         except Exception:
             pass
         raise SolidWorksError(
-            _bilingual(
-                "No se pudo obtener el nombre del croquis activo.",
-                "Could not read the active sketch's name.",
-            )
+            "Could not read the active sketch's name."
         )
 
     @staticmethod
@@ -5877,17 +7150,11 @@ class WinComSolidWorksClient:
             eq_mgr = model.GetEquationMgr
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo obtener IEquationMgr del documento activo: {e}",
-                    "Could not access IEquationMgr on the active document.",
-                )
+                f"Could not access IEquationMgr on the active document: {e}"
             ) from e
         if eq_mgr is None:
             raise SolidWorksError(
-                _bilingual(
-                    "model.GetEquationMgr devolvió None.",
-                    "model.GetEquationMgr returned None.",
-                )
+                "model.GetEquationMgr returned None."
             )
         return eq_mgr
 
@@ -6010,13 +7277,9 @@ class WinComSolidWorksClient:
                     component.SetSuppression(state_int)
                 except Exception as e:
                     raise SolidWorksError(
-                        _bilingual(
-                            f"No se pudo cambiar la supresión del componente "
-                            f"{component_name!r} en la configuración "
-                            f"{cfg_name!r}: {e}",
-                            "Could not change component suppression in the "
-                            "named configuration.",
-                        )
+                        f"Could not change suppression of component "
+                        f"{component_name!r} in configuration "
+                        f"{cfg_name!r}: {e}"
                     ) from e
         finally:
             # Restore the originally-active config so the user doesn't see an
@@ -6036,6 +7299,7 @@ class WinComSolidWorksClient:
             path=self._component_path(component) if component else "",
             suppressed=(target_state == "suppressed"),
             state=target_state,
+            fixed=self._component_is_fixed(component),
         )
 
     def set_components_suppression(
@@ -6123,13 +7387,8 @@ class WinComSolidWorksClient:
                         comp.SetSuppression(state_int)
                     except Exception as e:
                         raise SolidWorksError(
-                            _bilingual(
-                                f"No se pudo cambiar la supresión del "
-                                f"componente {name!r} en la configuración "
-                                f"{cfg_name!r}: {e}",
-                                "Could not change component suppression in "
-                                "the named configuration.",
-                            )
+                            f"Could not change suppression of component "
+                            f"{name!r} in configuration {cfg_name!r}: {e}"
                         ) from e
         finally:
             if original_active and original_active != self._active_config_name(model):
@@ -6147,6 +7406,7 @@ class WinComSolidWorksClient:
                 path=self._component_path(comp) if comp else "",
                 suppressed=(state == "suppressed"),
                 state=state,
+                fixed=self._component_is_fixed(comp),
             ))
         return results
 
@@ -6195,11 +7455,7 @@ class WinComSolidWorksClient:
             target_feat.SetSuppression(action)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo cambiar la supresión del mate "
-                    f"{mate_name!r}: {e}",
-                    "Could not change the mate's suppression state.",
-                )
+                f"Could not change suppression of mate {mate_name!r}: {e}"
             ) from e
 
         # Read back the actual state after the call.
@@ -6248,7 +7504,7 @@ class WinComSolidWorksClient:
         Caveat: face-position resolution uses the component's part-local
         coordinate frame. If the component is rotated in the assembly, "top"
         means "+Y in the part frame" — which may not be world-up. For
-        Pieza-style box parts inserted at default orientation this matches
+        simple box parts inserted at default orientation this matches
         viewport intuition.
         """
         # Validate inputs
@@ -6277,20 +7533,21 @@ class WinComSolidWorksClient:
         if comp2 is None:
             raise ValueError(f"Component {component2_name!r} not found")
 
-        face1 = self._face_at_position(comp1, face1_position)
-        face2 = self._face_at_position(comp2, face2_position)
+        face1, diag1 = self._face_at_position(comp1, face1_position)
+        face2, diag2 = self._face_at_position(comp2, face2_position)
         if face1 is None:
             raise SolidWorksError(
-                f"Could not find {face1_position!r} face on {component1_name!r}. "
-                "Component geometry may not be axis-aligned or have 6 box-style faces."
+                f"Could not find {face1_position!r} face on "
+                f"{component1_name!r}: {diag1}"
             )
         if face2 is None:
             raise SolidWorksError(
-                f"Could not find {face2_position!r} face on {component2_name!r}."
+                f"Could not find {face2_position!r} face on "
+                f"{component2_name!r}: {diag2}"
             )
 
         # Select both faces via Select4 InvokeTypes (same path used for the
-        # face-level mate work in Lote 1).
+        # face-level mate work in Milestone 1).
         SELECT4_DISPID = 65556
         SELECT4_RET = (11, 0)
         SELECT4_ARGS = ((11, 1), (9, 1))
@@ -6337,13 +7594,9 @@ class WinComSolidWorksClient:
             mate_obj, err_status = result, 0
         if mate_obj is None:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo crear el mate (errorStatus={err_status}). "
-                    f"El par de caras {face1_position}-{face2_position} "
-                    "puede no ser geométricamente válido para este tipo de mate.",
-                    "Could not create mate. The face pair may not be "
-                    "geometrically valid for this mate type.",
-                )
+                f"Could not create mate (errorStatus={err_status}). The face "
+                f"pair {face1_position}-{face2_position} may not be "
+                "geometrically valid for this mate type."
             )
 
         # Read the new mate's name from the FeatureManager tree (last mate)
@@ -6438,11 +7691,7 @@ class WinComSolidWorksClient:
             if name in existing:
                 return name
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo crear la configuración {name!r}; "
-                    "causa desconocida.",
-                    "Could not create configuration; cause unknown.",
-                )
+                f"Could not create configuration {name!r}; cause unknown."
             )
         return name
 
@@ -6546,10 +7795,7 @@ class WinComSolidWorksClient:
             )
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo guardar el documento {title!r}: {e}",
-                    "Could not save the document.",
-                )
+                f"Could not save document {title!r}: {e}"
             ) from e
 
         # InvokeTypes returns (retval, *out_params) for BYREF outs.
@@ -6564,15 +7810,9 @@ class WinComSolidWorksClient:
 
         if not ok and errors:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo guardar el documento {title!r} "
-                    f"(errors_bitmask={errors}). Causas comunes: "
-                    "1=referencias externas inválidas, 8=requiere rebuild "
-                    "antes de guardar, 32=archivo de solo lectura.",
-                    f"Could not save the document (errors_bitmask={errors}). "
-                    "Common causes: 1=invalid external references, "
-                    "8=needs rebuild, 32=read-only.",
-                )
+                f"Could not save document {title!r} (errors_bitmask={errors}). "
+                "Common causes: 1=invalid external references, "
+                "8=needs rebuild before saving, 32=read-only file."
             )
 
         return {
@@ -6591,9 +7831,8 @@ class WinComSolidWorksClient:
         sets its filename in one call. Subsequent save_active_document
         calls then save back to this same path.
 
-        Calls IModelDoc2.SaveAs(Name) — the simplest SaveAs variant.
-        Single BSTR arg, returns bool, no BYREF outs, so late-binding
-        dispatch works without the InvokeTypes ceremony Save3 needs.
+        Calls IModelDocExtension.SaveAs with swSaveAsOptions_Silent, through
+        InvokeTypes for its BYREF Errors/Warnings (as Save3).
 
         Args:
             path: Absolute file path including extension. SW infers doc
@@ -6605,7 +7844,7 @@ class WinComSolidWorksClient:
         Raises:
             ValueError if path is empty.
             SolidWorksError if no active doc, or if SaveAs returns False
-            (typically: wrong extension, missing directory, file in use).
+            (typically: wrong extension, unwritable folder, file in use).
         """
         if not isinstance(path, str) or not path.strip():
             raise ValueError("path must be a non-empty string")
@@ -6616,40 +7855,69 @@ class WinComSolidWorksClient:
         title = (_call(model.GetTitle) or "").rstrip()
         if title.endswith("*"):
             title = title[:-1].rstrip()
+        if path.lower().endswith((*_IMPORT_EXTENSIONS, ".stl", ".3mf")):
+            # SolidWorks writes a valid-looking file with no geometry in it.
+            try:
+                empty = int(_call(model.GetType)) == _SW_DOC_PART and not model.GetBodies2(-1, False)
+            except Exception:  # noqa: BLE001 - can't tell: let the save run
+                empty = False
+            if empty:
+                raise SolidWorksError(f"{title!r} has no bodies; {path!r} would be empty. Not saved.")
+            self._select_nothing(model)
+        # A missing output folder is created, not an error — and removed again
+        # if the save then fails (a failed save must not leave empty folders).
+        created = _ensure_parent_dir(path)
 
+        # Silent: IModelDoc2.SaveAs(Name) opens SolidWorks' own Save As window for
+        # an imported part and waits for a click that never comes (live).
+        errors = warnings = 0
         try:
-            result = model.SaveAs(path)
-            if callable(result):
-                result = result()
-            ok = bool(result)
+            with self._whole_periodic_faces(path):
+                result = model.Extension._oleobj_.InvokeTypes(
+                    _DISPID_EXTENSION_SAVE_AS, 0, 1, (11, 0),
+                    ((8, 1), (3, 1), (3, 1), (9, 1), (16387, 3), (16387, 3)),
+                    path, 0, _SW_SAVE_AS_SILENT, None, 0, 0)
+            ok = bool(result[0])
+            errors, warnings = int(result[1] or 0), int(result[2] or 0)
         except Exception as e:
+            _remove_created_dirs(created)
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo guardar {title!r} en {path!r}: {e}",
-                    "Could not save to the requested path.",
-                )
+                f"Could not save {title!r} to {path!r}: {e}"
             ) from e
 
         if not ok:
+            _remove_created_dirs(created)
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo guardar {title!r} en {path!r}. "
-                    "Verifica: la extensión es correcta "
-                    "(.SLDPRT/.SLDASM/.SLDDRW), el directorio padre existe, "
-                    "y el archivo no está abierto en otro lugar.",
-                    "Could not save to the requested path. Check: extension "
-                    "matches the doc type (.SLDPRT/.SLDASM/.SLDDRW), parent "
-                    "directory exists, file isn't open elsewhere.",
-                )
+                f"Could not save {title!r} to {path!r} (error {errors}). Check: the extension "
+                "matches the doc type (.SLDPRT/.SLDASM/.SLDDRW), the "
+                "folder is writable, and the file isn't open elsewhere."
             )
 
         return {
-            "name": title,
+            "name": (_call(model.GetTitle) or title).rstrip("* "),
             "path": path,
             "saved": True,
-            "errors": 0,
-            "warnings": 0,
+            "errors": errors,
+            "warnings": warnings,
+            "created_dirs": created,
         }
+
+    def _activate_doc(self, title: str) -> None:
+        """Bring an open document to the front. The caller re-reads ActiveDoc.
+
+        ActivateDoc3 has a BYREF Errors argument: a plain late-bound call raises
+        "Type mismatch", so it needs InvokeTypes."""
+        try:
+            self._sw._oleobj_.InvokeTypes(
+                306, 0, 1, (9, 0),
+                ((8, 1), (11, 1), (3, 1), (16387, 3)),
+                title,
+                False,   # UseUserPreferences
+                1,       # Option: swDontRebuildActiveDoc
+                0,       # Errors placeholder (BYREF OUT)
+            )
+        except Exception:  # noqa: BLE001 — not open under this title
+            pass
 
     def open_document(self, path: str) -> dict:
         """Open an existing SolidWorks document by absolute path.
@@ -6690,10 +7958,8 @@ class WinComSolidWorksClient:
             - SW 2026: OpenDoc (the 2-arg variant) returns
               "Member not found" via late-binding even though
               GetIDsOfNames("OpenDoc") resolves to DISPID 2.
-              insert_component's fallback at line 3274 uses the same
-              call inside a try/except so the silent failure was
-              never surfaced before; v1.1 should migrate that path to
-              OpenDoc6 too.
+              insert_component's pre-open fallback now routes through
+              this OpenDoc6 path for exactly that reason.
             - If a doc with the same filename is already open in SW,
               SW activates the existing one rather than re-opening.
               That's the SW default behavior — we don't override it.
@@ -6710,26 +7976,20 @@ class WinComSolidWorksClient:
         elif lower.endswith(".slddrw"):
             sw_doc_type = _SW_DOC_DRAWING
             type_str = "drawing"
+        elif lower.endswith(_IMPORT_EXTENSIONS):
+            return self._import_document(path)
         else:
             raise SolidWorksError(
-                _bilingual(
-                    f"Extensión no soportada en {path!r}. Usa "
-                    ".SLDPRT, .SLDASM o .SLDDRW.",
-                    "Unsupported extension. Use .SLDPRT, .SLDASM, "
-                    "or .SLDDRW.",
-                )
+                f"Unsupported extension in {path!r}. Use .SLDPRT, .SLDASM, .SLDDRW, "
+                f"or a neutral file ({', '.join(_IMPORT_EXTENSIONS)})."
             )
         # Pre-flight: SW's own error if the file is missing is a generic
         # COM HRESULT — a clean Python-level FileNotFoundError is much
         # easier for the agent to act on.
         if not os.path.isfile(path):
             raise SolidWorksError(
-                _bilingual(
-                    f"No existe el archivo {path!r}. Verifica la ruta absoluta; "
-                    "las carpetas conocidas pueden estar redirigidas.",
-                    f"File not found: {path!r}. Check the absolute path; known "
-                    "folders may be redirected.",
-                )
+                (f"File not found: {path!r}. Check the absolute path; known "
+                 "folders may be redirected.")
             )
         self._connect()
 
@@ -6752,18 +8012,16 @@ class WinComSolidWorksClient:
                 OPENDOC6_DISPID, 0, 1, OPENDOC6_RET, OPENDOC6_ARGS,
                 path,
                 sw_doc_type,
-                0,           # Options — 0 = swOpenDocOptions_Silent off,
-                             #   no read-only, no view-only. SW default.
+                1,           # Options: swOpenDocOptions_Silent. Without it a
+                             #   warning (low memory, rebuild) opens a window
+                             #   and the call never returns (live).
                 "",          # Configuration — empty = active config.
                 0,           # Errors placeholder (BYREF OUT)
                 0,           # Warnings placeholder (BYREF OUT)
             )
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo abrir {path!r}: {e}",
-                    f"Could not open {path!r}: {e}",
-                )
+                f"Could not open {path!r}: {e}"
             ) from e
 
         # InvokeTypes returns (retval, *out_params) for BYREF outs.
@@ -6778,17 +8036,10 @@ class WinComSolidWorksClient:
 
         if doc is None:
             raise SolidWorksError(
-                _bilingual(
-                    f"SW devolvió None al abrir {path!r} "
-                    f"(errors={errors_val}, warnings={warnings_val}). "
-                    "Causas comunes: archivo corrupto, versión más "
-                    "nueva que la instalación, o el tipo de doc no "
-                    "coincide con la extensión.",
-                    f"SW returned null when opening {path!r} "
+                (f"SW returned null when opening {path!r} "
                     f"(errors={errors_val}, warnings={warnings_val}). "
                     "Common causes: corrupt file, file from a newer "
-                    "SW version, or doc type doesn't match the extension.",
-                )
+                    "SW version, or doc type doesn't match the extension.")
             )
 
         # InvokeTypes returns a raw PyIDispatch — no high-level attribute
@@ -6798,12 +8049,8 @@ class WinComSolidWorksClient:
         active = self._sw.ActiveDoc
         if active is None:
             raise SolidWorksError(
-                _bilingual(
-                    f"OpenDoc6 succeeded en {path!r} pero SW no reporta "
-                    "documento activo. Anomalía del estado de SW.",
-                    f"OpenDoc6 succeeded on {path!r} but SW reports no "
-                    "active document. SW state anomaly.",
-                )
+                (f"OpenDoc6 succeeded on {path!r} but SW reports no "
+                    "active document. SW state anomaly.")
             )
 
         def _clean_title(model) -> str:
@@ -6813,7 +8060,7 @@ class WinComSolidWorksClient:
         # OpenDoc6 on an ALREADY-open file returns the existing doc without
         # activating its window — every later "active doc" call then hits
         # whatever was in front. Activate by the opened file's title so
-        # open == active, always. (ActivateDoc2 takes the window title,
+        # open == active, always. (ActivateDoc3 takes the window title,
         # which for an open doc is the filename without directory.)
         opened_title = os.path.basename(path)
         active_title = _clean_title(active)
@@ -6821,18 +8068,20 @@ class WinComSolidWorksClient:
             opened_title.lower(),
             os.path.splitext(opened_title)[0].lower(),
         ):
-            for candidate in (opened_title, os.path.splitext(opened_title)[0]):
-                try:
-                    self._sw.ActivateDoc2(candidate, False, 0)
-                except Exception:
-                    continue
-                refreshed = self._sw.ActiveDoc
-                if refreshed is not None and _clean_title(refreshed).lower() in (
-                    opened_title.lower(),
-                    os.path.splitext(opened_title)[0].lower(),
+            stem = os.path.splitext(opened_title)[0]
+            for candidate in (opened_title, stem):
+                self._activate_doc(candidate)
+                active = self._sw.ActiveDoc
+                if active is not None and _clean_title(active).lower() in (
+                    opened_title.lower(), stem.lower(),
                 ):
-                    active = refreshed
                     break
+            else:
+                raise SolidWorksError(
+                    f"{opened_title!r} is open, but SolidWorks kept "
+                    f"{active_title!r} in front. Click its window in SolidWorks "
+                    "before changing anything."
+                )
 
         title = _clean_title(active)
         return {
@@ -6843,6 +8092,69 @@ class WinComSolidWorksClient:
             "errors": errors_val,
             "warnings": warnings_val,
         }
+
+    def is_document_open(self, path: str) -> bool:
+        """True when SW already holds `path` in memory — its own window OR
+        loaded as a component of an open assembly (in-context edits live
+        there too).
+
+        The folder walkers (batch lane, part index) call this BEFORE
+        open_document: OpenDoc6 on an open file re-activates the designer's
+        doc (maybe dirty), and their force-close would then QuitDoc it —
+        silent loss of unsaved work. They only close what they opened.
+
+        Primary: ISldWorks.GetOpenDocumentByName(full path) → IModelDoc2 or
+        None (one BSTR arg — same late-binding shape as CloseDoc(title)).
+        Backstop: walk ISldWorks.GetDocuments and compare each GetPathName
+        with Windows path semantics (catches a path spelled differently from
+        SW's own). Raises when the primary read failed AND the backstop could
+        not see every open doc (it failed, or some GetPathName did) — the
+        state is unknown, so the caller reports the file and never opens it
+        (fail closed).
+
+        Live-verified on SW 2026 (late-bound, 2026-09-24): primary finds an
+        open part by exact and variant spelling, None for other/closed paths.
+        Not yet host-checked: a part loaded only as an assembly component.
+        """
+        if not isinstance(path, str) or not path.strip():
+            raise ValueError("path must be a non-empty string")
+        self._connect()
+        failures: list[str] = []
+        primary_failed = False
+        try:
+            if self._sw.GetOpenDocumentByName(path) is not None:
+                return True
+        except Exception as e:
+            primary_failed = True
+            failures.append(str(e))
+        try:
+            docs = _call(self._sw.GetDocuments)
+        except Exception as e:
+            failures.append(str(e))
+            docs = None
+            backstop_blind = True
+        else:
+            backstop_blind = False
+        if docs is not None and not isinstance(docs, (list, tuple)):
+            docs = (docs,)
+        for doc in docs or ():
+            try:
+                open_path = str(_call(doc.GetPathName) or "")
+            except Exception as e:
+                # An open doc we can't name might BE `path` — only a clean
+                # primary "not open" makes that harmless.
+                backstop_blind = True
+                failures.append(str(e))
+                continue
+            if _same_doc_path(open_path, path):
+                return True
+        if primary_failed and backstop_blind:
+            raise SolidWorksError(
+                f"Could not check whether {path!r} is already open in "
+                "SolidWorks — not opened (reported): "
+                + "; ".join(failures)
+            )
+        return False
 
     # --- Document lifecycle: create new docs, undo ---
 
@@ -6867,20 +8179,13 @@ class WinComSolidWorksClient:
                 model = _call(getattr(self._sw, legacy_attr))
             except Exception as e:
                 raise SolidWorksError(
-                    _bilingual(
-                        "No se pudo crear el documento nuevo. Configura "
-                        "una plantilla por defecto en SW (Herramientas › "
-                        "Opciones › Ubicaciones de archivos).",
-                        "Could not create the new document — configure a "
-                        "default template in SW Options.",
-                    )
+                    ("Could not create the new document — configure a "
+                        "default template in SW (Tools > Options > File "
+                        "Locations).")
                 ) from e
         if model is None:
             raise SolidWorksError(
-                _bilingual(
-                    "SW no devolvió el documento nuevo.",
-                    "SW returned no document for the new file.",
-                )
+                "SW returned no document for the new file."
             )
         return model
 
@@ -6910,10 +8215,7 @@ class WinComSolidWorksClient:
         model = self._sw.ActiveDoc
         if model is None:
             raise SolidWorksError(
-                _bilingual(
-                    "No hay documento activo para cerrar.",
-                    "No active document to close.",
-                )
+                "No active document to close."
             )
         title = (_call(model.GetTitle) or "").rstrip()
         if title.endswith("*"):
@@ -6925,13 +8227,8 @@ class WinComSolidWorksClient:
         was_modified = bool(save_flag_attr)
         if was_modified and not force:
             raise SolidWorksError(
-                _bilingual(
-                    f"El documento {title!r} tiene cambios sin guardar. "
-                    "Llama save_active_document primero o pasa force=True "
-                    "para descartar.",
-                    f"Active document {title!r} has unsaved changes. Call "
-                    "save_active_document first or pass force=True to discard.",
-                )
+                (f"Active document {title!r} has unsaved changes. Call "
+                    "save_active_document first or pass force=True to discard.")
             )
         try:
             if was_modified:
@@ -6941,10 +8238,7 @@ class WinComSolidWorksClient:
                 self._sw.CloseDoc(title)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo cerrar {title!r}: {e}",
-                    f"Could not close {title!r}: {e}",
-                )
+                f"Could not close {title!r}: {e}"
             ) from e
         return {"closed": True, "name": title, "was_modified": was_modified}
 
@@ -6973,23 +8267,32 @@ class WinComSolidWorksClient:
     def undo(self) -> dict:
         """Undo the last SolidWorks step via IModelDoc2.EditUndo2(1).
 
-        Coarse by nature — see _UNDO_NOTE. Single int arg, bool return:
-        late binding handles it without InvokeTypes ceremony.
+        Coarse by nature — see _UNDO_NOTE. EditUndo2 returns nothing (void in
+        the typelib), so `undone` compares the document before and after.
         """
         model = self._active_doc((_SW_DOC_PART, _SW_DOC_ASSEMBLY))
+        before = self._change_marks(model)
         try:
-            res = model.EditUndo2(1)
-            if callable(res):
-                res = res()
-            ok = bool(res)
+            model.EditUndo2(1)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo deshacer (EditUndo2): {e}",
-                    "Undo failed (EditUndo2).",
-                )
+                f"Undo failed (EditUndo2): {e}"
             ) from e
-        return {"undone": ok, "note": _UNDO_NOTE}
+        return {"undone": self._change_marks(model) != before, "note": _UNDO_NOTE}
+
+    def _change_marks(self, model) -> tuple:
+        """What moves when the document changes: SW's own change counter, the
+        feature names, and the entities in an open sketch (all kinds: the user
+        may have drawn a spline)."""
+        try:
+            stamp = _call(model.GetUpdateStamp)
+        except Exception:
+            stamp = None
+        try:
+            segments = len(self._raw_sketch_segments(model) or ())
+        except Exception:
+            segments = None
+        return stamp, self._safe_feature_names(), segments
 
     def rollback_to_feature(self, feature_name: str) -> dict:
         """Suspend the named feature (and everything after it) from compute,
@@ -7008,11 +8311,7 @@ class WinComSolidWorksClient:
         names = [str(_call(f.Name)) for f in feats]
         if feature_name not in names:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se encontró la operación {feature_name!r}. "
-                    f"Operaciones: {names}",
-                    f"Feature {feature_name!r} not found. Features: {names}",
-                )
+                f"Feature {feature_name!r} not found. Features: {names}"
             )
         index = names.index(feature_name)
         target = feats[index]
@@ -7021,12 +8320,8 @@ class WinComSolidWorksClient:
             self._set_feature_suppression(f, suppress=True)
         if not self._feature_is_suppressed(target):
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo suspender la operación {feature_name!r}: "
-                    f"SetSuppression2 no la marcó como suprimida.",
-                    f"Could not suspend feature {feature_name!r}: "
-                    f"SetSuppression2 did not mark it suppressed.",
-                )
+                (f"Could not suspend feature {feature_name!r}: "
+                    f"SetSuppression2 did not mark it suppressed.")
             )
         suspended = sum(1 for f in feats[index:] if self._feature_is_suppressed(f))
         return {
@@ -7053,12 +8348,8 @@ class WinComSolidWorksClient:
         )
         if remaining:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudieron restaurar {remaining} operación(es) "
-                    f"suprimida(s) (SetSuppression2 unsuppress falló).",
-                    f"Could not restore {remaining} suppressed feature(s) "
-                    f"(SetSuppression2 unsuppress failed).",
-                )
+                (f"Could not restore {remaining} suppressed feature(s) "
+                    f"(SetSuppression2 unsuppress failed).")
             )
         return {"rolled_back_to": None, "restored_count": restored, "ok": True}
 
@@ -7096,15 +8387,16 @@ class WinComSolidWorksClient:
             except Exception:
                 return False
 
-    # --- Lote 2: sketch primitives & extrusion ---
+    # --- Milestone 2: sketch primitives & extrusion ---
 
     def create_sketch(self, plane_name: str) -> dict:
         """Start a new sketch on a named reference plane.
 
         Args:
             plane_name: One of "front" | "top" | "right" (lowercase English),
-                or the Spanish UI names "Alzado" | "Planta" | "Vista lateral".
-                Case-sensitive when using the Spanish UI names.
+                or the UI-locale aliases "Alzado" | "Planta" | "Vista lateral"
+                (e.g. a Spanish-language install). Case-sensitive for the
+                UI-locale aliases.
 
         Returns the new sketch's name (e.g., "Croquis5") and the resolved
         plane name. The sketch is left in EDIT mode until `extrude_sketch`
@@ -7114,7 +8406,7 @@ class WinComSolidWorksClient:
         different sketch context (assembly sketch) which is not supported
         in this batch.
         """
-        # Resolve plane name — translate English aliases to Spanish UI names
+        # Resolve plane name — translate English aliases to UI-locale names
         # for the 3 defaults; pass any other string through verbatim so
         # user-created reference planes (e.g. "Plano1" from
         # create_reference_plane) are accepted. SW's SelectByID2 below is
@@ -7133,23 +8425,7 @@ class WinComSolidWorksClient:
         # the toggle below cleanly enters a new one. This is the canonical
         # path for sweep_sketch / sweep_cut workflows where the user
         # creates two standalone sketches back-to-back.
-        try:
-            already_active = sketch_mgr.ActiveSketch is not None
-        except Exception:
-            already_active = False
-        if already_active:
-            try:
-                sketch_mgr.InsertSketch(True)  # commit + exit prior sketch
-            except Exception as e:
-                raise SolidWorksError(
-                    _bilingual(
-                        "No se pudo cerrar el croquis activo previo: "
-                        f"{e}. Si el croquis tiene geometría inválida "
-                        "(abierta o auto-intersectada), corrígelo antes "
-                        "de iniciar uno nuevo.",
-                        "Could not exit the previously active sketch.",
-                    )
-                ) from e
+        closed_prior = self._exit_active_sketch(sketch_mgr)
 
         # Select the plane via SelectByID2 (InvokeTypes path)
         ext = model.Extension
@@ -7175,7 +8451,7 @@ class WinComSolidWorksClient:
         if not ok:
             raise SolidWorksError(
                 f"Could not select reference plane {plane_name!r} "
-                f"(tried ES/EN synonyms and the raw name). "
+                f"(tried locale synonyms and the raw name). "
                 f"For default planes use 'front'/'top'/'right' or "
                 f"'Alzado'/'Planta'/'Vista lateral'; for a user-created "
                 f"plane (e.g. from create_reference_plane), pass its exact "
@@ -7187,14 +8463,141 @@ class WinComSolidWorksClient:
             sketch_mgr.InsertSketch(True)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo iniciar el croquis: {e}",
-                    "Could not start the sketch.",
-                )
+                f"Could not start the sketch: {e}"
             ) from e
+        self._require_sketch_opened(sketch_mgr)
 
         # Read back the new sketch's name from the FeatureManager tree —
         # most-recently-added ProfileFeature is the new sketch.
+        sketch_name = self._last_sketch_name(model)
+        self._sketch_origin = "plane"
+        out = {"name": sketch_name, "plane": resolved, "sketch_active": True}
+        if plane_name.lower() not in _REFERENCE_PLANES_ES:
+            mapping = self._live_sketch_axis_mapping(sketch_mgr)
+            if mapping:
+                out["sketch_axis_mapping"] = mapping
+        if closed_prior:
+            out["closed_prior_sketch"] = closed_prior
+        return out
+
+    def _live_sketch_name(self, sketch_mgr) -> str | None:
+        """Name of the sketch currently in edit mode, None when none is open
+        (a live, read-only check). "Croquis?" if open but its name is unreadable."""
+        try:
+            active = sketch_mgr.ActiveSketch
+        except Exception:
+            return None
+        if active is None:
+            return None
+        try:
+            n = active.Name
+            return str(n() if callable(n) else n)
+        except Exception:
+            return "Croquis?"
+
+    def _sketch_state(self, sketch_mgr) -> tuple[bool, str | None]:
+        """(active, name) of the sketch edit mode, read live (see _sketch_state_note)."""
+        name = self._live_sketch_name(sketch_mgr)
+        return name is not None, name
+
+    def _sketch_state_or_none(self) -> tuple[bool, str | None] | None:
+        """_sketch_state of the active doc, or None when it can't be read (no
+        doc, no connection, COM error) — _live_sketch_name maps an unreadable
+        ActiveSketch to "closed", so probe it first: an unknown state is
+        omitted by the caller, never reported as closed."""
+        try:
+            model = self._sw.ActiveDoc
+            if model is None:
+                return None
+            sketch_mgr = model.SketchManager
+            sketch_mgr.ActiveSketch  # noqa: B018 — the probe itself
+        except Exception:  # noqa: BLE001
+            return None
+        return self._sketch_state(sketch_mgr)
+
+    def _exit_active_sketch(self, sketch_mgr) -> str | None:
+        """Commit + exit an already-open sketch so the next InsertSketch toggle
+        ENTERS a new one (instead of toggling the open one CLOSED). Returns the
+        exited sketch's name (the tools report it as closed_prior_sketch)."""
+        prior = self._live_sketch_name(sketch_mgr)
+        if prior is None:
+            return None
+        try:
+            sketch_mgr.InsertSketch(True)  # commit + exit prior sketch
+        except Exception as e:
+            raise SolidWorksError(
+                f"Could not exit the previously active sketch: {e}. If "
+                "the sketch has invalid geometry (open or "
+                "self-intersecting), fix it before starting a new one."
+            ) from e
+        return prior
+
+    def _live_sketch_axis_mapping(self, sketch_mgr) -> dict | None:
+        """sketch_axis_mapping of the open sketch as SolidWorks has it, or None."""
+        try:
+            a = [float(v) for v in sketch_mgr.ActiveSketch.ModelToSketchTransform.ArrayData]
+            # sketch = model . R + T, R row-major: column k is sketch axis k in model space
+            axes = [[round(a[r + k], 9) + 0.0 for r in (0, 3, 6)] for k in range(3)]
+            origin = [
+                round(-sum(a[9 + k] * axes[k][i] for k in range(3)) / _M_PER_MM, 6) + 0.0
+                for i in range(3)
+            ]
+        except Exception:
+            return None
+        return {
+            "sketch_x_world_direction": axes[0],
+            "sketch_y_world_direction": axes[1],
+            "sketch_origin_world_mm": origin,
+        }
+
+    def _close_profile_sketch(self, model, sketch_mgr) -> tuple[str | None, bool]:
+        """Exit the open sketch so a feature can consume it; (name, exited).
+
+        The feature calls take their profile from the SELECTION. Closing a
+        freshly drawn sketch leaves it selected, but closing one that was
+        REOPENED (edit_sketch, or a retry after a failed feature) leaves nothing
+        selected and the feature returns None — so select it by name then."""
+        name = self._live_sketch_name(sketch_mgr)
+        try:
+            sketch_mgr.InsertSketch(True)
+        except Exception:
+            return name, False  # already out of sketch mode is fine
+        if name is not None:
+            try:
+                count = model.SelectionManager.GetSelectedObjectCount2(-1)
+                if int(count) == 0:
+                    self._reselect_sketch_at_mark0(model, name)
+            except Exception:
+                pass
+        return name, True
+
+    def _reopen_profile_sketch(self, model, sketch_mgr, name: str | None) -> None:
+        """Back into the sketch after the feature that consumed it failed, so the
+        caller can fix the profile or retry. With nothing selected the toggle
+        would instead wait for the user to pick a plane, and the next
+        create_sketch would only cancel that — so select the sketch first."""
+        if name is not None:
+            try:
+                model.ClearSelection2(True)
+                self._reselect_sketch_at_mark0(model, name)
+            except Exception:
+                pass  # still try the toggle; the caller re-reads the state
+        try:
+            sketch_mgr.InsertSketch(True)
+        except Exception:
+            pass
+
+    def _require_sketch_opened(self, sketch_mgr) -> None:
+        """After the entering toggle a sketch MUST be in edit mode — otherwise
+        the toggle closed one instead and a 'success' would be a lie."""
+        if self._live_sketch_name(sketch_mgr) is None:
+            raise SolidWorksError(
+                ("Asked to start a sketch but none is in edit mode "
+                    "afterwards (the toggle may have closed one instead).")
+            )
+
+    def _last_sketch_name(self, model) -> str:
+        """Most-recently-added ProfileFeature in the tree (the new sketch)."""
         sketch_name = "Croquis?"
         try:
             for f in self._iter_features(model):
@@ -7209,8 +8612,7 @@ class WinComSolidWorksClient:
                     continue
         except Exception:
             pass
-        self._sketch_origin = "plane"
-        return {"name": sketch_name, "plane": resolved}
+        return sketch_name
 
     def edit_sketch(self, sketch_name: str) -> dict:
         """Reopen an existing sketch for editing without rebuilding the part.
@@ -7247,12 +8649,8 @@ class WinComSolidWorksClient:
         )
         if not ok:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se encontró el croquis {sketch_name!r} para editar. "
-                    f"Usa el nombre exacto (p.ej. 'Croquis1').",
-                    f"Could not find sketch {sketch_name!r} to edit. Use the "
-                    f"exact name (e.g. 'Croquis1').",
-                )
+                (f"Could not find sketch {sketch_name!r} to edit. Use the "
+                    f"exact name (e.g. 'Croquis1').")
             )
 
         # Re-enter edit mode (toggle). model.EditSketch() is the documented
@@ -7261,10 +8659,7 @@ class WinComSolidWorksClient:
             sketch_mgr.InsertSketch(True)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo reabrir el croquis {sketch_name!r}: {e}",
-                    f"Could not reopen sketch {sketch_name!r}.",
-                )
+                f"Could not reopen sketch {sketch_name!r}: {e}"
             ) from e
 
         try:
@@ -7273,12 +8668,8 @@ class WinComSolidWorksClient:
             active = None
         if active != sketch_name:
             raise SolidWorksError(
-                _bilingual(
-                    f"Se solicitó editar {sketch_name!r} pero el croquis "
-                    f"activo es {active!r}.",
-                    f"Requested edit of {sketch_name!r} but the active sketch "
-                    f"is {active!r}.",
-                )
+                (f"Requested edit of {sketch_name!r} but the active sketch "
+                    f"is {active!r}.")
             )
         self._sketch_origin = "plane"
         return {"name": sketch_name, "editing": True}
@@ -7303,21 +8694,26 @@ class WinComSolidWorksClient:
         y1m = y1_mm * _M_PER_MM
         x2m = x2_mm * _M_PER_MM
         y2m = y2_mm * _M_PER_MM
+        def draw():
+            return sketch_mgr.CreateCornerRectangle(x1m, y1m, 0.0, x2m, y2m, 0.0)
+
         try:
-            sketch_mgr.CreateCornerRectangle(x1m, y1m, 0.0, x2m, y2m, 0.0)
+            drawn = draw()
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo crear el rectángulo: {e}. "
-                    "Confirma que haya un croquis activo (llama create_sketch primero).",
-                    "Could not create rectangle. Confirm a sketch is active "
-                    "(call create_sketch first).",
-                )
+                f"Could not create rectangle: {e}. Confirm a sketch is "
+                "active (call create_sketch first)."
             ) from e
+        exact_retry = self._exact_retry_if_empty(
+            model, before, draw
+        ) or self._redraw_if_moved(model, "rectangle", draw, drawn, lambda segs: max(
+            min(_gap_mm(seg, end, (x, y)) for x in (x1_mm, x2_mm) for y in (y1_mm, y2_mm))
+            for seg in segs for end in ("GetStartPoint2", "GetEndPoint2")
+        ))
         self._verify_sketch_grew(model, before, "create_rectangle")
         width_mm = abs(x2_mm - x1_mm)
         height_mm = abs(y2_mm - y1_mm)
-        return {
+        return {**({"exact_retry": True} if exact_retry else {}),
             "x1": x1_mm, "y1": y1_mm, "x2": x2_mm, "y2": y2_mm,
             "width_mm": width_mm, "height_mm": height_mm,
         }
@@ -7336,25 +8732,31 @@ class WinComSolidWorksClient:
         model = self._active_part()
         sketch_mgr = model.SketchManager
         before = self._active_sketch_segment_count(model)
-        try:
-            sketch_mgr.CreateLine(
+        def draw():
+            return sketch_mgr.CreateLine(
                 x1_mm * _M_PER_MM, y1_mm * _M_PER_MM, 0.0,
                 x2_mm * _M_PER_MM, y2_mm * _M_PER_MM, 0.0,
             )
+
+        try:
+            drawn = draw()
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo crear la línea: {e}. "
-                    "Confirma que haya un croquis activo (llama create_sketch primero).",
-                    "Could not create line. Confirm a sketch is active "
-                    "(call create_sketch first).",
-                )
+                f"Could not create line: {e}. Confirm a sketch is active "
+                "(call create_sketch first)."
             ) from e
+        exact_retry = self._exact_retry_if_empty(
+            model, before, draw
+        ) or self._redraw_if_moved(model, "line", draw, drawn, lambda segs: max(
+            _gap_mm(segs[0], "GetStartPoint2", (x1_mm, y1_mm)),
+            _gap_mm(segs[0], "GetEndPoint2", (x2_mm, y2_mm)),
+        ))
         self._verify_sketch_grew(model, before, "create_line")
         length_mm = ((x2_mm - x1_mm) ** 2 + (y2_mm - y1_mm) ** 2) ** 0.5
         return {
             "x1": x1_mm, "y1": y1_mm, "x2": x2_mm, "y2": y2_mm,
             "length_mm": length_mm,
+            **({"exact_retry": True} if exact_retry else {}),
         }
 
     def create_circle(
@@ -7375,41 +8777,41 @@ class WinComSolidWorksClient:
         model = self._active_part()
         sketch_mgr = model.SketchManager
         before = self._active_sketch_segment_count(model)
-        try:
-            sketch_mgr.CreateCircleByRadius(
+        def draw():
+            return sketch_mgr.CreateCircleByRadius(
                 cx_mm * _M_PER_MM, cy_mm * _M_PER_MM, 0.0,
                 radius_mm * _M_PER_MM,
             )
+
+        try:
+            drawn = draw()
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo crear el círculo: {e}. "
-                    "Confirma que haya un croquis activo.",
-                    "Could not create circle. Confirm a sketch is active.",
-                )
+                f"Could not create circle: {e}. Confirm a sketch is active."
             ) from e
+        exact_retry = self._exact_retry_if_empty(
+            model, before, draw
+        ) or self._redraw_if_moved(model, "circle", draw, drawn, lambda segs: max(
+            _gap_mm(segs[0], "GetCenterPoint2", (cx_mm, cy_mm)),
+            abs(_call(segs[0].GetRadius) / _M_PER_MM - radius_mm),
+        ))
         self._verify_sketch_grew(model, before, "create_circle")
         return {
             "cx": cx_mm, "cy": cy_mm,
             "radius_mm": radius_mm,
             "diameter_mm": radius_mm * 2.0,
+            **({"exact_retry": True} if exact_retry else {}),
         }
 
     def set_sketch_exact_mode(self, enabled: bool) -> dict:
-        """Modo exacto de croquis — alterna ISketchManager.AddToDB.
+        """Exact sketch mode — toggle ISketchManager.AddToDB.
 
-        Cuando enabled=True, las entidades de croquis dibujadas después se
-        agregan en sus coordenadas EXACTAS, sin inferencia de relaciones
-        automáticas. Así un perfil cerrado complejo NO se desvía 1-3 mm
-        cuando SolidWorks relaja relaciones inferidas (la causa raíz del
-        drift que arruinó builds del Tool Block CSWA). Envuelve el dibujado:
-        set True, dibuja todos los segmentos, set False.
-
-        [en: Exact sketch mode — toggle ISketchManager.AddToDB. When True,
-        subsequently-drawn sketch entities are added at their exact
-        coordinates with NO automatic-relation inference, so a complex
-        closed profile does not drift as SW relaxes inferred relations.
-        Wrap a draw loop: set True, draw all segments, set False.]
+        When enabled=True, subsequently drawn sketch entities are added at
+        their EXACT coordinates with NO automatic-relation inference, so a
+        complex closed profile does NOT drift 1-3 mm as SolidWorks relaxes
+        inferred relations (the root cause of the drift that broke CSWA
+        Tool Block builds). Wrap a draw loop: set True, draw all segments,
+        set False.
 
         Verified: drawing the CSWA Tool Block (true arcs) in exact mode
         yields the exact bbox and mass — zero drift
@@ -7429,10 +8831,7 @@ class WinComSolidWorksClient:
             sketch_mgr.AddToDB = bool(enabled)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo fijar el modo exacto (AddToDB={enabled}): {e}.",
-                    f"Could not set exact sketch mode (AddToDB={enabled}): {e}.",
-                )
+                f"Could not set exact sketch mode (AddToDB={enabled}): {e}."
             ) from e
         return {"exact": bool(enabled), "previous": previous}
 
@@ -7522,33 +8921,47 @@ class WinComSolidWorksClient:
 
     def execute_batch(self, ops: list[dict], rebuild: bool = True) -> dict:
         """Out-of-process op-list executor: each op is a real COM call, bracketed
-        by begin_batch/end_batch. All-or-nothing: on failure, undo back to the
-        pre-batch feature count and report in-band (same dict shape as the add-in).
+        by begin_batch/end_batch. All-or-nothing: on failure, delete what the
+        batch created and report in-band (same dict shape as the add-in).
         The single-pipe-call speedup is the add-in's; the COM win here is the
         suppressed redraw + ONE final rebuild instead of one per op."""
         parsed = _coerce_batch_ops(ops)
+        preflight = _preflight_batch_ops(ops)
+        if preflight is not None:
+            return preflight  # bad args: nothing sent to SolidWorks
+        exact_ops = _exact_batch_ops(parsed)
+        exact_before: bool | None = None  # AddToDB as found, once it was changed
         self.begin_batch()
-        pre = self._safe_feature_count()
+        pre_names = self._safe_feature_names()
         results: list[dict] = []
         failed = None
         try:
             for i, (tool, args) in enumerate(parsed):
+                if (i in exact_ops) != (exact_before is not None):
+                    exact_before = self._switch_exact(exact_before)
                 fn = getattr(self, tool, None)
                 if not callable(fn):
                     failed = (i, tool, "ValueError",
-                              f"herramienta desconocida en el batch: {tool}",
                               f"unknown tool in batch: {tool}")
                     break
                 try:
-                    r = fn(**args)
-                    results.append({"index": i, "tool": tool, "result": _batch_jsonify(r)})
+                    # Selector ops resolve against the LIVE edges/faces at
+                    # dispatch time — same vocabulary as the single-call tools.
+                    args = _resolve_batch_references(args, results)
+                    args, report = _resolve_batch_selector(self, tool, args)
+                    out = _batch_jsonify(fn(**args))
+                    if report is not None and isinstance(out, dict):
+                        out["selector_matched"] = report
+                    results.append({"index": i, "tool": tool, "result": out})
                 except (ValueError, SolidWorksError) as e:
-                    failed = (i, tool, type(e).__name__, str(e), str(e))
+                    failed = (i, tool, type(e).__name__, str(e))
                     break
                 except Exception as e:  # noqa: BLE001
-                    failed = (i, tool, "SolidWorksError", str(e), str(e))
+                    failed = (i, tool, "SolidWorksError", str(e))
                     break
         finally:
+            if exact_before is not None:
+                self._switch_exact(exact_before)
             # Close the suppression scope BEFORE rolling back: restoring graphics +
             # one rebuild makes the feature count live, so the count-based rollback
             # that follows is reliable (mirrors the add-in's close-then-rollback
@@ -7556,17 +8969,41 @@ class WinComSolidWorksClient:
             # rebuild=False, so the rollback reads an accurate tree.
             end = self.end_batch(rebuild=True if failed is not None else rebuild)
         rebuilt = bool(end.get("rebuilt")) if isinstance(end, dict) else False
-        # Rollback now runs with the scope CLOSED (CommandInProgress restored).
-        rolled = self._rollback_to_feature_count(pre) if failed is not None else False
         if failed is not None:
-            idx, tool, etype, es, en = failed
-            return {
+            # Rollback runs with the scope CLOSED (CommandInProgress restored),
+            # then the tree is RE-READ: rolled_back is reported only when the
+            # names are back to the pre-batch set, never from the rollback's say-so.
+            at_failure = self._safe_feature_count()
+            self._rollback_new_features(pre_names)
+            post_names = self._safe_feature_names()
+            post = len(post_names) if post_names is not None else -1
+            removed = at_failure - post if at_failure >= 0 and post >= 0 else 0
+            try:
+                remaining = len(self.get_active_part_info().features)
+            except Exception:  # noqa: BLE001 — receipt measure is best-effort
+                remaining = -1
+            idx, tool, etype, message = failed
+            # Sketch state re-read AFTER the rollback: a failed extrude/cut's
+            # sketch_state tail predates it (see _stamp_sketch_after_rollback).
+            return _stamp_sketch_after_rollback({
                 "ok": False, "failed_index": idx, "failed_tool": tool,
-                "error": {"type": etype, "es": es, "en": en},
-                "rolled_back": rolled, "applied_before_failure": results,
+                "error": {"type": etype, "message": message},
+                **_batch_rollback_report(pre_names, post_names, removed, remaining),
+                "applied_before_failure": results,
                 "rebuilt": rebuilt,
-            }
+            }, self._sketch_state_or_none())
         return {"ok": True, "count": len(results), "results": results, "rebuilt": rebuilt}
+
+    def _switch_exact(self, before: bool | None) -> bool | None:
+        """Turn exact mode on (before=None; returns the mode found) or back to
+        `before` (returns None). Best effort: drawing works either way."""
+        try:
+            if before is None:
+                return bool(self.set_sketch_exact_mode(True)["previous"])
+            self.set_sketch_exact_mode(before)
+        except Exception:  # noqa: BLE001
+            pass
+        return None
 
     def _safe_feature_count(self) -> int:
         try:
@@ -7577,21 +9014,56 @@ class WinComSolidWorksClient:
         except Exception:  # noqa: BLE001
             return -1
 
-    def _rollback_to_feature_count(self, target: int) -> bool:
-        if target is None or target < 0:
-            return False
+    @_in_one_command
+    def _safe_feature_names(self) -> list[str] | None:
+        """Every feature name in the active doc's tree (GetFeatures(False),
+        incl. nested sketches — the same set the add-in snapshots), or None."""
+        try:
+            model = self._sw.ActiveDoc
+            if model is None:
+                return None
+            names: list[str] = []
+            for f in self._iter_features(model):
+                try:
+                    n = f.Name
+                    names.append(str(n() if callable(n) else n))
+                except Exception:  # noqa: BLE001 — keep the count honest
+                    names.append("?")
+            # A part/assembly always lists Origin and the default planes, so an
+            # empty walk (GetFeatures returned None) is a failed read, never clean.
+            return names or None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _rollback_new_features(self, pre_names: list[str] | None) -> None:
+        """Revert a failed batch by deleting the features it created: every name
+        absent from the pre-batch snapshot, never an older one.
+
+        Not EditUndo2: after lines/arcs are drawn in exact mode (AddToDB) undo
+        does nothing, without an error (live, SW 2026). Same approach as the
+        add-in, including NOT using swDelete_Absorbed, which would take a
+        pre-batch sketch that a batch feature consumed. The caller re-reads the
+        tree for the verdict."""
+        if pre_names is None:
+            return
+        keep = set(pre_names)
         try:
             model = self._active_doc((_SW_DOC_PART, _SW_DOC_ASSEMBLY))
-            for _ in range(256):
-                if self._safe_feature_count() <= target:
+            for i in range(12):  # deleting a feature re-surfaces its sketch
+                new = [n for n in self._safe_feature_names() or [] if n not in keep]
+                if not new:
                     break
-                try:
-                    model.EditUndo2(1)
-                except Exception:  # noqa: BLE001
+                if i == 0:
+                    # An open sketch can't be deleted. It is the batch's own: a
+                    # batch may not draw in an older one, and there is a new one.
+                    self._exit_active_sketch(model.SketchManager)
+                model.ClearSelection2(True)
+                picked = [n for n in new if self._select_feature_with_mark(model, n, 0)]
+                if not picked or not model.Extension.DeleteSelection2(_SW_DELETE_CHILDREN):
                     break
-            return self._safe_feature_count() == target
-        except Exception:  # noqa: BLE001
-            return False
+            _call(model.EditRebuild3)
+        except Exception:  # noqa: BLE001 — the re-read reports what is left
+            pass
 
     def create_arc(
         self,
@@ -7640,10 +9112,7 @@ class WinComSolidWorksClient:
 
         if radius_mm <= 0:
             raise ValueError(f"radius_mm must be positive; got {radius_mm}")
-        if direction not in ("ccw", "cw"):
-            raise ValueError(
-                f"direction must be 'ccw' or 'cw'; got {direction!r}"
-            )
+        direction = _arc_direction(start_angle_deg, end_angle_deg, direction)
         if start_angle_deg == end_angle_deg:
             raise ValueError(
                 "start_angle_deg and end_angle_deg must differ "
@@ -7673,24 +9142,35 @@ class WinComSolidWorksClient:
         model = self._active_part()
         sketch_mgr = model.SketchManager
         before = self._active_sketch_segment_count(model)
-        try:
-            sketch_mgr.CreateArc(
+        def draw():
+            return sketch_mgr.CreateArc(
                 cx_mm * _M_PER_MM, cy_mm * _M_PER_MM, 0.0,
                 sx * _M_PER_MM, sy * _M_PER_MM, 0.0,
                 ex * _M_PER_MM, ey * _M_PER_MM, 0.0,
                 sw_direction,
             )
+
+        try:
+            drawn = draw()
         except Exception as e:
             raise SolidWorksError(
                 f"CreateArc failed: {e}. "
                 "Confirm a sketch is active."
             ) from e
+        exact_retry = self._exact_retry_if_empty(
+            model, before, draw
+        ) or self._redraw_if_moved(model, "arc", draw, drawn, lambda segs: max(
+            _gap_mm(segs[0], "GetCenterPoint2", (cx_mm, cy_mm)),
+            _gap_mm(segs[0], "GetStartPoint2", (sx, sy)),
+            _gap_mm(segs[0], "GetEndPoint2", (ex, ey)),
+        ))
         self._verify_sketch_grew(model, before, "create_arc")
 
         delta = _arc_sweep_deg(start_angle_deg, end_angle_deg, direction)
         arc_length_mm = radius_mm * math.radians(abs(delta))
 
         return {
+            **({"exact_retry": True} if exact_retry else {}),
             "cx": cx_mm, "cy": cy_mm,
             "radius_mm": radius_mm,
             "start_angle_deg": float(start_angle_deg),
@@ -7716,7 +9196,7 @@ class WinComSolidWorksClient:
             width_mm: Slot width (the diameter of the round end-caps), in mm.
                 Must be positive.
 
-        Common autoparts use: bolt-pattern slot for adjustment, allowing
+        Common use: bolt-pattern slot for adjustment, allowing
         ±X mm of fastener position tolerance.
 
         Implementation: ISketchManager.CreateSketchSlot with type=straight
@@ -7729,7 +9209,10 @@ class WinComSolidWorksClient:
         model = self._active_part()
         sketch_mgr = model.SketchManager
         before = self._active_sketch_segment_count(model)
-        try:
+        # Not in a try: an unread sketch would make every segment look new, and
+        # new ones can get deleted below.
+        old = self._sketch_segments_by_key(model).keys()
+        def draw():
             sketch_mgr.CreateSketchSlot(
                 _SW_SLOT_TYPE_STRAIGHT,           # SlotCreationType: straight
                 _SW_SLOT_LENGTH_TYPE_LENGTH,      # SlotLengthType: total length
@@ -7740,19 +9223,60 @@ class WinComSolidWorksClient:
                 0,                                # CenterArcDirection — ignored
                 False,                            # AddDimension
             )
+
+        try:
+            draw()
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo crear la ranura: {e}. "
-                    "Confirma que haya un croquis activo.",
-                    "Could not create slot. Confirm a sketch is active.",
-                )
+                f"Could not create slot: {e}. Confirm a sketch is active."
             ) from e
+        exact_retry = self._exact_retry_if_empty(model, before, draw)
+
+        def new_segments():
+            try:
+                now = self._sketch_segments_by_key(model)
+            except Exception:  # noqa: BLE001 — not measurable
+                return []
+            return [_wrap_com(g) for key, g in now.items() if key not in old]
+
+        def ends_off(segs):
+            arcs = [g for g in segs if _call(g.GetType) == _SW_SKETCH_ARC]
+            return max(
+                min(_gap_mm(g, "GetCenterPoint2", end) for g in arcs)
+                for end in ((x1_mm, y1_mm), (x2_mm, y2_mm))
+            )
+
+        def draw_by_hand():
+            # SW levels a nearly horizontal slot even in exact mode, so the
+            # second try is its outline: two lines and two half circles.
+            length = math.hypot(x2_mm - x1_mm, y2_mm - y1_mm)
+            nx = -(y2_mm - y1_mm) / length * width_mm / 2
+            ny = (x2_mm - x1_mm) / length * width_mm / 2
+            k = _M_PER_MM
+            a, b = (x1_mm, y1_mm), (x2_mm, y2_mm)
+            for p, q, sign in ((a, b, 1), (b, a, -1)):
+                dx, dy = sign * nx, sign * ny
+                sketch_mgr.CreateLine(
+                    (p[0] + dx) * k, (p[1] + dy) * k, 0.0,
+                    (q[0] + dx) * k, (q[1] + dy) * k, 0.0,
+                )
+                sketch_mgr.CreateArc(
+                    q[0] * k, q[1] * k, 0.0,
+                    (q[0] + dx) * k, (q[1] + dy) * k, 0.0,
+                    (q[0] - dx) * k, (q[1] - dy) * k, 0.0,
+                    -1,
+                )
+            return new_segments()
+
+        exact_retry = self._redraw_if_moved(
+            model, "slot", draw_by_hand, new_segments(), ends_off, even_if_exact=True
+        ) or exact_retry
         self._verify_sketch_grew(model, before, "create_slot")
         length_mm = ((x2_mm - x1_mm) ** 2 + (y2_mm - y1_mm) ** 2) ** 0.5
         return {
             "x1": x1_mm, "y1": y1_mm, "x2": x2_mm, "y2": y2_mm,
             "width_mm": width_mm, "length_mm": length_mm,
+            **({"exact_retry": True} if exact_retry else {}),
         }
 
     def create_reference_plane(
@@ -7761,23 +9285,25 @@ class WinComSolidWorksClient:
         offset_mm: float = 0.0,
         *,
         face_centroid_mm: list[float] | None = None,
+        points_mm: list[list[float]] | None = None,
     ) -> dict:
-        """Create a reference plane parallel to a default plane or face.
+        """Create a reference plane parallel to a default plane or face, or
+        (points_mm) through three points at any angle.
 
         Two anchoring modes (pass exactly ONE of `offset_from` /
         `face_centroid_mm`):
 
         1. **Default-plane mode** — pass `offset_from` as a default plane
-           name (English: "front"/"top"/"right" or Spanish UI:
+           name (English: "front"/"top"/"right" or UI-locale alias:
            "Alzado"/"Planta"/"Vista lateral"). The new plane is parallel
            to that source plane at the given offset.
 
-        2. **Face mode (Lote 3)** — pass `face_centroid_mm` as a 3-element
+        2. **Face mode (Milestone 3)** — pass `face_centroid_mm` as a 3-element
            [x, y, z] from `list_faces()`. The new plane is parallel to
            the face whose centroid matches (within 0.01 mm), offset along
            the face's outward normal direction.
 
-        Common autoparts use:
+        Common uses:
             - Default-plane mode: rib offsets, fixture-clearance planes,
               parametric layer references for in-plane mate fixtures.
             - Face mode: counterbore-on-flange-top, hole pattern offset
@@ -7785,7 +9311,7 @@ class WinComSolidWorksClient:
               previously-extruded surface.
 
         Args:
-            offset_from: Default plane name (English or Spanish alias).
+            offset_from: Default plane name (English or UI-locale alias).
             offset_mm: Signed distance in mm. Positive = along the source
                 plane's normal (or the face's outward normal); negative =
                 opposite. Zero is rejected (would produce a coincident
@@ -7804,9 +9330,13 @@ class WinComSolidWorksClient:
               works for both reference types).
             - Negative offsets pass through directly as signed meters. If
               the live binding produces a coincident plane (the historic
-              caveat from before Lote 3), surface the failure with a clear
+              caveat from before Milestone 3), surface the failure with a clear
               error rather than silently producing wrong geometry.
         """
+        if points_mm is not None:
+            if offset_from is not None or face_centroid_mm or offset_mm:
+                raise ValueError("points_mm defines the plane alone; drop the other arguments")
+            return self._create_plane_through_points(_validate_plane_points(points_mm))
         _validate_ref_plane_addressing(
             offset_from, face_centroid_mm, offset_mm
         )
@@ -7822,7 +9352,7 @@ class WinComSolidWorksClient:
 
         if offset_from is not None:
             # Plane names are per-document (an English-template/imported part
-            # carries "Top Plane" even on Spanish SW) — walk the cross-locale
+            # carries "Top Plane" even on a localized SW) — walk the cross-locale
             # candidates plus the raw name; first selectable one wins.
             parent_label = None
             for candidate in _plane_name_candidates(offset_from):
@@ -7842,7 +9372,7 @@ class WinComSolidWorksClient:
             if parent_label is None:
                 raise SolidWorksError(
                     f"Could not select reference plane {offset_from!r} "
-                    "(tried ES/EN synonyms and the raw name)."
+                    "(tried locale synonyms and the raw name)."
                 )
         else:
             # Face mode: locate the face dispatch by centroid match,
@@ -7852,25 +9382,15 @@ class WinComSolidWorksClient:
                 model, list(face_centroid_mm)
             )
             parent_label = f"Cara<{face_index}>@{body_name}"
-            sel_data = self._make_select_data(model, 0)
-            try:
-                ok = (
-                    face.Select4(False, sel_data)
-                    if sel_data is not None else False
-                )
-                if callable(ok):
-                    ok = ok()
-            except Exception as e:
-                raise SolidWorksError(
-                    f"IFace2.Select4 failed for face at "
-                    f"{face_centroid_mm!r}: {e}"
-                ) from e
-            if not bool(ok):
-                raise SolidWorksError(
+            self._select4_face(
+                model, face, mark=0, append=False,
+                face_desc=f"{face_centroid_mm!r}",
+                false_msg=(
                     f"IFace2.Select4 returned False for face at "
                     f"{face_centroid_mm!r}. Reorient the SW view and "
                     "retry, or pick a different face."
-                )
+                ),
+            )
 
         # InsertRefPlane takes the distance as a MAGNITUDE; the side is the
         # OptionFlip constraint bit (0x100) ORed with Distance (8). A negative
@@ -8140,13 +9660,7 @@ class WinComSolidWorksClient:
                 "— check the macro recorder."
             )
 
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "LPattern?"
+        feat_name = _feature_name_or(new_feat, "LPattern?")
         return Feature(
             name=feat_name,
             type="linear_pattern",
@@ -8236,13 +9750,7 @@ class WinComSolidWorksClient:
         # macro-recorded sig doesn't expose it as an arg.
         del geometry_pattern
 
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "Simetría?"
+        feat_name = _feature_name_or(new_feat, "Simetría?")
         return Feature(
             name=feat_name,
             type="mirror_feature",
@@ -8296,6 +9804,7 @@ class WinComSolidWorksClient:
                 f"total_angle_deg must be > 0 and <= 360; got {total_angle_deg}"
             )
 
+        axis_name = self._origin_axis(model, axis_name)
         try:
             model.ClearSelection2(True)
         except Exception:
@@ -8327,7 +9836,8 @@ class WinComSolidWorksClient:
         if not axis_ok:
             raise SolidWorksError(
                 f"Could not select axis {axis_name!r} via SelectByID2(AXIS). "
-                "Use the name returned by create_reference_axis (e.g. 'Eje1')."
+                "Use 'x', 'y' or 'z' for an axis through the origin, or the name "
+                "returned by create_reference_axis."
             )
 
         # Build feat data + create.
@@ -8373,19 +9883,14 @@ class WinComSolidWorksClient:
                 "feature(s) intersect the axis and would overlap themselves."
             )
 
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "CirPattern?"
+        feat_name = _feature_name_or(new_feat, "CirPattern?")
         return Feature(
             name=feat_name,
             type="circular_pattern",
             dimensions={"Num": float(count), "Angle": float(total_angle_deg)},
         )
 
+    @_in_one_command
     def list_edges(self, body_name: str | None = None) -> list[dict]:
         """Enumerate edges of one or all solid bodies in the active part.
 
@@ -8486,34 +9991,15 @@ class WinComSolidWorksClient:
                 except Exception:
                     pass
 
-                # 2. Midpoint via start/end vertex GetPoint
+                # 2. Midpoint + length via the shared vertex-read helper — the
+                #    same computation _find_edges_by_points matches against.
                 midpoint_mm: list[float] | None = None
                 length_mm: float | None = None
-                try:
-                    sv_raw = ole.InvokeTypes(
-                        _DISPID_IEDGE_GET_START_VERTEX, 0, 1, (9, 0), (),
-                    )
-                    ev_raw = ole.InvokeTypes(
-                        _DISPID_IEDGE_GET_END_VERTEX, 0, 1, (9, 0), (),
-                    )
-                    if sv_raw is not None and ev_raw is not None:
-                        sv = win32com.client.Dispatch(sv_raw)
-                        ev = win32com.client.Dispatch(ev_raw)
-                        sp = sv.GetPoint() if callable(sv.GetPoint) else sv.GetPoint
-                        ep = ev.GetPoint() if callable(ev.GetPoint) else ev.GetPoint
-                        # Coords are in meters per IVertex.GetPoint —
-                        # convert to mm at the boundary.
-                        midpoint_mm = [
-                            ((sp[0] + ep[0]) / 2.0) / _M_PER_MM,
-                            ((sp[1] + ep[1]) / 2.0) / _M_PER_MM,
-                            ((sp[2] + ep[2]) / 2.0) / _M_PER_MM,
-                        ]
-                        dx = (ep[0] - sp[0]) / _M_PER_MM
-                        dy = (ep[1] - sp[1]) / _M_PER_MM
-                        dz = (ep[2] - sp[2]) / _M_PER_MM
-                        length_mm = (dx * dx + dy * dy + dz * dz) ** 0.5
-                except Exception:
-                    pass
+                mid_len = self._edge_midpoint_and_length_mm(edge)
+                if mid_len is not None:
+                    midpoint_mm, length_mm, closed = mid_len
+                    if closed and center_mm is not None:
+                        midpoint_mm = None  # a full circle is addressed by its centre
 
                 result.append({
                     "index": i,
@@ -8528,6 +10014,7 @@ class WinComSolidWorksClient:
                 })
         return result
 
+    @_in_one_command
     def list_faces(self, body_name: str | None = None) -> list[dict]:
         """Enumerate faces of one or all solid bodies in the active part.
 
@@ -8700,6 +10187,19 @@ class WinComSolidWorksClient:
                     except Exception:
                         concave = None
 
+                # 6. Owning feature, bore walls only (a COM round trip per face):
+                # ties each hole to the cut that made it. None = not readable.
+                feature: str | None = None
+                if face_type == "cylindrical" and concave is not False:
+                    try:
+                        owner = face_ole.InvokeTypes(
+                            _DISPID_IFACE_GET_FEATURE, 0, 1, (9, 0), (),
+                        )
+                        if owner is not None:
+                            feature = str(win32com.client.Dispatch(owner).Name)
+                    except Exception:
+                        pass
+
                 result.append({
                     "index": i,
                     "body_name": b_name,
@@ -8711,15 +10211,17 @@ class WinComSolidWorksClient:
                     "axis": axis,
                     "concave": concave,
                     "box_mm": box_mm,
+                    "feature": feature,
                 })
         return result
 
+    @_in_one_command
     def _find_face_by_centroid(
         self, model, centroid_mm: list[float], tolerance: float = 0.01,
     ):
         """Find the IFace2 dispatch whose centroid matches the given coords.
 
-        Companion to _find_edge_by_midpoint. Iterates body.GetFaces(),
+        Companion to _find_edges_by_points. Iterates body.GetFaces(),
         computes each face's GetBox-midpoint centroid, returns the
         wrapped IFace2 dispatch on a single match. Raises on no-match
         or ambiguous-match.
@@ -8773,6 +10275,434 @@ class WinComSolidWorksClient:
             )
         return matches[0]  # (body_name, face_index, face_dispatch, dist)
 
+    # --- sheet metal -------------------------------------------------------
+
+    @staticmethod
+    def _bend_allowance(fm, k_factor: float):
+        """ICustomBendAllowance with a K-factor. Property-like under late binding;
+        the object is itself callable, so _call() would invoke it and fail."""
+        allowance = fm.CreateCustomBendAllowance
+        allowance.Type = 2  # swBendAllowanceKFactor
+        allowance.KFactor = float(k_factor)
+        return allowance
+
+    def sheet_metal_base(
+        self,
+        thickness_mm: float,
+        bend_radius_mm: float,
+        k_factor: float = 0.5,
+        reverse_direction: bool = False,
+    ) -> Feature:
+        """IFeatureManager.InsertSheetMetalBaseFlange, the 16-argument form.
+        InsertSheetMetalBaseFlange2 returns None for the same closed sketch (live)."""
+        _validate_sheet_metal(k_factor, thickness_mm=thickness_mm, bend_radius_mm=bend_radius_mm)
+        model = self._active_part()
+        sketch_mgr = model.SketchManager
+        name, exited = self._close_profile_sketch(model, sketch_mgr)
+        fm = model.FeatureManager
+        try:
+            feat = fm.InsertSheetMetalBaseFlange(
+                thickness_mm * _M_PER_MM, False, bend_radius_mm * _M_PER_MM,
+                0.01, 0.01,  # extrude distances: open profiles only
+                # FlipExtruDir, not ThickenDir, sets the side of a closed outline;
+                # False grows against the sketch normal (live).
+                not reverse_direction, 0, 0, 1,
+                self._bend_allowance(fm, k_factor), True, 2, 1e-4, 1e-4, 0.5, True)
+        except Exception as e:
+            raise SolidWorksError(f"Could not create the sheet-metal base: {e}") from e
+        if feat is None:
+            if exited:
+                self._reopen_profile_sketch(model, sketch_mgr, name)
+            raise SolidWorksError(
+                "SolidWorks made no sheet-metal base. The sketch must be ONE closed outline "
+                "(holes inside it are fine). "
+                + _sketch_state_note(*self._sketch_state(sketch_mgr), name))
+        self._sketch_origin = None
+        return Feature(
+            name=_feature_name_or(feat, "Base-Flange?"), type="sheet_metal_base",
+            dimensions={"thickness": float(thickness_mm)})
+
+    def _sheet_face_at(self, model, point_mm: list[float]):
+        """The planar face whose plane and box contain the point (fixed side of a bend)."""
+        hits = []
+        for f in self.list_faces():
+            n, b = f.get("normal"), f.get("box_mm")
+            if n is None or b is None or not _in_region(point_mm, [v - 0.01 for v in b[:3]] + [v + 0.01 for v in b[3:]]):
+                continue
+            if abs(sum(n[i] * (point_mm[i] - f["centroid_mm"][i]) for i in range(3))) < 0.01:
+                hits.append(f)
+        if not hits:
+            raise SolidWorksError(f"fixed_point_mm {point_mm} is not on a flat face of the sheet.")
+        return self._faces_by_index(model, [min(hits, key=lambda f: f["area_mm2"] or 0)])[0]
+
+    def sheet_metal_bend(
+        self,
+        angle_deg: float,
+        radius_mm: float,
+        fixed_point_mm: list[float],
+        k_factor: float = 0.5,
+        reverse_direction: bool = False,
+    ) -> Feature:
+        """IFeatureManager.InsertSheetMetal3dBend (Sketched Bend), verified live.
+
+        The bend-line sketch stays OPEN and is selected at mark 0 together with the
+        fixed face, whose pick point tells SolidWorks which side stays. BendPos 0
+        centres the bend on the line."""
+        _validate_sheet_metal(k_factor, radius_mm=radius_mm, angle_deg=angle_deg)
+        if angle_deg >= 180:
+            raise ValueError(f"angle_deg must be below 180; got {angle_deg}")
+        point = _vector3("fixed_point_mm", fixed_point_mm)
+        model = self._active_part()
+        sketch_mgr = model.SketchManager
+        name = self._live_sketch_name(sketch_mgr)
+        if name is None:
+            raise SolidWorksError("No active sketch. Draw the bend line on a flat face of the sheet first.")
+        face = self._sheet_face_at(model, point)
+        model.ClearSelection2(True)
+        self._select_by_id2(model.Extension, name, "SKETCH", mark=0, append=False)
+        data = self._make_select_data(model, 0)
+        data.X, data.Y, data.Z = (v * _M_PER_MM for v in point)
+        if not face.Select4(True, data):
+            raise SolidWorksError("SolidWorks did not select the fixed face.")
+        before = self._geometry_signature(model)
+        names = [n for n in self._safe_feature_names() or [] if n != name]
+        fm = model.FeatureManager
+        try:
+            feat = fm.InsertSheetMetal3dBend(
+                math.radians(angle_deg), False, radius_mm * _M_PER_MM,
+                bool(reverse_direction), 0, self._bend_allowance(fm, k_factor))
+        except Exception as e:
+            raise SolidWorksError(f"Could not bend the sheet: {e}") from e
+        if feat is None or self._geometry_signature(model) == before:
+            raise SolidWorksError(
+                "SolidWorks did not bend the sheet. The part must come from sheet_metal_base; "
+                "the bend line must lie on a flat face and cross the tab; the bend must fit "
+                "beside its neighbours and cut-outs. "
+                + _sketch_state_note(*self._sketch_state(sketch_mgr), name))
+        try:
+            self._sheet_face_at(model, point)
+        except SolidWorksError as e:
+            # A point in a hole or on an edge selects the face but not a side.
+            self._rollback_new_features(list(names))
+            raise SolidWorksError(
+                f"SolidWorks folded the side of fixed_point_mm {point} instead of keeping it; the "
+                "bend was removed. Pick a point well inside the material, away from holes and "
+                "edges, and draw the bend line again.") from e
+        self._sketch_origin = None
+        return Feature(
+            name=_feature_name_or(feat, "Sketched Bend?"), type="sheet_metal_bend",
+            dimensions={"angle": float(angle_deg)})
+
+    # --- direct editing (bodies without a feature history) ----------------
+
+    def _faces_by_index(self, model, face_indices: list[dict]) -> list:
+        """IFace2 dispatches for {"body_name", "index"} addresses from list_faces."""
+        import win32com.client
+        _validate_face_indices(face_indices)
+        bodies = dict(self._iter_bodies(model))
+        faces: dict[str, tuple] = {}
+        out = []
+        for f in face_indices:
+            name = f.get("body_name") or next(iter(bodies), None)
+            if name not in bodies:
+                raise SolidWorksError(f"Unknown body {name!r}. Available: {list(bodies)!r}")
+            if name not in faces:
+                faces[name] = tuple(bodies[name].GetFaces() or ())
+            if not 0 <= int(f["index"]) < len(faces[name]):
+                raise SolidWorksError(
+                    f"Face index {f['index']} is out of range for {name!r} "
+                    f"(0..{len(faces[name]) - 1}). Re-run list_faces()."
+                )
+            out.append(win32com.client.Dispatch(faces[name][int(f["index"])]))
+        return out
+
+    @_in_one_command
+    def _geometry_signature(self, model) -> tuple:
+        """Every face's bounding box (0.1 um) - to prove an edit changed something."""
+        boxes = []
+        for _name, body in self._iter_bodies(model):
+            for face in body.GetFaces() or ():
+                # The bare pointer: wrapping each face costs five more calls.
+                box = getattr(face, "_oleobj_", face).InvokeTypes(
+                    _DISPID_IFACE2_GET_BOX, 0, 1, (12, 0), ())
+                boxes.append(tuple(round(float(v) * 1e7) for v in box))
+        return tuple(sorted(boxes))
+
+    def _volume_mm3(self) -> float | None:
+        try:
+            return float(self.get_mass_properties()["volume_mm3"])
+        except Exception:  # noqa: BLE001 - informational
+            return None
+
+    def _direct_edit(self, model, what: str, run, hint: str) -> dict:
+        """Run one direct-edit feature and verify it on the geometry.
+
+        SolidWorks can add such a feature that changes nothing and still report
+        success, so the faces are compared before and after; a feature that did
+        nothing is removed again and reported as an error."""
+        before = self._geometry_signature(model)
+        volume = self._volume_mm3()
+        names = set(self._safe_feature_names() or [])
+        try:
+            result = run(model.FeatureManager)
+        except Exception as e:
+            raise SolidWorksError(f"Could not {what}: {e}") from e
+        new = [n for n in self._safe_feature_names() or [] if n not in names]
+        after = self._geometry_signature(model)
+        if not result or after == before or not after:
+            self._rollback_new_features(list(names))
+            why = "SolidWorks refused it" if not result else (
+                "it left no solid" if not after else "the geometry did not change")
+            raise SolidWorksError(f"Could not {what}: {why}; the part is unchanged. {hint}")
+        return {
+            "name": new[-1] if new else what,
+            "volume_before_mm3": volume,
+            "volume_after_mm3": self._volume_mm3(),
+        }
+
+    def _select_faces(self, model, faces: list, mark: int = 1) -> None:
+        model.ClearSelection2(True)
+        for k, face in enumerate(faces):
+            self._select4_face(
+                model, face, mark=mark, append=k > 0, face_desc=f"face {k}",
+                false_msg=f"SolidWorks did not select face {k} of {len(faces)}.",
+            )
+
+    @_in_one_command
+    def move_faces(
+        self,
+        face_indices: list[dict],
+        *,
+        offset_mm: float = 0.0,
+        translate_mm: list[float] | None = None,
+        rotate_axis: str | None = None,
+        rotate_deg: float = 0.0,
+        rotate_point_mm: list[float] | None = None,
+    ) -> dict:
+        """IFeatureManager.InsertMoveFace3 (faces at mark 1), verified live on SW 2026.
+
+        TranslationParams / RotationParams must be VT_R8 arrays, and the one not
+        in use a null VARIANT: six zeros as RotationParams makes a translate
+        "succeed" without moving anything."""
+        t, point, r = _validate_move_faces(
+            offset_mm, translate_mm, rotate_axis, rotate_deg, rotate_point_mm)
+        model = self._active_part()
+        self._ensure_sw_typelib()
+        self._select_faces(model, self._faces_by_index(model, face_indices))
+        null, r8 = _null_and_r8()
+        if offset_mm:
+            args = (0, offset_mm < 0, 0.0, abs(offset_mm) * _M_PER_MM, null, null, 0, 0.0)
+        elif rotate_deg:
+            args = (2, False, 0.0, 0.0, r8([0.0] * 3),
+                    r8([v * _M_PER_MM for v in point] + [math.radians(v) for v in r]), 0, 0.0)
+        else:
+            args = (1, False, 0.0, 0.0, r8([v * _M_PER_MM for v in t]), null, 0, 0.0)
+        out = self._direct_edit(
+            model, "move the faces", lambda fm: fm.InsertMoveFace3(*args),
+            "An imported bore or boss is often two half-cylinders: select both. "
+            "The neighbouring faces must be able to extend or trim to the new position: "
+            "include tangent fillet faces in the selection or delete_faces them first, "
+            "or try a smaller move.",
+        )
+        return {"type": "move_face", "faces": len(face_indices), **out}
+
+    @_in_one_command
+    def delete_faces(self, face_indices: list[dict]) -> dict:
+        """IModelDocExtension.InsertDeleteFace(1 = delete and patch)."""
+        model = self._active_part()
+        self._ensure_sw_typelib()
+        self._select_faces(model, self._faces_by_index(model, face_indices))
+        out = self._direct_edit(
+            model, "delete the faces", lambda _fm: model.Extension.InsertDeleteFace(1),
+            "The neighbouring faces must close the gap when extended: select ALL faces "
+            "of the feature (walls, bottom, fillets, chamfers) in one call.",
+        )
+        return {"type": "delete_face", "faces": len(face_indices), **out}
+
+    @_in_one_command
+    def combine_bodies(self, operation: str, body_names: list[str]) -> dict:
+        """IFeatureManager.InsertCombineFeature; first body = main body of a subtract."""
+        import pythoncom
+        from win32com.client import VARIANT
+        _validate_combine(operation, body_names)
+        model = self._active_part()
+        self._ensure_sw_typelib()
+        bodies = dict(self._iter_bodies(model))
+        missing = [b for b in body_names if b not in bodies]
+        if missing:
+            raise SolidWorksError(f"Unknown bodies {missing!r}. Available: {list(bodies)!r}")
+        model.ClearSelection2(True)
+        chosen = [bodies[b]._oleobj_ for b in body_names]
+        main, tools = (chosen[0], chosen[1:]) if operation == "subtract" else (None, chosen)
+        out = self._direct_edit(
+            model, f"combine the bodies ({operation})",
+            lambda fm: fm._oleobj_.InvokeTypes(
+                _DISPID_INSERT_COMBINE, 0, 1, (9, 0), ((3, 1), (9, 1), (12, 1)),
+                _COMBINE_OPERATIONS[operation], main,
+                VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH, tools)),
+            "The bodies must touch or overlap.",
+        )
+        return {"type": "combine_bodies", **out, "bodies": self._list_body_names(model)}
+
+    @_in_one_command
+    def move_body(
+        self,
+        body_name: str,
+        *,
+        translate_mm: list[float] | None = None,
+        rotate_axis: str | None = None,
+        rotate_deg: float = 0.0,
+        rotate_point_mm: list[float] | None = None,
+        copies: int = 0,
+    ) -> dict:
+        """IFeatureManager.InsertMoveCopyBody2 (body at mark 1). The three angles
+        go in Z, Y, X order, whatever the typelib's names say (read live)."""
+        t, point, r = _validate_move_body(
+            translate_mm, rotate_axis, rotate_deg, rotate_point_mm, copies)
+        model = self._active_part()
+        self._ensure_sw_typelib()
+        model.ClearSelection2(True)
+        if any(t) and any(r):
+            # One feature given both does only the rotation, without an error (live).
+            if copies:
+                raise ValueError("copies take a translation or a rotation, not both")
+            bodies = self._list_body_names(model)
+            turned = self.move_body(
+                body_name, rotate_axis=rotate_axis, rotate_deg=rotate_deg,
+                rotate_point_mm=rotate_point_mm)
+            name = next((b for b in turned["bodies"] if b not in bodies), body_name)
+            return self.move_body(name, translate_mm=translate_mm)
+        if not self._select_body_with_mark(model, body_name, 1):
+            raise SolidWorksError(
+                f"Unknown body {body_name!r}. Available: {self._list_body_names(model)!r}")
+        move = [v * _M_PER_MM for v in t]
+        about = [v * _M_PER_MM for v in point]
+        rx, ry, rz = (math.radians(v) for v in r)
+        out = self._direct_edit(
+            model, "move the body", lambda fm: fm.InsertMoveCopyBody2(
+                *move, 0.0, *about, rz, ry, rx, copies > 0, max(copies, 1)),
+            "Check the body name and the move.",
+        )
+        return {"type": "move_body", **out, "bodies": self._list_body_names(model)}
+
+    def loft_sketches(
+        self,
+        profile_sketch_names: list[str],
+        *,
+        guide_sketch_names: list[str] | None = None,
+        cut: bool = False,
+        merge: bool = True,
+    ) -> Feature:
+        """IFeatureManager.InsertProtrusionBlend2 / InsertCutBlend.
+        Profiles are selected at mark 1 in loft order, guide curves at mark 2."""
+        _validate_loft(profile_sketch_names, guide_sketch_names)
+        model = self._active_part()
+        self._ensure_sw_typelib()
+        self._exit_active_sketch(model.SketchManager)
+        model.ClearSelection2(True)
+        marked = [(n, 1) for n in profile_sketch_names] + [(n, 2) for n in guide_sketch_names or []]
+        for k, (name, mark) in enumerate(marked):
+            if not self._select_by_id2(model.Extension, name, "SKETCH", mark=mark, append=k > 0):
+                raise SolidWorksError(f"Could not select sketch {name!r} for the loft.")
+        fm = model.FeatureManager
+        try:
+            if cut:
+                feat = fm.InsertCutBlend(
+                    False, True, False, 1.0, 0, 0, False, 0.0, 0.0, 0, True, True)
+            else:
+                feat = fm.InsertProtrusionBlend2(
+                    False, True, False, 1.0, 0, 0, 1.0, 1.0, True, True,
+                    False, 0.0, 0.0, 0, bool(merge), True, True, 0)
+        except Exception as e:
+            raise SolidWorksError(f"Could not loft the sketches: {e}") from e
+        if feat is None:
+            raise SolidWorksError(
+                "The loft produced no geometry. Each profile must be ONE closed contour on "
+                "its own plane, listed in order; guide curves must touch every profile."
+            )
+        self._sketch_origin = None
+        return Feature(
+            name=_feature_name_or(feat, "Loft?"),
+            type="cut_loft" if cut else "boss_loft", dimensions={},
+        )
+
+    def create_spline(self, points_mm: list[list[float]]) -> dict:
+        """ISketchManager.CreateSpline2 through the points, on the active sketch."""
+        points = _validate_spline_points(points_mm)
+        model = self._active_part()
+        before = len(self._raw_sketch_segments(model) or ())
+        _null, r8 = _null_and_r8()
+        flat = [v * _M_PER_MM for x, y in points for v in (x, y, 0.0)]
+
+        def draw():
+            return model.SketchManager.CreateSpline2(r8(flat), True)
+
+        try:
+            draw()
+        except Exception as e:
+            raise SolidWorksError(f"Could not create the spline: {e}. Confirm a sketch is active.") from e
+        # Counted here: _active_sketch_segment_count sees only lines and arcs.
+        if len(self._raw_sketch_segments(model) or ()) <= before:
+            raise SolidWorksError("The spline was not drawn. Confirm a sketch is active.")
+        return {"points_mm": points}
+
+    def _create_plane_through_points(self, points: list[list[float]]) -> dict:
+        """A plane at any angle: three points in a 3D sketch, coincident with each."""
+        model = self._active_part()
+        self._ensure_sw_typelib()
+        sketch_mgr = model.SketchManager
+        self._exit_active_sketch(sketch_mgr)
+        model.ClearSelection2(True)
+        sketch_mgr.Insert3DSketch(True)
+        try:
+            was = bool(sketch_mgr.AddToDB)
+            sketch_mgr.AddToDB = True  # else a point snaps to nearby geometry
+        except Exception:  # noqa: BLE001
+            was = None
+        try:
+            made = [sketch_mgr.CreatePoint(*(v * _M_PER_MM for v in p)) for p in points]
+        finally:
+            if was is not None:
+                sketch_mgr.AddToDB = was
+            sketch_mgr.Insert3DSketch(True)
+        model.ClearSelection2(True)
+        for k, p in enumerate(made):
+            if p is None or not _wrap_com(p).Select4(k > 0, self._make_select_data(model, k)):
+                raise SolidWorksError(f"Could not place point {points[k]} for the plane.")
+        plane = model.FeatureManager.InsertRefPlane(4, 0.0, 4, 0.0, 4, 0.0)  # 4 = coincident
+        if plane is None:
+            raise SolidWorksError(f"SolidWorks made no plane through {points}.")
+        return {"name": _feature_name_or(_wrap_com(plane), "Plane?"), "points_mm": points}
+
+    def _import_document(self, path: str) -> dict:
+        """Import a neutral file as a new, unsaved part (ISldWorks.LoadFile4)."""
+        import pythoncom
+        from win32com.client import VARIANT
+        if not os.path.isfile(path):
+            raise SolidWorksError(f"File not found: {path!r}. Check the absolute path.")
+        self._connect()
+        null, _r8 = _null_and_r8()
+        err = VARIANT(pythoncom.VT_BYREF | pythoncom.VT_I4, 0)
+        try:
+            doc = self._sw.LoadFile4(path, "r", null, err)
+        except Exception as e:
+            raise SolidWorksError(f"Could not import {path!r}: {e}") from e
+        if doc is None:
+            raise SolidWorksError(f"SolidWorks could not import {path!r} (error {err.value}).")
+        model = self._sw.ActiveDoc
+        kind = {_SW_DOC_PART: "part", _SW_DOC_ASSEMBLY: "assembly"}.get(int(_call(model.GetType)))
+        out = {
+            "name": (_call(model.GetTitle) or "").rstrip("* "),
+            "path": path, "type": kind or "drawing", "opened": True, "imported": True,
+            "errors": int(err.value or 0), "warnings": 0,
+        }
+        if kind == "part":
+            out["bodies"] = self._list_body_names(model)
+            if not out["bodies"]:
+                out["warning"] = "The import has no solid body (surfaces only)."
+        return out
+
+    @_in_one_command
     def create_sketch_on_face(
         self, face_centroid_mm: list[float]
     ) -> dict:
@@ -8806,10 +10736,21 @@ class WinComSolidWorksClient:
 
         model = self._active_part()
         self._ensure_sw_typelib()
+        sketch_mgr = model.SketchManager
 
+        # Validate the face BEFORE touching sketch state (a bad centroid must
+        # not close the user's open sketch as a side effect).
         body_name, face_index, face, _ = self._find_face_by_centroid(
             model, list(face_centroid_mm)
         )
+        # An already-open sketch would make the InsertSketch toggle below
+        # CLOSE it and report success — exit it first (mirrors create_sketch),
+        # then re-find the face: exiting can rebuild and stale the pointer.
+        closed_prior = self._exit_active_sketch(sketch_mgr)
+        if closed_prior is not None:
+            body_name, face_index, face, _ = self._find_face_by_centroid(
+                model, list(face_centroid_mm)
+            )
 
         try:
             model.ClearSelection2(True)
@@ -8817,55 +10758,29 @@ class WinComSolidWorksClient:
             pass
 
         # Select the face at Mark=0 (the SW-default mark for "sketch
-        # this entity"). IFace2.Select4 + ISelectData mirrors the
-        # _select_face_with_mark mechanic but with mark=0 and
-        # append=False.
-        sel_data = self._make_select_data(model, 0)
-        try:
-            ok = face.Select4(False, sel_data) if sel_data is not None else False
-            if callable(ok):
-                ok = ok()
-        except Exception as e:
-            raise SolidWorksError(
-                f"IFace2.Select4 failed for face at "
-                f"{face_centroid_mm!r}: {e}"
-            ) from e
-        if not bool(ok):
-            raise SolidWorksError(
+        # this entity").
+        self._select4_face(
+            model, face, mark=0, append=False,
+            face_desc=f"{face_centroid_mm!r}",
+            false_msg=(
                 f"IFace2.Select4 returned False for face at "
                 f"{face_centroid_mm!r} (body={body_name!r}, "
                 f"index={face_index}). The face may be hidden or the "
                 "view may need reorienting before sketching."
-            )
+            ),
+        )
 
-        sketch_mgr = model.SketchManager
         try:
             sketch_mgr.InsertSketch(True)
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo iniciar el croquis sobre la cara "
-                    f"seleccionada: {e}",
-                    "Could not start the sketch after selecting the face.",
-                )
+                f"Could not start the sketch on the selected face: {e}"
             ) from e
+        self._require_sketch_opened(sketch_mgr)
 
         # Read back the new sketch's name — most-recently-added
         # ProfileFeature is the new sketch (mirrors create_sketch).
-        sketch_name = "Croquis?"
-        try:
-            for f in self._iter_features(model):
-                try:
-                    type_str = _call(f.GetTypeName2)
-                    if str(type_str) == "ProfileFeature":
-                        nm = f.Name
-                        if callable(nm):
-                            nm = nm()
-                        sketch_name = str(nm)
-                except Exception:
-                    continue
-        except Exception:
-            pass
+        sketch_name = self._last_sketch_name(model)
         self._sketch_origin = "face"
         # Look up the face's normal from list_faces so we can return
         # the sketch-axis mapping. list_faces is cheap relative to the
@@ -8884,13 +10799,20 @@ class WinComSolidWorksClient:
             float(face_centroid_mm[1]),
             float(face_centroid_mm[2]),
         ]
+        # The convention is only a fallback: it is wrong on some tilted faces.
         axis_mapping = _make_sketch_axis_mapping(face_normal, target_centroid)
-        return {
+        if axis_mapping is not None:
+            axis_mapping = self._live_sketch_axis_mapping(sketch_mgr) or axis_mapping
+        out = {
             "name": sketch_name,
             "face_centroid_mm": target_centroid,
             "body_name": body_name,
             "sketch_axis_mapping": axis_mapping,
+            "sketch_active": True,
         }
+        if closed_prior:
+            out["closed_prior_sketch"] = closed_prior
+        return out
 
     def extrude_sketch(
         self,
@@ -8898,6 +10820,8 @@ class WinComSolidWorksClient:
         end_condition: str = "blind",
         reverse_direction: bool = False,
         merge: bool = True,
+        draft_deg: float = 0.0,
+        start_offset_mm: float = 0.0,
     ) -> Feature:
         """Exit the active sketch and extrude it as a boss feature.
 
@@ -8907,7 +10831,7 @@ class WinComSolidWorksClient:
                 (depth ignored, extrudes to the next surface).
             reverse_direction: Flip the extrude direction relative to
                 the default. **The default depends on the sketch's
-                origin** (Lote 3 commit 4):
+                origin** (Milestone 3 commit 4):
                 - **Plane-anchored sketches** (default planes, ref planes):
                   default = SW's default direction (e.g. +Z from Front).
                 - **Face-anchored sketches** (create_sketch_on_face):
@@ -8919,13 +10843,12 @@ class WinComSolidWorksClient:
         """
         if depth_mm <= 0:
             raise ValueError(f"depth_mm must be positive; got {depth_mm}")
-        if end_condition not in ("blind", "through_all"):
+        if end_condition not in _BOSS_END_CONDITIONS:
             raise ValueError(
-                f"end_condition must be 'blind' or 'through_all'; got {end_condition!r}"
+                f"end_condition must be one of {list(_BOSS_END_CONDITIONS)}; got {end_condition!r}"
             )
-        end_cond_int = (
-            _SW_END_COND_BLIND if end_condition == "blind" else _SW_END_COND_THROUGH_ALL
-        )
+        _validate_draft_deg(draft_deg)
+        end_cond_int = _BOSS_END_CONDITIONS[end_condition]
         # Compute effective Dir flag. Face-anchored sketches default to
         # Dir=True (into body, opposite of face normal). reverse_direction
         # XORs the default.
@@ -8936,34 +10859,23 @@ class WinComSolidWorksClient:
         sketch_mgr = model.SketchManager
         # Capture the sketch's name BEFORE exit so we can name it in any
         # failure message — helps the caller find / fix it in SW UI.
-        sketch_name_before: str | None = None
-        try:
-            active = sketch_mgr.ActiveSketch
-            if active is not None:
-                n = active.Name
-                sketch_name_before = str(n() if callable(n) else n)
-        except Exception:
-            pass
+        sketch_name_before, sketch_was_exited = self._close_profile_sketch(
+            model, sketch_mgr
+        )
 
-        # Exit sketch mode (InsertSketch is a toggle).
-        sketch_was_exited = False
-        try:
-            sketch_mgr.InsertSketch(True)
-            sketch_was_exited = True
-        except Exception:
-            pass  # already out of sketch mode is fine
-
-        def _try_re_enter_sketch() -> None:
+        def _try_re_enter_sketch() -> str:
             """If we just exited the sketch and the extrude failed, toggle
             back into the sketch so the caller can edit the profile and
             retry. Without this, the failed-extrude path leaves the
             sketch closed and any subsequent create_line / create_arc
-            calls would silently drop onto the floor."""
+            calls would silently drop onto the floor. Returns the
+            sketch_state tail read LIVE afterwards — the re-open is never
+            claimed unless it verifiably happened."""
             if sketch_was_exited:
-                try:
-                    sketch_mgr.InsertSketch(True)
-                except Exception:
-                    pass
+                self._reopen_profile_sketch(model, sketch_mgr, sketch_name_before)
+            return _sketch_state_note(
+                *self._sketch_state(sketch_mgr), sketch_name_before
+            )
 
         depth_m = depth_mm * _M_PER_MM
         fm = model.FeatureManager
@@ -8976,46 +10888,39 @@ class WinComSolidWorksClient:
                 _SW_END_COND_BLIND,  # T2: ignored (single direction)
                 depth_m,          # D1
                 0.0,              # D2 (ignored)
-                False, False,     # Dchk1, Dchk2: no draft
-                False, False,     # Ddir1, Ddir2
-                0.0, 0.0,         # Dang1, Dang2
+                bool(draft_deg), False,     # Dchk1, Dchk2: draft on/off
+                draft_deg < 0, False,       # Ddir1: True widens away from the sketch
+                math.radians(abs(draft_deg)), 0.0,  # Dang1, Dang2
                 False, False,     # OffsetReverse1, OffsetReverse2
                 False, False,     # TranslateSurface1, TranslateSurface2
                 bool(merge),      # Merge: True merges with existing solid;
                                   # False keeps as a separate body
                 True,             # UseFeatScope
                 True,             # UseAutoSelect
-                _SW_START_SKETCH_PLANE,  # T0
-                0.0,              # StartOffset
-                False,            # FlipStartOffset
+                _START_CONDITION_TO_T0["offset"] if start_offset_mm else _SW_START_SKETCH_PLANE,
+                abs(start_offset_mm) * _M_PER_MM,  # StartOffset
+                # SolidWorks measures the offset along the sketch normal whatever
+                # Dir says; ours is along the extrude direction (Dir=True: reversed).
+                (start_offset_mm < 0) != bool(effective_dir),  # FlipStartOffset
             )
         except Exception as e:
-            _try_re_enter_sketch()
+            note = _try_re_enter_sketch()
             raise SolidWorksError(
-                f"FeatureExtrusion3 failed: {e}. Sketch "
-                f"{sketch_name_before!r} re-opened for further edits."
+                f"Could not extrude the sketch: {e}. {note}"
             ) from e
         if new_feat is None:
-            _try_re_enter_sketch()
+            note = _try_re_enter_sketch()
             raise SolidWorksError(
-                "FeatureExtrusion3 returned None. The active sketch may "
-                "be empty, open, or self-intersecting. Sketch "
-                f"{sketch_name_before!r} re-opened for further edits — "
-                "fix the profile (close gaps, remove duplicates) and "
-                "retry extrude_sketch."
+                "The extrude produced no geometry: the sketch may be empty, "
+                "open, or self-intersecting — fix the profile (close gaps, "
+                f"remove duplicates) and retry. {note}"
             )
 
         # Sketch consumed — clear origin tracking.
         self._sketch_origin = None
 
         # Read back the feature name from the freshly-created IFeature.
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "Saliente-Extruir?"
+        feat_name = _feature_name_or(new_feat, "Saliente-Extruir?")
 
         return Feature(
             name=feat_name,
@@ -9034,6 +10939,7 @@ class WinComSolidWorksClient:
         start_condition: str = "sketch_plane",
         start_offset_mm: float = 0.0,
         start_flip: bool = False,
+        draft_deg: float = 0.0,
     ) -> Feature:
         """Exit the active sketch and cut material from the part using it.
 
@@ -9052,7 +10958,7 @@ class WinComSolidWorksClient:
               to the Mark=8 pre-selection set (UseAutoSelect=False).
             - `reverse_direction` flips the FeatureCut4 `Dir` argument. The
               tool's working default is `Dir=True` (which goes INTO the body
-              for a sketch on the body's front face — the common autoparts
+              for a sketch on the body's front face — the common
               case). Pass `reverse_direction=True` to flip back to the SW
               "default" cut direction — needed when the sketch is on the
               back face of a body, on a reference plane interior to the
@@ -9070,6 +10976,7 @@ class WinComSolidWorksClient:
             start_condition=start_condition,
             start_offset_mm=start_offset_mm,
         )
+        _validate_draft_deg(draft_deg)
         # Start condition (FeatureCut4 T0): default begins at the sketch plane;
         # 'offset' begins start_offset_mm off it, so a sketch on a real outer face
         # can carve a mid-body band without an interior (zombie-prone) plane.
@@ -9091,41 +10998,24 @@ class WinComSolidWorksClient:
         # re-select it explicitly later because IFace2.Select4 / IRefPlane.Select4
         # for reference end conditions wipes the implicit Mark=0 sketch from
         # the selection set despite append=True.
-        sketch_name: str | None = None
-        try:
-            active = sketch_mgr.ActiveSketch
-            if active is not None:
-                n = active.Name
-                if callable(n):
-                    n = n()
-                sketch_name = str(n)
-        except Exception:
-            pass
-
-        # Exit sketch mode (InsertSketch is a toggle). The just-exited sketch
-        # is normally left in the selection at Mark=0 (FeatureCut4 reads it
-        # as the cut profile). Do NOT call ClearSelection2 here — it would
+        #
+        # The exited sketch stays in the selection at Mark=0 (FeatureCut4 reads
+        # it as the cut profile). Do NOT call ClearSelection2 here — it would
         # wipe that profile selection.
-        sketch_was_exited = False
-        try:
-            sketch_mgr.InsertSketch(True)
-            sketch_was_exited = True
-        except Exception:
-            pass
+        sketch_name, sketch_was_exited = self._close_profile_sketch(model, sketch_mgr)
 
-        def _try_re_enter_sketch() -> None:
+        def _try_re_enter_sketch() -> str:
             """If we exited the sketch and the cut failed, toggle back so
             the caller can edit the profile and retry. Mirrors the
             recovery in extrude_sketch — without this, a failed
             FeatureCut4 leaves the sketch closed and any subsequent
             create_line / create_arc calls would silently no-op.
             (The visor-hook live test on 2026-05-10 hit this failure
-            mode in extrude_sketch.)"""
+            mode in extrude_sketch.) Returns the LIVE
+            sketch_state tail — the re-open is verified, never assumed."""
             if sketch_was_exited:
-                try:
-                    sketch_mgr.InsertSketch(True)
-                except Exception:
-                    pass
+                self._reopen_profile_sketch(model, sketch_mgr, sketch_name)
+            return _sketch_state_note(*self._sketch_state(sketch_mgr), sketch_name)
 
         # Pre-select reference geometry (Mark=32) for reference end conditions.
         # All three reference types (SOLIDBODY / refplane / FACE) go through
@@ -9170,11 +11060,12 @@ class WinComSolidWorksClient:
                         model, reference_name, _SW_MARK_REF_GEOMETRY,
                     )
             if not ok:
+                note = _sketch_state_note(*self._sketch_state(sketch_mgr), sketch_name)
                 raise SolidWorksError(
                     f"Could not select reference {reference_name!r} for "
                     f"end_condition={end_condition!r}. Names are locale- "
-                    f"and modeling-order-sensitive; copy verbatim from "
-                    f"get_active_part_info."
+                    "and modeling-order-sensitive; copy them verbatim from "
+                    f"get_active_part_info. {note}"
                 )
 
         # Pre-select target bodies (Mark=1) when restricted Feature Scope is
@@ -9187,17 +11078,20 @@ class WinComSolidWorksClient:
                     model, body_name, _SW_MARK_FEATURE_SCOPE_BODY,
                 )
                 if not ok:
+                    note = _sketch_state_note(*self._sketch_state(sketch_mgr), sketch_name)
                     raise SolidWorksError(
                         f"Could not select solid body {body_name!r} for "
-                        f"Feature Scope (target_bodies)."
+                        f"Feature Scope (target_bodies). {note}"
                     )
             use_auto_select = False
 
         fm = model.FeatureManager
+        both = end_condition == "through_all_both"
+        note_flipped = None
         try:
             # Dir argument: the default depends on the sketch's origin
-            # (Lote 3 commit 4). Both defaults produce "cut INTO the body"
-            # — the typical autoparts intent — but the underlying Dir
+            # (Milestone 3 commit 4). Both defaults produce "cut INTO the body"
+            # — the typical intent — but the underlying Dir
             # flag flips between sketch contexts:
             #   - plane-anchored (Front/Top/Right/refplane): Dir=True
             #     (cut into body; the historic default for default-plane
@@ -9211,46 +11105,55 @@ class WinComSolidWorksClient:
             face_anchored = self._sketch_origin == "face"
             default_dir = not face_anchored
             dir_arg = default_dir != bool(reverse_direction)
-            new_feat = fm.FeatureCut4(
-                True,             # Sd: single FeatureCut4 call (T1 carries semantics)
-                False,            # Flip: keep DEFAULT side (cut INSIDE the
-                                  # closed profile — i.e. drill the hole).
-                                  # True would cut OUTSIDE the profile and
-                                  # destroy the body's material around the
-                                  # cylinder.
-                dir_arg,          # Dir: see comment above re reverse_direction
-                t1,               # T1: end condition for side 1
-                _SW_END_COND_BLIND,  # T2: ignored (Sd=True)
-                d1_m,             # D1
-                d1_m,             # D2 (ignored when Sd=True)
-                False, False,     # Dchk1, Dchk2 (draft — not exposed)
-                False, False,     # Ddir1, Ddir2
-                0.0, 0.0,         # Dang1, Dang2
-                offset_reverse, False,  # OffsetReverse1, OffsetReverse2
-                False, False,     # TranslateSurface1, TranslateSurface2
-                False,            # NormalCut: sheet metal only
-                True,             # UseFeatScope
-                use_auto_select,  # UseAutoSelect: False when target_bodies pre-selected
-                False,            # AssemblyFeatureScope (cutting in a part)
-                False,            # AutoSelectComponents
-                False,            # PropagateFeatureToParts
-                t0,               # T0: start condition (sketch plane / offset)
-                start_offset_m,   # StartOffset (m)
-                bool(start_flip), # FlipStartOffset
-                True,             # OptimizeGeometry
-            )
-        except Exception as e:
-            _try_re_enter_sketch()
-            raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo realizar el corte por extrusión: {e}. "
-                    f"Croquis {sketch_name!r} re-abierto para edición.",
-                    "Could not perform the cut-extrude operation. "
-                    f"Sketch {sketch_name!r} re-opened for editing.",
+            def cut(direction: bool):
+                return fm.FeatureCut4(
+                    not both,         # Sd. T1 = ThroughAllBoth with Sd=True cuts ONE
+                                      # side only (live), so both sides are two
+                                      # through-all directions.
+                    False,            # Flip: keep DEFAULT side (cut INSIDE the
+                                      # closed profile — i.e. drill the hole).
+                                      # True would cut OUTSIDE the profile and
+                                      # destroy the body's material around the
+                                      # cylinder.
+                    direction,        # Dir: see comment above re reverse_direction
+                    _SW_END_COND_THROUGH_ALL if both else t1,  # T1: end condition, side 1
+                    _SW_END_COND_THROUGH_ALL if both else _SW_END_COND_BLIND,  # T2: side 2
+                    d1_m,             # D1
+                    d1_m,             # D2 (ignored when Sd=True)
+                    bool(draft_deg), False,     # Dchk1, Dchk2: draft on/off
+                    draft_deg < 0, False,       # Ddir1: True widens away from the sketch
+                    math.radians(abs(draft_deg)), 0.0,  # Dang1, Dang2
+                    offset_reverse, False,  # OffsetReverse1, OffsetReverse2
+                    False, False,     # TranslateSurface1, TranslateSurface2
+                    False,            # NormalCut: sheet metal only
+                    True,             # UseFeatScope
+                    use_auto_select,  # UseAutoSelect: False when target_bodies pre-selected
+                    False,            # AssemblyFeatureScope (cutting in a part)
+                    False,            # AutoSelectComponents
+                    False,            # PropagateFeatureToParts
+                    t0,               # T0: start condition (sketch plane / offset)
+                    start_offset_m,   # StartOffset (m)
+                    bool(start_flip), # FlipStartOffset
+                    True,             # OptimizeGeometry
                 )
+
+            new_feat = cut(dir_arg)
+            if (new_feat is None and end_condition in ("blind", "through_all", "up_to_next")
+                    and self._reselect_after_refusal(model, sketch_name, target_bodies)):
+                # No material on that side. A cut that removes nothing is never
+                # meant, so the other side is tried, and the result says so.
+                new_feat = cut(not dir_arg)
+                if new_feat is not None:
+                    note_flipped = (
+                        "There was no material on the requested side of the sketch, so the "
+                        f"cut goes the other way (as reverse_direction={not reverse_direction}).")
+        except Exception as e:
+            note = _try_re_enter_sketch()
+            raise SolidWorksError(
+                f"Could not perform the cut-extrude operation: {e}. {note}"
             ) from e
         if new_feat is None:
-            _try_re_enter_sketch()
+            note = _try_re_enter_sketch()
             # Priority-ordered hypothesis list — most-common-cause first based
             # on the live regressions we've actually hit:
             hints = [
@@ -9278,24 +11181,13 @@ class WinComSolidWorksClient:
                     f"body the cut profile geometrically intersects"
                 )
             raise SolidWorksError(
-                _bilingual(
-                    "El corte por extrusión no produjo geometría. "
-                    "Causas probables (en orden de prioridad): "
-                    + "; ".join(f"({i+1}) {h}" for i, h in enumerate(hints))
-                    + f". Croquis {sketch_name!r} re-abierto para edición.",
-                    "The cut-extrude produced no geometry. See the Spanish "
-                    "lead for the priority-ordered hypothesis list. "
-                    f"Sketch {sketch_name!r} re-opened for editing.",
-                )
+                "The cut-extrude produced no geometry. Likely causes (in "
+                "priority order): "
+                + "; ".join(f"({i+1}) {h}" for i, h in enumerate(hints))
+                + f". {note}"
             )
 
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "Cortar-Extruir?"
+        feat_name = _feature_name_or(new_feat, "Cortar-Extruir?")
 
         # Sketch consumed — clear origin tracking.
         self._sketch_origin = None
@@ -9304,7 +11196,44 @@ class WinComSolidWorksClient:
             name=feat_name,
             type="cut_extrude",
             dimensions={"D1": float(depth_mm)},
+            note=note_flipped,
         )
+
+    def _reselect_after_refusal(self, model, sketch_name, target_bodies) -> bool:
+        """Select a refused cut's inputs again; False if that is not possible."""
+        if sketch_name is None:
+            return False
+        try:
+            model.ClearSelection2(True)
+            self._reselect_sketch_at_mark0(model, sketch_name)
+            return all(self._select_body_with_mark(model, b, _SW_MARK_FEATURE_SCOPE_BODY)
+                       for b in target_bodies or ())
+        except Exception:  # noqa: BLE001 - the original refusal is reported
+            return False
+
+    # Origin axes by name: which two default planes meet in them.
+    _ORIGIN_AXES = {"x": ("front", "top"), "y": ("front", "right"), "z": ("top", "right")}
+
+    def _origin_axis(self, model, axis_name: str) -> str:
+        """'x' / 'y' / 'z' -> the name of a reference axis through the origin,
+        created on first use. Any other name is returned as it is. The axis
+        names SolidWorks gives depend on its language, so a batch cannot know
+        them in advance."""
+        planes = self._ORIGIN_AXES.get(axis_name.strip().lower())
+        if planes is None:
+            return axis_name
+        wanted = f"Axis_{axis_name.strip().upper()}"
+        if wanted in self._list_feature_names(model):
+            return wanted
+        made = self.create_reference_axis(*planes)["name"]
+        for f in self._iter_features(model):
+            if _call(f.Name) == made:
+                try:
+                    f.Name = wanted
+                    return wanted
+                except Exception:  # noqa: BLE001 - the given name works too
+                    break
+        return made
 
     def revolve_sketch(
         self,
@@ -9351,13 +11280,13 @@ class WinComSolidWorksClient:
         self._ensure_sw_typelib()
 
         sketch_mgr = model.SketchManager
-        # Exit sketch mode (toggle).
-        try:
-            sketch_mgr.InsertSketch(True)
-        except Exception:
-            pass
+        closed = self._close_profile_sketch(model, sketch_mgr)
+        if axis_name.strip().lower() in self._ORIGIN_AXES:
+            axis_name = self._origin_axis(model, axis_name)
+            model.ClearSelection2(True)
+            self._reselect_sketch_at_mark0(model, closed[0])
 
-        # Sketch is at Mark=0 from the InsertSketch exit. Append the axis
+        # Sketch is at Mark=0 from the exit. Append the axis
         # at Mark=4 via SelectByID2(AXIS) — verified live.
         ext = model.Extension
         axis_ok = self._select_by_id2(
@@ -9366,11 +11295,13 @@ class WinComSolidWorksClient:
         if not axis_ok:
             raise SolidWorksError(
                 f"Could not select axis {axis_name!r} via SelectByID2(AXIS). "
-                "Use the name returned by create_reference_axis (e.g. 'Eje1')."
+                "Use 'x', 'y' or 'z' for an axis through the origin, or the name "
+                "returned by create_reference_axis."
             )
 
         fm = model.FeatureManager
         angle_rad = math.radians(angle_deg)
+        pre_names = self._safe_feature_names()
         try:
             new_feat = fm.FeatureRevolve2(
                 True,                         # 1  SingleDir
@@ -9405,19 +11336,39 @@ class WinComSolidWorksClient:
 
         self._sketch_origin = None
 
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "Revolución?"
+        feat_name = _feature_name_or(new_feat, "Revolución?")
 
         return Feature(
             name=feat_name,
             type="boss_revolve",
-            dimensions={"D1": float(angle_deg)},
+            dimensions=self._checked_revolve_angle(
+                model, feat_name, angle_deg, pre_names
+            ),
         )
+
+    def _checked_revolve_angle(
+        self, model, feat_name: str, asked_deg: float, pre_names: list[str] | None
+    ) -> dict:
+        """The revolve's D1 as SolidWorks built it, in degrees.
+
+        Reports what was measured, not what was asked. A different angle removes
+        the feature and raises; an unreadable one returns {} (no claim)."""
+        import math
+
+        try:
+            built = math.degrees(
+                float(_call(model.Parameter(f"D1@{feat_name}").SystemValue))
+            )
+        except Exception:  # noqa: BLE001 - not readable is not a wrong angle
+            return {}
+        if abs(built - asked_deg) > 0.01:
+            self._rollback_new_features(pre_names)
+            raise SolidWorksError(
+                f"SolidWorks revolved {built:.2f} degrees instead of "
+                f"{asked_deg:g}. The feature {feat_name!r} was removed; its "
+                "sketch is still there."
+            )
+        return {"D1": round(built, 6)}
 
     def revolve_cut(
         self,
@@ -9430,19 +11381,12 @@ class WinComSolidWorksClient:
         See server.py's @mcp.tool docstring for user-facing semantics.
 
         Implementation notes:
-            - Method: IFeatureManager.FeatureRevolveCut2. Verified
-              empirically to take 10 args on SW 2024 ES (scripts/
-              diag_revolvecut.py): SingleDir, IsThin, IsCutThin, ReverseDir,
-              BothDirectionUpToSameEntity, RevType1, RevType2, RevAngle1,
-              RevAngle2, OffsetReverse1. Much shorter than Revolve2 (which
-              takes 20). No IsSolid (cuts are subtractive by definition).
-              No Merge / UseFeatScope / UseAutoSelect / ThinType / Thin
-              thicknesses / Offset distances — those are baked in.
+            - Method: IFeatureManager.FeatureRevolveCut2; argument order in
+              _revolve_cut_args. It is NOT FeatureRevolve2's order, and SW
+              accepts the wrong one without an error.
             - Pre-selection identical to revolve_sketch (sketch Mark=0
               from InsertSketch exit, axis Mark=4 via SelectByID2(AXIS)).
         """
-        import math
-
         if not isinstance(axis_name, str) or not axis_name.strip():
             raise ValueError("axis_name must be a non-empty string")
         if not (0 < angle_deg <= 360):
@@ -9454,10 +11398,11 @@ class WinComSolidWorksClient:
         self._ensure_sw_typelib()
 
         sketch_mgr = model.SketchManager
-        try:
-            sketch_mgr.InsertSketch(True)
-        except Exception:
-            pass
+        closed = self._close_profile_sketch(model, sketch_mgr)
+        if axis_name.strip().lower() in self._ORIGIN_AXES:
+            axis_name = self._origin_axis(model, axis_name)
+            model.ClearSelection2(True)
+            self._reselect_sketch_at_mark0(model, closed[0])
 
         ext = model.Extension
         axis_ok = self._select_by_id2(
@@ -9466,23 +11411,15 @@ class WinComSolidWorksClient:
         if not axis_ok:
             raise SolidWorksError(
                 f"Could not select axis {axis_name!r} via SelectByID2(AXIS). "
-                "Use the name returned by create_reference_axis (e.g. 'Eje1')."
+                "Use 'x', 'y' or 'z' for an axis through the origin, or the name "
+                "returned by create_reference_axis."
             )
 
         fm = model.FeatureManager
-        angle_rad = math.radians(angle_deg)
+        pre_names = self._safe_feature_names()
         try:
             new_feat = fm.FeatureRevolveCut2(
-                True,                         # 1  SingleDir
-                False,                        # 2  IsThin
-                False,                        # 3  IsCutThin
-                bool(reverse_direction),      # 4  ReverseDir
-                False,                        # 5  BothDirectionUpToSameEntity
-                0,                            # 6  RevType1 (BLIND)
-                0,                            # 7  RevType2 (ignored)
-                angle_rad,                    # 8  RevAngle1
-                0.0,                          # 9  RevAngle2
-                False,                        # 10 OffsetReverse1
+                *_revolve_cut_args(angle_deg, reverse_direction)
             )
         except Exception as e:
             raise SolidWorksError(f"FeatureRevolveCut2 failed: {e}") from e
@@ -9497,18 +11434,14 @@ class WinComSolidWorksClient:
 
         self._sketch_origin = None
 
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "CortarRevolución?"
+        feat_name = _feature_name_or(new_feat, "CortarRevolución?")
 
         return Feature(
             name=feat_name,
             type="cut_revolve",
-            dimensions={"D1": float(angle_deg)},
+            dimensions=self._checked_revolve_angle(
+                model, feat_name, angle_deg, pre_names
+            ),
         )
 
     def _list_body_names(self, model) -> list[str]:
@@ -9556,17 +11489,131 @@ class WinComSolidWorksClient:
         e.g. CreateCircleByRadius on a sketch plane that's coincident with
         existing solid material returns success-shaped output but never
         actually adds a segment.
+
+        Counts lines + arcs, which is all the primitives draw (a circle is an
+        arc). Two integers take the same time in any sketch; the segment array
+        costs 5 ms or more per segment, so every line cost more than the last.
         """
         try:
-            sk = model.SketchManager.ActiveSketch
-            if sk is None:
+            sketch = model.SketchManager.ActiveSketch
+            if sketch is None:
                 return -1
-            segs = sk.GetSketchSegments
-            if callable(segs):
-                segs = segs()
-            return len(segs) if segs else 0
+            return int(_call(sketch.GetLineCount)) + int(_call(sketch.GetArcCount))
         except Exception:
             return -1
+
+    @staticmethod
+    def _raw_sketch_segments(model) -> tuple | None:
+        """The open sketch's segments as bare COM pointers; None = no sketch.
+
+        Reading `sketch.GetSketchSegments` the normal way makes pywin32 wrap
+        every segment, 10-20 ms each. The bare array is several times faster,
+        but still grows with the sketch: do not use it just to count."""
+        sketch = model.SketchManager.ActiveSketch
+        if sketch is None:
+            return None
+        ole = getattr(sketch, "_oleobj_", None)
+        if ole is None:
+            return tuple(_com_get(sketch, "GetSketchSegments") or ())
+        return tuple(
+            ole.Invoke(ole.GetIDsOfNames("GetSketchSegments"), 0, 1, True) or ()
+        )
+
+    def _sketch_segments_by_key(self, model) -> dict:
+        """{(type, id): bare segment}. Ids are only unique within a type: the
+        first line and the first arc of a sketch have the same one."""
+        segments = self._raw_sketch_segments(model) or ()
+        if not segments:
+            return {}
+        if not hasattr(segments[0], "Invoke"):
+            return {(_call(g.GetType), _call(g.GetID)): g for g in segments}
+        # Every kind of segment comes as ISketchSegment: same ids for all.
+        ids = [segments[0].GetIDsOfNames(n) for n in ("GetType", "GetID")]
+        return {
+            tuple(g.Invoke(i, 0, 1, True) for i in ids): g for g in segments
+        }
+
+    def _exact_retry_if_empty(self, model, before: int, draw) -> bool:
+        """Retry a sketch primitive ONCE in exact mode (AddToDB) if it added no
+        segment. With inference on, SW can silently drop a small entity near
+        the sketch origin (reproduced live: a leftover sketch holding far
+        geometry on the same face). Exact mode skips inference; the previous
+        mode is restored.
+        Returns True when the retry ran (the caller's growth check still
+        decides success). Mirrors the add-in's DrawSketchPrimitive."""
+        if before < 0 or self._active_sketch_segment_count(model) > before:
+            return False
+        sketch_mgr = model.SketchManager
+        try:
+            previous = bool(sketch_mgr.AddToDB)
+        except Exception:
+            return False
+        if previous:
+            return False
+        try:
+            sketch_mgr.AddToDB = True
+            draw()
+        except Exception:
+            pass
+        finally:
+            try:
+                sketch_mgr.AddToDB = previous
+            except Exception:
+                pass
+        return True
+
+    def _redraw_if_moved(
+        self, model, what: str, redraw, drawn, off_by, even_if_exact: bool = False
+    ) -> bool:
+        """Put a primitive where it was asked, if SolidWorks moved it.
+
+        With inference on, SW snaps new geometry to what is near (a circle's
+        centre or radius to an edge, a line to horizontal) without saying so.
+        `off_by(segments)` measures the distance in mm. Geometry that landed
+        where asked keeps its automatic relations; moved geometry is deleted and
+        redrawn in exact mode. Returns True when it was redrawn."""
+        sketch_mgr = model.SketchManager
+        previous = None
+
+        def moved(segments) -> bool:
+            try:
+                return off_by(segments) > _SKETCH_TOL_MM
+            except Exception:  # noqa: BLE001 — not measurable: nothing to claim
+                return False
+
+        def as_list(result) -> list:
+            return list(result) if isinstance(result, (tuple, list)) else [result]
+
+        try:
+            previous = bool(sketch_mgr.AddToDB)
+        except Exception:
+            return False
+        segments = as_list(drawn)
+        if (previous and not even_if_exact) or not moved(segments):
+            return False
+        self._delete_sketch_segments(model, segments)
+        try:
+            sketch_mgr.AddToDB = True
+            segments = as_list(redraw())
+        finally:
+            sketch_mgr.AddToDB = previous
+        if moved(segments):
+            self._delete_sketch_segments(model, segments)
+            raise SolidWorksError(
+                f"SolidWorks would not put the {what} where it was asked, even in "
+                "exact mode, so it was removed. Nothing else changed."
+            )
+        return True
+
+    @staticmethod
+    def _delete_sketch_segments(model, segments) -> None:
+        import pythoncom
+        from win32com.client import VARIANT
+
+        model.ClearSelection2(True)
+        for segment in segments:
+            segment.Select4(True, VARIANT(pythoncom.VT_DISPATCH, None))
+        model.Extension.DeleteSelection2(0)
 
     def _verify_sketch_grew(self, model, before: int, op_name: str) -> None:
         """Raise SolidWorksError if the segment count didn't increase.
@@ -9599,36 +11646,22 @@ class WinComSolidWorksClient:
         """
         if before < 0:
             raise SolidWorksError(
-                _bilingual(
-                    f"{op_name} llamado sin un croquis activo. Llama "
-                    "create_sketch o create_sketch_on_face primero. "
-                    "(Si acabas de llamar extrude_sketch o extrude_cut "
-                    "y falló, el croquis fue re-abierto para que lo "
-                    "puedas editar — verifica con otro primitivo de "
-                    "croquis.)",
-                    f"{op_name} called without an active sketch. Call "
-                    "create_sketch or create_sketch_on_face first. (If "
-                    "you just called extrude_sketch / extrude_cut and "
-                    "it failed, the sketch was re-opened for editing — "
-                    "verify with another sketch primitive.)",
-                )
+                (f"{op_name} called without an active sketch. Call "
+                    "create_sketch or create_sketch_on_face first. (If an "
+                    "extrude_sketch / extrude_cut just failed, its error "
+                    "carries sketch_state: with active=false reopen the "
+                    "sketch via edit_sketch.)")
             )
         after = self._active_sketch_segment_count(model)
         if after <= before:
             raise SolidWorksError(
-                _bilingual(
-                    f"{op_name} no produjo geometría en el croquis "
-                    f"(segmentos antes={before}, después={after}). La llamada "
-                    "regresó sin error pero el croquis quedó igual. Causa más "
-                    "probable: el plano del croquis coincide con (o está "
-                    "interior a) un cuerpo sólido existente, y SW rechaza "
-                    "silenciosamente la geometría. Solución: reposicionar el "
-                    "modelo para que el plano del croquis quede claramente "
-                    "fuera del cuerpo, o elegir otro plano.",
-                    f"{op_name} silently produced no sketch geometry. The "
-                    "sketch plane is likely coincident with or interior to a "
-                    "solid body — reposition or pick a different plane.",
-                )
+                f"{op_name} produced no sketch geometry (segments "
+                f"before={before}, after={after}). The call returned without "
+                "error but the sketch is unchanged. Most likely cause: the "
+                "sketch plane is coincident with (or interior to) an existing "
+                "solid body, and SW silently rejects the geometry. Fix: "
+                "reposition the model so the sketch plane is clearly outside "
+                "the body, or pick a different plane."
             )
 
     def _make_select_data(self, model, mark: int):
@@ -9656,6 +11689,34 @@ class WinComSolidWorksClient:
         sel_data = win32com.client.Dispatch(raw)
         sel_data.Mark = mark
         return sel_data
+
+    def _select4_face(
+        self, model, face, *, mark: int, append: bool,
+        face_desc: str, false_msg: str,
+    ) -> None:
+        """Select an IFace2 dispatch via Select4 + ISelectData, normalizing
+        the late-binding quirks (callable-wrapped return, unavailable
+        ISelectData) into SolidWorksError.
+
+        `face_desc` labels the face in the ISelectData/exception messages;
+        `false_msg` is the FULL message raised when Select4 returns False,
+        so each caller keeps its operation-specific guidance.
+        """
+        sel_data = self._make_select_data(model, mark)
+        if sel_data is None:
+            raise SolidWorksError(
+                f"Could not create ISelectData for face at {face_desc}."
+            )
+        try:
+            ok = face.Select4(append, sel_data)
+            if callable(ok):
+                ok = ok()
+        except Exception as e:
+            raise SolidWorksError(
+                f"IFace2.Select4 failed for face at {face_desc}: {e}"
+            ) from e
+        if not bool(ok):
+            raise SolidWorksError(false_msg)
 
     def _select_body_with_mark(
         self, model, body_name: str, mark: int
@@ -9686,14 +11747,14 @@ class WinComSolidWorksClient:
         """Select a reference plane (default or user-created) at a Mark.
 
         Resolves `plane_name` against the IFeature tree, accepting both the
-        English aliases ("front"/"top"/"right") and the Spanish UI names
+        English aliases ("front"/"top"/"right") and the UI-locale aliases
         ("Alzado"/"Planta"/"Vista lateral") for the 3 default planes, plus
         any user-created plane name (e.g. "Plano1"). Casts the IFeature to
         IRefPlane via GetSpecificFeature2 (DISPID 76 — InvokeTypes path,
         same as we use for sketches), then calls `IRefPlane.Select(append,
         ISelectData)` with the Mark in the data object.
         """
-        # Resolve aliases to ALL per-document candidates (Spanish UI names,
+        # Resolve aliases to ALL per-document candidates (UI-locale names,
         # English stored names, then the raw string) — plane names live in
         # the document, not the install.
         candidates = set(_plane_name_candidates(plane_name))
@@ -9869,7 +11930,9 @@ class WinComSolidWorksClient:
             axis = [float(cp[3]), float(cp[4]), float(cp[5])]
             radius_mm = cp[6] / _M_PER_MM
             return center_mm, radius_mm, axis
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            if _is_dead_com(exc):
+                return None  # transient dead channel — retry after reconnect
             # Unreachable on this binding — stop retrying; degrade everywhere.
             _DISPID_ICURVE_CIRCLE_PARAMS = -1
             return None
@@ -9915,7 +11978,9 @@ class WinComSolidWorksClient:
             axis = [float(cp[3]), float(cp[4]), float(cp[5])]
             radius_mm = cp[6] / _M_PER_MM
             return origin_mm, radius_mm, axis
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            if _is_dead_com(exc):
+                return None  # transient dead channel — retry after reconnect
             _DISPID_ISURFACE_CYLINDER_PARAMS = -1
             return None
 
@@ -9938,101 +12003,112 @@ class WinComSolidWorksClient:
             if cp is None or len(cp) < 6:
                 return None
             return [float(cp[3]), float(cp[4]), float(cp[5])]
-        except Exception:
+        except Exception as exc:  # noqa: BLE001
+            if _is_dead_com(exc):
+                return None  # transient dead channel — retry after reconnect
             _DISPID_ISURFACE_CONE_PARAMS = -1
             return None
 
-    def _compute_edge_midpoint_mm(self, edge) -> list[float] | None:
-        """Compute a line edge's midpoint in mm via start+end vertex.
+    def _edge_midpoint_and_length_mm(
+        self, edge
+    ) -> tuple[list[float], float, bool] | None:
+        """(midpoint_mm, length_mm, closed) of an edge, or None if unreadable.
 
-        Returns None for closed-loop edges (no start/end vertex), e.g.
-        full circles on cylindrical-face boundaries.
+        The midpoint is ON the edge, half way along its curve parameter, and the
+        length is measured along the curve (both used to come from the chord
+        between the ends: for an arc, a point off the edge).
+
+        The SINGLE source of truth: list_edges' published midpoints and
+        _find_edges_by_points's matcher must stay numerically identical for
+        midpoint addressing to round-trip.
         """
-        import win32com.client
         ole = edge._oleobj_
         try:
-            sv_raw = ole.InvokeTypes(
-                _DISPID_IEDGE_GET_START_VERTEX, 0, 1, (9, 0), (),
+            # [start xyz, end xyz, start parameter, end parameter, ...] in meters
+            p = ole.InvokeTypes(_DISPID_IEDGE_GET_CURVE_PARAMS2, 0, 1, (12, 0), ())
+            u0, u1 = float(p[6]), float(p[7])
+            mid = ole.InvokeTypes(
+                _DISPID_IEDGE_EVALUATE, 0, 1, (12, 0), ((5, 1),), (u0 + u1) / 2)
+            curve = ole.InvokeTypes(_DISPID_IEDGE_GET_CURVE, 0, 1, (9, 0), ())
+            length = curve.InvokeTypes(
+                _DISPID_ICURVE_GET_LENGTH3, 0, 1, (5, 0), ((5, 1), (5, 1)), u0, u1)
+            return (
+                [float(v) / _M_PER_MM for v in mid[:3]],
+                abs(float(length)) / _M_PER_MM,
+                math.dist(p[:3], p[3:6]) < 1e-9,
             )
-            ev_raw = ole.InvokeTypes(
-                _DISPID_IEDGE_GET_END_VERTEX, 0, 1, (9, 0), (),
-            )
-            if sv_raw is None or ev_raw is None:
-                return None
-            sv = win32com.client.Dispatch(sv_raw)
-            ev = win32com.client.Dispatch(ev_raw)
-            sp = sv.GetPoint() if callable(sv.GetPoint) else sv.GetPoint
-            ep = ev.GetPoint() if callable(ev.GetPoint) else ev.GetPoint
-            return [
-                ((sp[0] + ep[0]) / 2.0) / _M_PER_MM,
-                ((sp[1] + ep[1]) / 2.0) / _M_PER_MM,
-                ((sp[2] + ep[2]) / 2.0) / _M_PER_MM,
-            ]
-        except Exception:
+        except Exception:  # noqa: BLE001
             return None
 
-    def _find_edge_by_midpoint(
-        self, model, midpoint_mm: list[float], tolerance: float = 0.01,
-    ):
-        """Find the IEdge dispatch whose midpoint matches the given coords.
+    def _compute_edge_midpoint_mm(self, edge) -> list[float] | None:
+        """An edge's midpoint in mm (see _edge_midpoint_and_length_mm)."""
+        r = self._edge_midpoint_and_length_mm(edge)
+        return None if r is None else r[0]
 
-        Tolerance default is 0.01 mm — very tight for autoparts precision
-        but loose enough to absorb 1e-15-level float roundoff in SW's
-        coordinate exposure (we observed exact values for cube edges,
-        but real geometry has tiny float drift).
+    @_in_one_command
+    def _find_edges_by_points(
+        self, model, points_mm: list[list[float]], tolerance: float = 0.01,
+        missing_ok: bool = False,
+    ) -> list:
+        """The IEdge dispatch for each [x, y, z]: the edge whose midpoint_mm (as
+        list_edges gives it) is there, else the ONE edge that passes through it.
+        missing_ok gives None for a point that is on no edge.
 
-        Returns the wrapped IEdge dispatch on success.
-        Raises SolidWorksError on:
-            - zero matches: the passed midpoint doesn't correspond to any edge
-            - multiple matches: the midpoint is ambiguous within tolerance
-        """
+        Callers often compute a point themselves, or have one from before a
+        neighbouring fillet trimmed the edge and moved its midpoint."""
         import win32com.client
-        target = (
-            float(midpoint_mm[0]),
-            float(midpoint_mm[1]),
-            float(midpoint_mm[2]),
-        )
-        matches = []  # list of (body_name, edge_index, edge_dispatch, dist_mm)
+        edges = []  # (body_name, index, edge, midpoint, length)
         for body_name, body in self._iter_bodies(model):
             try:
-                edges_raw = body.GetEdges()
-            except Exception:
+                raw_edges = body.GetEdges() or ()
+            except Exception:  # noqa: BLE001
                 continue
-            if edges_raw is None:
-                continue
-            for i, raw in enumerate(edges_raw):
+            for i, raw in enumerate(raw_edges):
                 edge = win32com.client.Dispatch(raw)
-                m = self._compute_edge_midpoint_mm(edge)
-                if m is None:
-                    continue
-                dx = m[0] - target[0]
-                dy = m[1] - target[1]
-                dz = m[2] - target[2]
-                dist = (dx * dx + dy * dy + dz * dz) ** 0.5
-                if dist <= tolerance:
-                    matches.append((body_name, i, edge, dist))
-        if not matches:
-            raise SolidWorksError(
-                f"No edge found within {tolerance} mm of midpoint "
-                f"{midpoint_mm!r}. Re-run list_edges() to discover the "
-                "current edge midpoints (geometry may have changed)."
-            )
-        if len(matches) > 1:
-            details = ", ".join(
-                f"{bn}.edge[{i}] (dist={d:.4f}mm)"
-                for bn, i, _, d in matches
-            )
-            raise SolidWorksError(
-                f"Midpoint {midpoint_mm!r} matched multiple edges within "
-                f"{tolerance} mm: {details}. Tighten the coordinate or "
-                "increase precision in your call."
-            )
-        return matches[0][2]  # the edge dispatch
+                mid, length, _closed = self._edge_midpoint_and_length_mm(edge) or (None, 0.0, False)
+                edges.append((body_name, i, edge, mid, length))
 
+        def passes(edge, mid, length, p) -> bool:
+            if mid is not None and math.dist(mid, p) > length + tolerance:
+                return False  # out of reach: saves a call per edge of the part
+            try:
+                q = edge._oleobj_.InvokeTypes(
+                    _DISPID_IEDGE_GET_CLOSEST_POINT_ON, 0, 1, (12, 0),
+                    ((5, 1), (5, 1), (5, 1)), *(v * _M_PER_MM for v in p))
+                return math.dist([float(v) / _M_PER_MM for v in q[:3]], p) <= tolerance
+            except Exception:  # noqa: BLE001 - not readable: not a match
+                return False
+
+        found = []
+        for point in points_mm:
+            p = [float(v) for v in point]
+            hits = [e for e in edges if e[3] is not None and math.dist(e[3], p) <= tolerance]
+            how = "midpoint"
+            if not hits:
+                hits, how = [e for e in edges if passes(*e[2:], p)], "point"
+            if not hits and missing_ok:
+                found.append(None)
+                continue
+            if not hits:
+                raise SolidWorksError(
+                    f"No edge found within {tolerance} mm of {point!r}: no edge has its midpoint "
+                    "there or passes through it. Re-run list_edges() to see the current edges "
+                    "(geometry may have changed)."
+                )
+            if len(hits) > 1 and not missing_ok:
+                raise SolidWorksError(
+                    f"{len(hits)} edges match {how} {point!r}: "
+                    + ", ".join(f"{b}.edge[{i}]" for b, i, *_ in hits)
+                    + ". Give a point on the edge away from its ends, or use edge_indices."
+                )
+            found.append(hits[0][2])
+        return found
+
+    @_in_one_command
     def _find_edge_by_index(self, model, body_name: str, index: int):
         """Find the IEdge dispatch at body_name's edge[index].
 
-        Companion to `_find_edge_by_midpoint` for closed-loop edges
+        Companion to `_find_edges_by_points` for closed-loop edges
         (full circles) where midpoint addressing isn't possible. The
         index matches the value list_edges() reports.
 
@@ -10076,6 +12152,7 @@ class WinComSolidWorksClient:
             "discover the current body names."
         )
 
+    @_in_one_command
     def _find_edge_by_circle(
         self, model, center_mm: list[float], radius_mm: float,
         tolerance_mm: float = 0.01,
@@ -10083,13 +12160,13 @@ class WinComSolidWorksClient:
         """Find the IEdge dispatch of a circular edge by center + radius.
 
         The DURABLE address for full-circle edges (turned-part rims) that
-        `_find_edge_by_midpoint` can't reach (circles have no midpoint) and
+        `_find_edges_by_points` can't reach (circles have no midpoint) and
         that replaces the fragile `edge_indices` path. Reads each circle's
         ICurve.CircleParams (via `_read_circle_params_mm`) and matches BOTH
         center and radius within `tolerance_mm`.
 
         Returns the wrapped IEdge dispatch on a single match — same shape as
-        `_find_edge_by_midpoint`, so the chamfer/fillet call sites stay uniform.
+        `_find_edges_by_points`, so the chamfer/fillet call sites stay uniform.
         Raises SolidWorksError on:
             - zero matches: no circular edge near that center+radius
             - multiple matches: ambiguous within tolerance (lists candidates)
@@ -10168,8 +12245,10 @@ class WinComSolidWorksClient:
         edge_midpoints_mm: list[list[float]] | None,
         edge_indices: list[dict] | None,
         edge_circles: list[dict] | None,
-    ) -> list:
-        """Resolve all three edge-addressing modes to IEdge dispatches.
+        missing_ok: bool = False,
+    ) -> tuple[list, list]:
+        """Resolve all three edge-addressing modes to IEdge dispatches. Returns
+        (edges, points on no edge); the second is only filled with missing_ok.
 
         Additive (not if/elif): the two CONTENT paths — line midpoints and
         circle center+radius — may be supplied together so lines and rims
@@ -10179,9 +12258,11 @@ class WinComSolidWorksClient:
         touched. Single chokepoint shared by chamfer and fillet.
         """
         edges = []
+        missing = []
         if edge_midpoints_mm:
-            for mp in edge_midpoints_mm:
-                edges.append(self._find_edge_by_midpoint(model, mp))
+            found = self._find_edges_by_points(model, edge_midpoints_mm, missing_ok=missing_ok)
+            edges += [e for e in found if e is not None]
+            missing = [p for p, e in zip(edge_midpoints_mm, found) if e is None]
         if edge_circles:
             for ec in edge_circles:
                 edges.append(
@@ -10196,7 +12277,10 @@ class WinComSolidWorksClient:
                         model, ix["body_name"], ix["index"]
                     )
                 )
-        return edges
+        if not edges:
+            raise SolidWorksError(
+                f"None of the {len(missing)} points is on an edge. Re-run list_edges().")
+        return edges, missing
 
     def _select_edge_with_mark(self, model, edge, mark: int) -> bool:
         """Select an IEdge dispatch at a specific Mark via Select4 + ISelectData.
@@ -10228,6 +12312,7 @@ class WinComSolidWorksClient:
         *,
         edge_indices: list[dict] | None = None,
         edge_circles: list[dict] | None = None,
+        skip_refused: bool = False,
     ) -> Feature:
         """Chamfer one or more edges (distance-angle, default 45°).
 
@@ -10265,58 +12350,144 @@ class WinComSolidWorksClient:
         # Resolve to edge dispatches BEFORE clearing selection. If any fails,
         # raise without modifying state. Additive: content paths (midpoints +
         # circles) combine; edge_indices is mutually exclusive (validator).
-        edges = self._resolve_feature_edges(
-            model, edge_midpoints_mm, edge_indices, edge_circles
+        edges, missing = self._resolve_feature_edges(
+            model, edge_midpoints_mm, edge_indices, edge_circles, skip_refused
         )
 
-        # Clear + select all edges at Mark=1.
+        def make(edges: list) -> str | None:
+            self._select_edges(model, edges, "chamfer")
+            # Chamfer returns void: success is a new feature in the tree.
+            before_names = set(self._list_feature_names(model))
+            try:
+                # IModelDoc2.FeatureChamfer via DISPID 65583 + InvokeTypes —
+                # late binding rejects this ("Parameter not optional"), same
+                # wall as patterns/mirror APIs. 3 inputs, void return.
+                model._oleobj_.InvokeTypes(
+                    _DISPID_FEATURE_CHAMFER, 0, 1,
+                    (24, 0),  # VT_VOID
+                    ((5, 1), (5, 1), (11, 1)),  # Width R8, Angle R8, Flip BOOL
+                    distance_mm * _M_PER_MM,
+                    math.radians(angle_deg),
+                    bool(flip),
+                )
+            except Exception as e:
+                raise SolidWorksError(f"FeatureChamfer failed: {e}") from e
+            new = [n for n in self._list_feature_names(model) if n not in before_names]
+            return new[-1] if new else None
+
+        name, note = self._edge_features(
+            model, edges, missing, make, skip_refused,
+            "FeatureChamfer produced no new feature. Likely causes: "
+            "(1) the selected edges weren't recognized at Mark=1; "
+            "(2) the chamfer dimensions exceed adjacent edge lengths "
+            "(SW silently rejects).")
+        return Feature(
+            name=name,
+            type="chamfer",
+            dimensions={"D1": float(distance_mm), "A1": float(angle_deg)},
+            note=note,
+        )
+
+    def _select_edges(self, model, edges: list, what: str) -> None:
+        """Clear the selection and select all the edges at Mark=1."""
         try:
             model.ClearSelection2(True)
-        except Exception:
+        except Exception:  # noqa: BLE001
             pass
         for edge in edges:
-            ok = self._select_edge_with_mark(model, edge, 1)
-            if not ok:
+            if not self._select_edge_with_mark(model, edge, 1):
                 raise SolidWorksError(
-                    "Failed to select an edge at Mark=1 for chamfer. "
+                    f"Failed to select an edge at Mark=1 for {what}. "
                     "IEdge.Select4 returned False."
                 )
 
-        # Capture pre-call feature names — chamfer returns void, we'll
-        # detect success by the new feature appearing in the tree.
-        before_names = set(self._list_feature_names(model))
+    def _edge_features(
+        self, model, edges: list, missing: list, make, skip_refused: bool, refused_text: str,
+    ) -> tuple[str, str | None]:
+        """Run `make` (one fillet or chamfer feature; None when SolidWorks refuses
+        it) on ALL the edges. One bad edge makes SolidWorks refuse the whole set
+        without naming it: with skip_refused the set is halved until the bad edges
+        are alone, so the others are still done. Returns (name, note)."""
+        # An edge's address has to outlive the features made here: a point on it.
+        points = [self._compute_edge_midpoint_mm(e) for e in edges]
+        name = make(edges)
+        if name:
+            left = self._edges_left(model, points)
+            if not missing and not (skip_refused and 0 < len(left) < len(edges)):
+                return name, _skipped_note(left, len(points))
+            # e.g. the edges of a second body
+            names, todo = [name], left if len(left) < len(edges) else []
+        elif skip_refused and len(edges) > 1 and None not in points:
+            names, todo = [], points
+        else:
+            raise SolidWorksError(refused_text + (
+                " One refused edge loses the whole set: pass skip_refused=true to do the "
+                "others and get the refused ones named." if len(edges) > 1 and not skip_refused else ""))
 
+        refused: list = []
+        wanted = todo + missing
+        seen: dict = {}  # point -> edge, read once per state of the part
+
+        def go(some: list, tried: bool) -> None:
+            if not seen:
+                seen.update(zip(map(tuple, wanted), self._find_edges_by_points(model, wanted, missing_ok=True)))
+            live = [seen[tuple(p)] for p in some if seen[tuple(p)] is not None]
+            if not live:
+                return  # an earlier part of this call has already taken them
+            try:
+                made = None if tried else make(live)
+            except SolidWorksError:  # what is done so far stays; name the rest
+                made = None
+            if made:
+                names.append(made)
+                seen.clear()
+                rest = self._edges_left(model, some)
+                if len(rest) == len(some):
+                    refused.extend(rest)
+                elif rest:
+                    go(rest, False)
+            elif len(some) == 1:
+                refused.append(some[0])
+            else:
+                half = len(some) // 2
+                go(some[:half], False)
+                go(some[half:], False)
+
+        if todo:
+            go(todo, tried=not names)
+        if names and refused:  # some edges go only after their neighbours
+            again, refused = refused, []
+            for p in again:
+                go([p], False)
+        lost = []
+        for p in missing:  # maybe an edge that only a neighbouring round creates
+            before = len(names), len(refused)
+            go([p], False)
+            if (len(names), len(refused)) == before:
+                lost.append(p)
+        if not names:
+            raise SolidWorksError(f"{refused_text} None of the {len(edges)} edges works on its own either.")
+        notes = [f"Made as {len(names)} features: {', '.join(names)}."] if len(names) > 1 else []
+        if refused:
+            notes.append(_skipped_note(refused, len(points)))
+        if lost:
+            notes.append(f"{len(lost)} points are on no edge (wrong, or already rounded): {_some_points(lost)}.")
+        return names[0], " ".join(notes) or None
+
+    @_in_one_command
+    def _edges_left(self, model, points: list) -> list:
+        """Which of these edge midpoints are still in the part after a fillet or
+        chamfer. SolidWorks drops edges it cannot round, and every edge that is not
+        on the first body, and still reports success (live)."""
+        wanted = [m for m in points if m is not None]
+        if not wanted:
+            return []
         try:
-            # IModelDoc2.FeatureChamfer via DISPID 65583 + InvokeTypes —
-            # late binding rejects this ("Parameter not optional"), same
-            # wall as patterns/mirror APIs. 3 inputs, void return.
-            model._oleobj_.InvokeTypes(
-                _DISPID_FEATURE_CHAMFER, 0, 1,
-                (24, 0),  # VT_VOID
-                ((5, 1), (5, 1), (11, 1)),  # Width R8, Angle R8, Flip BOOL
-                distance_mm * _M_PER_MM,
-                math.radians(angle_deg),
-                bool(flip),
-            )
-        except Exception as e:
-            raise SolidWorksError(f"FeatureChamfer failed: {e}") from e
-
-        # Detect new feature.
-        after_names = self._list_feature_names(model)
-        new_names = [n for n in after_names if n not in before_names]
-        if not new_names:
-            raise SolidWorksError(
-                "FeatureChamfer produced no new feature. Likely causes: "
-                "(1) the selected edges weren't recognized at Mark=1; "
-                "(2) the chamfer dimensions exceed adjacent edge lengths "
-                "(SW silently rejects)."
-            )
-        feat_name = new_names[-1]
-        return Feature(
-            name=feat_name,
-            type="chamfer",
-            dimensions={"D1": float(distance_mm), "A1": float(angle_deg)},
-        )
+            now = [self._compute_edge_midpoint_mm(e) for _n, body in self._iter_bodies(model)
+                   for e in map(_wrap_com, body.GetEdges() or ())]
+        except Exception:  # noqa: BLE001 - only a check
+            return []
+        return [w for w in wanted if any(m is not None and math.dist(m, w) < 0.01 for m in now)]
 
     def fillet(
         self,
@@ -10326,6 +12497,7 @@ class WinComSolidWorksClient:
         *,
         edge_indices: list[dict] | None = None,
         edge_circles: list[dict] | None = None,
+        skip_refused: bool = False,
     ) -> Feature:
         """Fillet (round) one or more edges — constant radius.
 
@@ -10366,85 +12538,67 @@ class WinComSolidWorksClient:
         self._ensure_sw_typelib()
 
         # Resolve to edge dispatches BEFORE clearing selection (additive).
-        edges = self._resolve_feature_edges(
-            model, edge_midpoints_mm, edge_indices, edge_circles
+        edges, missing = self._resolve_feature_edges(
+            model, edge_midpoints_mm, edge_indices, edge_circles, skip_refused
         )
-
-        # Clear + select all edges at Mark=1.
-        try:
-            model.ClearSelection2(True)
-        except Exception:
-            pass
-        for edge in edges:
-            ok = self._select_edge_with_mark(model, edge, 1)
-            if not ok:
-                raise SolidWorksError(
-                    "Failed to select an edge at Mark=1 for fillet. "
-                    "IEdge.Select4 returned False."
-                )
-
-        # Call FeatureFillet3 via DISPID + InvokeTypes.
         radius_m = radius_mm * _M_PER_MM
         options = (
             _SW_FILLET_OPTIONS_DEFAULT if tangent_propagation
             else _SW_FILLET_OPTIONS_NO_TANGENT_PROP
         )
-        fm = model.FeatureManager
-        try:
-            new_feat_raw = fm._oleobj_.InvokeTypes(
-                _DISPID_FEATURE_FILLET3, 0, 1,
-                (9, 0),  # VT_DISPATCH return (IFeature)
-                (
-                    (3, 1),  # Options
-                    (5, 1),  # R1
-                    (5, 1),  # R2
-                    (5, 1),  # Rho
-                    (3, 1),  # Ftyp
-                    (3, 1),  # OverflowType
-                    (3, 1),  # ConicRhoType
-                    (12, 1),  # Radii (Variant array — None for constant)
-                    (12, 1),  # Dist2Arr
-                    (12, 1),  # RhoArr
-                    (12, 1),  # SetBackDistances
-                    (12, 1),  # PointRadiusArray
-                    (12, 1),  # PointDist2Array
-                    (12, 1),  # PointRhoArray
-                ),
-                options,
-                radius_m, radius_m,
-                0.0,                          # Rho (conic; 0 = not used)
-                _SW_FILLET_TYPE_SIMPLE,       # Ftyp = 0 (Simple)
-                0,                            # OverflowType
-                0,                            # ConicRhoType
-                None, None, None, None,       # Variant array slots
-                None, None, None,
-            )
-        except Exception as e:
-            raise SolidWorksError(f"FeatureFillet3 failed: {e}") from e
-        if new_feat_raw is None:
-            raise SolidWorksError(
-                "FeatureFillet3 returned None. Likely causes: "
-                "(1) the selected edges weren't recognized at Mark=1; "
-                "(2) the fillet radius exceeds adjacent edge lengths "
-                "(SW silently rejects); "
-                "(3) two of the selected edges are tangent-discontinuous "
-                "and tangent_propagation=True can't bridge them."
-            )
 
-        # Parse the returned IFeature.
-        import win32com.client
-        new_feat = win32com.client.Dispatch(new_feat_raw)
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "Redondeo?"
+        def make(edges: list) -> str | None:
+            self._select_edges(model, edges, "fillet")
+            # FeatureFillet3 via DISPID + InvokeTypes.
+            try:
+                new_feat_raw = model.FeatureManager._oleobj_.InvokeTypes(
+                    _DISPID_FEATURE_FILLET3, 0, 1,
+                    (9, 0),  # VT_DISPATCH return (IFeature)
+                    (
+                        (3, 1),  # Options
+                        (5, 1),  # R1
+                        (5, 1),  # R2
+                        (5, 1),  # Rho
+                        (3, 1),  # Ftyp
+                        (3, 1),  # OverflowType
+                        (3, 1),  # ConicRhoType
+                        (12, 1),  # Radii (Variant array — None for constant)
+                        (12, 1),  # Dist2Arr
+                        (12, 1),  # RhoArr
+                        (12, 1),  # SetBackDistances
+                        (12, 1),  # PointRadiusArray
+                        (12, 1),  # PointDist2Array
+                        (12, 1),  # PointRhoArray
+                    ),
+                    options,
+                    radius_m, radius_m,
+                    0.0,                          # Rho (conic; 0 = not used)
+                    _SW_FILLET_TYPE_SIMPLE,       # Ftyp = 0 (Simple)
+                    0,                            # OverflowType
+                    0,                            # ConicRhoType
+                    None, None, None, None,       # Variant array slots
+                    None, None, None,
+                )
+            except Exception as e:
+                raise SolidWorksError(f"FeatureFillet3 failed: {e}") from e
+            if new_feat_raw is None:
+                return None
+            import win32com.client
+            return _feature_name_or(win32com.client.Dispatch(new_feat_raw), "Redondeo?")
+
+        name, note = self._edge_features(
+            model, edges, missing, make, skip_refused,
+            "FeatureFillet3 returned None. Likely causes: "
+            "(1) the selected edges weren't recognized at Mark=1; "
+            "(2) the fillet radius exceeds adjacent edge lengths "
+            "(SW silently rejects); "
+            "(3) two of the selected edges are tangent-discontinuous "
+            "and tangent_propagation=True can't bridge them.")
         return Feature(
-            name=feat_name,
+            name=name,
             type="fillet",
             dimensions={"R1": float(radius_mm)},
+            note=note,
         )
 
     def shell_part(
@@ -10516,24 +12670,14 @@ class WinComSolidWorksClient:
         # (the same mechanic create_sketch_on_face uses, but with mark=1
         # and append=True so multiple faces can be marked together).
         for face, centroid_repr in resolved:
-            sel_data = self._make_select_data(model, 1)
-            if sel_data is None:
-                raise SolidWorksError(
-                    f"Could not create ISelectData for face at {centroid_repr}."
-                )
-            try:
-                ok = face.Select4(True, sel_data)
-                if callable(ok):
-                    ok = ok()
-            except Exception as e:
-                raise SolidWorksError(
-                    f"IFace2.Select4 failed for face at {centroid_repr}: {e}"
-                ) from e
-            if not bool(ok):
-                raise SolidWorksError(
+            self._select4_face(
+                model, face, mark=1, append=True,
+                face_desc=centroid_repr,
+                false_msg=(
                     f"IFace2.Select4 returned False for face at "
                     f"{centroid_repr}. The face may be hidden or invalid."
-                )
+                ),
+            )
 
         # Capture the feature-name list before so we can detect success.
         before_names = set(self._list_feature_names(model))
@@ -10589,10 +12733,10 @@ class WinComSolidWorksClient:
               "Type mismatch"). MaterialIdName returns
               "<database>|<MaterialName>|<ID>"; we parse the middle pipe-
               delimited segment.
-            - On Spanish-locale installs, SW translates material names —
-              e.g. "AISI 1045 Steel" becomes "Acero AISI 1045" (or
-              entirely different names like "Acero al carbono fundido"
-              for "Plain Carbon Steel"). The error message lists this.
+            - On localized installs (e.g. Spanish-language), SW translates material names —
+              e.g. "Alloy Steel" becomes "Acero aleado". This method stays a
+              single literal attempt; the catalog-alias retry lives in
+              apply_material_with_alias (shared by every backend).
         """
         import os
 
@@ -10630,12 +12774,13 @@ class WinComSolidWorksClient:
 
         applied_name = self._read_material_name(model)
         if applied_name != name:
+            # The _MATERIAL_NOT_APPLIED_EN phrase is what triggers the
+            # catalog-alias retry in apply_material_with_alias.
             raise SolidWorksError(
-                f"SolidWorks did not apply material {name!r} from database "
+                f"SolidWorks {_MATERIAL_NOT_APPLIED_EN} {name!r} from database "
                 f"{resolved_db!r} — currently {applied_name!r}. Locale-"
                 "translated installs may use a different name (e.g. "
-                "'Acero AISI 1045' instead of 'AISI 1045 Steel', or "
-                "'Acero al carbono fundido' instead of 'Plain Carbon Steel')."
+                "'Acero aleado' instead of 'Alloy Steel')."
             )
 
         return {
@@ -10644,6 +12789,65 @@ class WinComSolidWorksClient:
             "previous": previous_name,
             "database": resolved_db,
         }
+
+    def list_materials(
+        self,
+        query: str | None = None,
+        database_path: str | None = None,
+        limit: int = 200,
+    ) -> dict:
+        """List material names from the registered .sldmat databases.
+
+        See server.py's @mcp.tool docstring for user-facing semantics.
+
+        Implementation notes:
+            - DB discovery: ISldWorks.GetMaterialDatabases() — returns the
+              full paths SW has registered (system DBs under the install's
+              lang/<locale>/sldmaterials/ plus any custom DBs from Tools >
+              Options > File Locations). Late binding handles it cleanly.
+            - Names come from parsing the .sldmat XML on disk
+              (_parse_sldmat) — deterministic, no per-material COM calls.
+              An unreadable DB becomes a per-entry "error" instead of
+              failing the whole listing.
+            - Pure read: no document required, nothing mutated.
+        """
+        import os
+
+        if database_path is not None:
+            if not isinstance(database_path, str):
+                raise ValueError(
+                    "database_path must be a string or None; "
+                    f"got {type(database_path).__name__}"
+                )
+            if not database_path.lower().endswith(".sldmat"):
+                raise SolidWorksError(
+                    (f"Material database must be a .sldmat file; got "
+                        f"{database_path!r}.")
+                )
+            paths = [database_path]
+        else:
+            self._connect()
+            raw = _call(self._sw.GetMaterialDatabases)
+            paths = [str(p) for p in (raw or []) if p]
+            if not paths:
+                raise SolidWorksError(
+                    ("SolidWorks reported no registered material "
+                        "databases (GetMaterialDatabases returned empty). "
+                        "Check Tools > Options > File Locations > Material "
+                        "Databases, or pass "
+                        "database_path explicitly.")
+                )
+
+        databases: list[tuple[str, dict[str, list[str]] | None, str | None]] = []
+        for path in paths:
+            if not os.path.isfile(path):
+                databases.append((path, None, "file not found"))
+                continue
+            try:
+                databases.append((path, _parse_sldmat(path), None))
+            except Exception as e:  # noqa: BLE001 — per-DB, keep listing
+                databases.append((path, None, f"could not read: {e}"))
+        return _build_materials_result(databases, query, limit)
 
     def _read_material_name(self, model) -> str | None:
         """Read the active part's material name, or None if unassigned.
@@ -10745,9 +12949,7 @@ class WinComSolidWorksClient:
             mgr.Add3(name, _SW_CUSTOM_INFO_TEXT, text,
                      _SW_CUSTOM_PROPERTY_REPLACE_VALUE)
         except Exception as e:  # noqa: BLE001
-            raise SolidWorksError(_bilingual(
-                f"No se pudo escribir la propiedad {name!r}: {e}",
-                f"Could not write custom property {name!r}: {e}")) from e
+            raise SolidWorksError(f"Could not write custom property {name!r}: {e}") from e
         return {
             "name": name,
             "value": text,
@@ -10760,6 +12962,37 @@ class WinComSolidWorksClient:
     # HOST-UNVERIFIED COM (no SolidWorks on this box): code-complete per prior
     # art; gated here only by the mock. Verify each against the swconst typelib
     # on a Windows+SW host before relying on a leg.
+
+    @staticmethod
+    def _select_nothing(model) -> None:
+        """SolidWorks exports ONLY the selected bodies when anything is selected,
+        and a new feature stays selected: a two-body part went out as one body."""
+        try:
+            model.ClearSelection2(True)
+        except Exception:  # noqa: BLE001
+            pass
+
+    @contextmanager
+    def _whole_periodic_faces(self, path: str):
+        """SolidWorks' "Split periodic faces" export option writes every full
+        cylinder (a hole, a pin) as two half faces. Off for this export only."""
+        toggle = _SW_TOGGLE_SPLIT_PERIODIC.get(os.path.splitext(path)[1].lower())
+        was_on = False
+        if toggle:
+            try:
+                was_on = bool(self._sw.GetUserPreferenceToggle(toggle))
+                if was_on:
+                    self._sw.SetUserPreferenceToggle(toggle, False)
+            except Exception:  # noqa: BLE001 - split faces are still a valid export
+                pass
+        try:
+            yield
+        finally:
+            if was_on:
+                try:
+                    self._sw.SetUserPreferenceToggle(toggle, True)
+                except Exception:  # noqa: BLE001
+                    pass
 
     def export_document(self, path: str) -> dict:
         """Tier 2 — export the active document to `path`; SW infers the format
@@ -10778,20 +13011,17 @@ class WinComSolidWorksClient:
         model = self._sw.ActiveDoc
         if model is None:
             raise SolidWorksError("No active document to export.")
+        self._select_nothing(model)
         try:
-            result = model.SaveAs(path)
-            if callable(result):
-                result = result()
+            with self._whole_periodic_faces(path):
+                result = model.SaveAs(path)
+                if callable(result):
+                    result = result()
             ok = bool(result)
         except Exception as e:  # noqa: BLE001
-            raise SolidWorksError(_bilingual(
-                f"No se pudo exportar a {path!r}: {e}",
-                f"Could not export to {path!r}: {e}")) from e
+            raise SolidWorksError(f"Could not export to {path!r}: {e}") from e
         if not ok:
-            raise SolidWorksError(_bilingual(
-                f"La exportación a {path!r} falló — revisa extensión, directorio "
-                "padre y permisos.",
-                f"Export to {path!r} failed — check extension, parent dir, "
+            raise SolidWorksError((f"Export to {path!r} failed — check extension, parent dir, "
                 "permissions."))
         return {"path": path, "exported": True, "errors": 0, "warnings": 0}
 
@@ -10804,9 +13034,7 @@ class WinComSolidWorksClient:
         try:
             ok = bool(_call(model.EditRebuild3))
         except Exception as e:  # noqa: BLE001
-            raise SolidWorksError(_bilingual(
-                f"Falló la reconstrucción: {e}",
-                f"Rebuild failed: {e}")) from e
+            raise SolidWorksError(f"Rebuild failed: {e}") from e
         return {"rebuilt": ok, "errors": 0 if ok else 1}
 
     def check_interference(self) -> dict:
@@ -10856,9 +13084,7 @@ class WinComSolidWorksClient:
             # shorter if a single item's Volume read failed.
             return {"interferences": pairs, "count": count or len(pairs)}
         except Exception as e:  # noqa: BLE001
-            raise SolidWorksError(_bilingual(
-                f"Falló la detección de interferencias: {e}",
-                f"Interference detection failed: {e}")) from e
+            raise SolidWorksError(f"Interference detection failed: {e}") from e
 
     def get_bom(self) -> dict:
         """Tier 5 — top-level BOM rollup of the active assembly (qty by source
@@ -10870,7 +13096,9 @@ class WinComSolidWorksClient:
         from collections import Counter
 
         model = self._active_assembly()
-        comps = model.GetComponents(False) or []  # top-level only (takes an arg → call directly, not via _call)
+        # ToplevelOnly=True — False returns EVERY component at every level and
+        # silently inflates quantities when subassemblies are present.
+        comps = model.GetComponents(True) or []  # takes an arg → call directly, not via _call
         counts: Counter = Counter()
         for c in comps:
             try:
@@ -10904,61 +13132,66 @@ class WinComSolidWorksClient:
         if not isinstance(macro_path, str) or not macro_path.strip():
             raise ValueError("macro_path must be a non-empty string")
         if not os.path.isfile(macro_path):
-            raise SolidWorksError(_bilingual(
-                f"No existe el archivo de macro {macro_path!r}.",
-                f"Macro file not found: {macro_path!r}."))
+            raise SolidWorksError(f"Macro file not found: {macro_path!r}.")
 
         self._connect()
-        # Suppress blocking dialogs for the headless run.
+        # Suppress blocking dialogs for the headless run — and ALWAYS restore:
+        # this is the user's interactive session (GetActiveObject), not a
+        # process we own. Left at False, their SW keeps swallowing dialogs and
+        # may terminate when the last COM client disconnects.
+        prev_user_control = None
         try:
+            prev_user_control = bool(self._sw.UserControl)
             self._sw.UserControl = False
         except Exception:
             pass
 
-        module = module_name or ""
-        proc = proc_name or "main"
-        # Discover the real module.proc; the filename-derived guess is fragile.
         try:
-            methods = self._sw.GetMacroMethods(macro_path, 0)  # takes args → call directly
-            if methods:
-                first = str(methods[0])
-                if "." in first:
-                    module, proc = first.split(".", 1)
-        except Exception:
-            pass  # fall back to the passed module/proc
+            module = module_name or ""
+            proc = proc_name or "main"
+            # Discover the real module.proc; the filename-derived guess is fragile.
+            try:
+                methods = self._sw.GetMacroMethods(macro_path, 0)  # takes args → call directly
+                if methods:
+                    first = str(methods[0])
+                    if "." in first:
+                        module, proc = first.split(".", 1)
+            except Exception:
+                pass  # fall back to the passed module/proc
 
-        try:
-            import pythoncom
-            import win32com.client
-            run_error = win32com.client.VARIANT(
-                pythoncom.VT_BYREF | pythoncom.VT_I4, 0
-            )
-            ok = self._sw.RunMacro2(
-                macro_path, module, proc, 1, run_error  # 1 = UnloadAfterRun
-            )
-            code = int(run_error.value)
-        except Exception as exc:  # noqa: BLE001
-            raise SolidWorksError(_bilingual(
-                f"RunMacro2 falló para {macro_path!r}: {exc}",
-                f"RunMacro2 failed for {macro_path!r}: {exc}")) from exc
+            try:
+                import pythoncom
+                import win32com.client
+                run_error = win32com.client.VARIANT(
+                    pythoncom.VT_BYREF | pythoncom.VT_I4, 0
+                )
+                ok = self._sw.RunMacro2(
+                    macro_path, module, proc, 1, run_error  # 1 = UnloadAfterRun
+                )
+                code = int(run_error.value)
+            except Exception as exc:  # noqa: BLE001
+                raise SolidWorksError(f"RunMacro2 failed for {macro_path!r}: {exc}") from exc
 
-        if not ok or code != 0:
-            raise SolidWorksError(_bilingual(
-                f"La macro {macro_path!r} no se ejecutó limpiamente "
-                f"(ok={bool(ok)}, RunError={code}).",
-                f"Macro {macro_path!r} did not run cleanly "
-                f"(ok={bool(ok)}, RunError={code})."))
+            if not ok or code != 0:
+                raise SolidWorksError((f"Macro {macro_path!r} did not run cleanly "
+                    f"(ok={bool(ok)}, RunError={code})."))
 
-        # Post-run rebuild check (the macro may have suppressed rebuild).
-        rebuilt = None
-        try:
-            model = self._sw.ActiveDoc
-            if model is not None:
-                rebuilt = bool(_call(model.EditRebuild3))
-        except Exception:
+            # Post-run rebuild check (the macro may have suppressed rebuild).
             rebuilt = None
-        return {"ran": True, "run_error": code, "rebuilt": rebuilt,
-                "module": module, "proc": proc, "path": macro_path}
+            try:
+                model = self._sw.ActiveDoc
+                if model is not None:
+                    rebuilt = bool(_call(model.EditRebuild3))
+            except Exception:
+                rebuilt = None
+            return {"ran": True, "run_error": code, "rebuilt": rebuilt,
+                    "module": module, "proc": proc, "path": macro_path}
+        finally:
+            if prev_user_control is not None:
+                try:
+                    self._sw.UserControl = prev_user_control
+                except Exception:
+                    pass
 
     def get_mass_properties(self) -> dict:
         """Read mass / volume / surface area / COG (retry-on-dead-COM).
@@ -11048,7 +13281,7 @@ class WinComSolidWorksClient:
         if len(moments_kgm2) < 3:
             moments_kgm2 = (moments_kgm2 + [0.0, 0.0, 0.0])[:3]
 
-        return {
+        out = {
             "mass_g": mass_kg * 1000.0,
             "volume_mm3": volume_m3 * 1.0e9,
             "surface_area_mm2": area_m2 * 1.0e6,
@@ -11058,6 +13291,13 @@ class WinComSolidWorksClient:
                 m * 1.0e9 for m in moments_kgm2[:3]
             ],
         }
+        # Cheap read-only check: a sketch in edit mode makes the read unreliable.
+        try:
+            if model.SketchManager.ActiveSketch is not None:
+                out.update(_MASS_SKETCH_OPEN)
+        except Exception:  # noqa: BLE001 — the flag is advisory
+            pass
+        return out
 
     def get_bounding_box(self) -> dict:
         """Overall axis-aligned bounding box (retry-on-dead-COM).
@@ -11066,6 +13306,28 @@ class WinComSolidWorksClient:
         channel died mid-call. Real work lives in `_get_bounding_box_once`.
         """
         return self._retry_read(self._get_bounding_box_once)
+
+    @staticmethod
+    def _exact_body_box(body) -> list[float] | None:
+        """[x0, y0, z0, x1, y1, z1] in meters from the body's extreme points, or
+        None. GetBodyBox may include the control points of trimmed free-form
+        faces: it gave 402 x 314 x 161 mm for a 251 x 240 x 160 mm import."""
+        lo, hi = [], []
+        try:
+            for i in range(3):
+                for sign, side in ((-1.0, lo), (1.0, hi)):
+                    d = [0.0, 0.0, 0.0]
+                    d[i] = sign
+                    out = body._oleobj_.InvokeTypes(
+                        _DISPID_IBODY2_GET_EXTREME_POINT, 0, 1, (11, 0),
+                        ((5, 1), (5, 1), (5, 1), (16389, 3), (16389, 3), (16389, 3)),
+                        *d, 0.0, 0.0, 0.0)
+                    if not out[0]:
+                        return None
+                    side.append(float(out[1 + i]))
+        except Exception:  # noqa: BLE001 - the approximate box is still there
+            return None
+        return lo + hi
 
     def _get_bounding_box_once(self) -> dict:
         """Overall axis-aligned bounding box of the active part, in mm.
@@ -11122,21 +13384,13 @@ class WinComSolidWorksClient:
                 z_max = max(z_max, box[5])
             if body_count == 0:
                 raise SolidWorksError(
-                    _bilingual(
-                        "El ensamble activo no tiene componentes resueltos; "
-                        "no hay caja envolvente que medir.",
-                        "Active assembly has no resolved components; "
-                        "nothing to bound.",
-                    )
+                    ("Active assembly has no resolved components; "
+                        "nothing to bound.")
                 )
             if boxed == 0:
                 raise SolidWorksError(
-                    _bilingual(
-                        f"El ensamble tiene {body_count} componente(s) pero "
-                        "GetBox no devolvió una caja válida para ninguno.",
-                        f"Assembly has {body_count} component(s) but GetBox "
-                        "returned no valid box for any of them.",
-                    )
+                    (f"Assembly has {body_count} component(s) but GetBox "
+                        "returned no valid box for any of them.")
                 )
             min_mm = [x_min / _M_PER_MM, y_min / _M_PER_MM, z_min / _M_PER_MM]
             max_mm = [x_max / _M_PER_MM, y_max / _M_PER_MM, z_max / _M_PER_MM]
@@ -11155,14 +13409,11 @@ class WinComSolidWorksClient:
                     box = box()
             except Exception as e:
                 raise SolidWorksError(
-                    _bilingual(
-                        f"GetBodyBox falló para el cuerpo {name!r}: "
-                        f"{e!r}.",
-                        f"GetBodyBox failed for body {name!r}: {e!r}.",
-                    )
+                    f"GetBodyBox failed for body {name!r}: {e!r}."
                 ) from e
             if box is None or len(box) < 6:
                 continue
+            box = self._exact_body_box(body) or box
             boxed += 1
             x_min = min(x_min, box[0])
             y_min = min(y_min, box[1])
@@ -11172,21 +13423,12 @@ class WinComSolidWorksClient:
             z_max = max(z_max, box[5])
         if body_count == 0:
             raise SolidWorksError(
-                _bilingual(
-                    "La pieza activa no tiene cuerpos sólidos; no hay "
-                    "caja envolvente que medir.",
-                    "Active part has no solid bodies; nothing to bound.",
-                )
+                "Active part has no solid bodies; nothing to bound."
             )
         if boxed == 0:
             raise SolidWorksError(
-                _bilingual(
-                    f"La pieza tiene {body_count} cuerpo(s) pero "
-                    "GetBodyBox no devolvió una caja válida para "
-                    "ninguno.",
-                    f"Part has {body_count} body(ies) but GetBodyBox "
-                    "returned no valid box for any of them.",
-                )
+                (f"Part has {body_count} body(ies) but GetBodyBox "
+                    "returned no valid box for any of them.")
             )
         min_mm = [x_min / _M_PER_MM, y_min / _M_PER_MM, z_min / _M_PER_MM]
         max_mm = [x_max / _M_PER_MM, y_max / _M_PER_MM, z_max / _M_PER_MM]
@@ -11208,7 +13450,7 @@ class WinComSolidWorksClient:
         """Render the active part to one PNG per requested view.
 
         See server.py's @mcp.tool docstring for user-facing semantics
-        and the visual-leak ADVERTENCIA.
+        and the Privacy note (the MCP client decides where screenshots go).
 
         `section` ({plane, offset_mm}) renders each view through a graphics
         cut plane so internal cuts the silhouette occludes become visible.
@@ -11253,7 +13495,10 @@ class WinComSolidWorksClient:
               image path does NOT change the doc's own save target
               (unlike SaveAs to .SLDPRT).
         """
-        model = self._active_part()
+        # Part OR assembly — the tool contract says "render the active part or
+        # assembly" and the mock renders both; every call below is IModelDoc2-
+        # level, so assembly visual verification must not be gated out.
+        model = self._active_doc((_SW_DOC_PART, _SW_DOC_ASSEMBLY))
         resolved = _resolve_views(views)
         section_spec = _validate_section_spec(section)
         out_dir = _views_dir()
@@ -11312,18 +13557,11 @@ class WinComSolidWorksClient:
                 reason = repr(e)
             if not ok:
                 raise SolidWorksError(
-                    _bilingual(
-                        f"No se pudo capturar la vista {v!r} "
-                        f"(SaveAs PNG falló: {reason}). Causa probable: "
-                        "SW abrió el diálogo de opciones de imagen, o la "
-                        "pieza no está visible. Si persiste, se necesita "
-                        "el fallback SaveBMP + _encode_png.",
-                        f"Could not capture view {v!r} (SaveAs PNG "
+                    (f"Could not capture view {v!r} (SaveAs PNG "
                         f"failed: {reason}). Likely: SW popped the image-"
                         "export options dialog, or the part isn't "
                         "visible. If persistent, the SaveBMP + "
-                        "_encode_png fallback is needed.",
-                    )
+                        "_encode_png fallback is needed.")
                 )
             paths.append(png_path)
         return paths
@@ -11367,14 +13605,18 @@ class WinComSolidWorksClient:
             if temp_plane:
                 self._delete_temp_plane(model, temp_plane)
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo seleccionar el plano de sección {plane!r}.",
-                    f"Could not select the section plane {plane!r}.",
-                )
+                f"Could not select the section plane {plane!r}."
             )
         try:
-            mvm = _call(model.ModelViewManager)
-            svd = _call(mvm.CreateSectionViewData)
+            # ModelViewManager is a PROPERTY returning an object — do NOT wrap
+            # in _call (the default-member trap documented on
+            # InterferenceDetectionManager above, verified live).
+            mvm = model.ModelViewManager
+            svd_attr = mvm.CreateSectionViewData
+            # No-arg method vs pre-evaluated object: invoke only a true bound
+            # method — a CDispatch carries _oleobj_ and is itself callable.
+            svd = (svd_attr() if callable(svd_attr)
+                   and not hasattr(svd_attr, "_oleobj_") else svd_attr)
             try:
                 svd.Redraw = False  # render-only; skip section-body validation
             except Exception:
@@ -11390,28 +13632,21 @@ class WinComSolidWorksClient:
             if temp_plane:
                 self._delete_temp_plane(model, temp_plane)
             raise SolidWorksError(
-                _bilingual(
-                    "La vista de sección no está disponible en este binding COM; "
-                    "usa list_faces (radio + centroide) para verificar cortes internos.",
-                    "Section view is unreachable on this COM binding; use list_faces "
-                    "(radius + centroid) to verify internal cuts instead.",
-                )
+                ("Section view is unreachable on this COM binding; use list_faces "
+                    "(radius + centroid) to verify internal cuts instead.")
             ) from e
         if not ok:
             if temp_plane:
                 self._delete_temp_plane(model, temp_plane)
             raise SolidWorksError(
-                _bilingual(
-                    "CreateSectionView no activó la sección; usa list_faces.",
-                    "CreateSectionView did not enable a section; use list_faces.",
-                )
+                "CreateSectionView did not enable a section; use list_faces."
             )
         return temp_plane
 
     def _disable_section_view(self, model, token) -> None:
         """Remove the active section view + any temporary cut plane. Best-effort."""
         try:
-            mvm = _call(model.ModelViewManager)
+            mvm = model.ModelViewManager  # an object: `_call` would raise here
             try:
                 _call(mvm.RemoveSectionView)
             except Exception:
@@ -11434,6 +13669,56 @@ class WinComSolidWorksClient:
         except Exception:
             pass
 
+    def _select_hole_points(
+        self, model, centroid: list[float], positions_mm: list | None,
+        face_box: list[float] | None,
+    ) -> str:
+        """Leave a sketch on the face with one point per hole center, and those
+        points selected for HoleWizard5. Returns the sketch's name."""
+        opened = self.create_sketch_on_face(centroid)
+        axes = opened["sketch_axis_mapping"]
+        if axes is None:
+            raise SolidWorksError("hole_wizard needs a planar face.")
+        x_dir, y_dir = axes["sketch_x_world_direction"], axes["sketch_y_world_direction"]
+        origin = axes["sketch_origin_world_mm"]
+        normal = [
+            x_dir[(k + 1) % 3] * y_dir[(k + 2) % 3] - x_dir[(k + 2) % 3] * y_dir[(k + 1) % 3]
+            for k in range(3)
+        ]
+        points = _hole_positions_on_face(positions_mm, centroid, normal, face_box)
+        sketch_mgr = model.SketchManager
+        sketch_mgr.AddToDB = True  # exact: no snapping to nearby geometry
+        try:
+            for p in points:
+                d = [p[k] - origin[k] for k in range(3)]
+                sketch_mgr.CreatePoint(
+                    sum(d[k] * x_dir[k] for k in range(3)) * _M_PER_MM,
+                    sum(d[k] * y_dir[k] for k in range(3)) * _M_PER_MM,
+                    0.0,
+                )
+        finally:
+            sketch_mgr.AddToDB = False
+        self._exit_active_sketch(sketch_mgr)
+        model.ClearSelection2(True)
+        for i, p in enumerate(points):
+            if not self._select_by_id2(
+                model.Extension, "", "EXTSKETCHPOINT",
+                x=p[0] * _M_PER_MM, y=p[1] * _M_PER_MM, z=p[2] * _M_PER_MM,
+                mark=0, append=i > 0,
+            ):
+                raise SolidWorksError(f"Could not place a hole at {p}.")
+        return opened["name"]
+
+    def _hide_sketch(self, model, name: str) -> None:
+        """Best effort: a visible helper sketch is only clutter."""
+        try:
+            model.ClearSelection2(True)
+            self._reselect_sketch_at_mark0(model, name)
+            _call(model.BlankSketch)
+            model.ClearSelection2(True)
+        except Exception:
+            pass
+
     def hole_wizard(
         self,
         hole_type: str,
@@ -11443,8 +13728,9 @@ class WinComSolidWorksClient:
         end_condition: str = "blind",
         depth_mm: float = 0.0,
         thread_class: str = "6H",
+        positions_mm: list[list[float]] | None = None,
     ) -> Feature:
-        """Drill a standard ISO Metric tap or counterbore on a face.
+        """Drill a standard ISO Metric tap, counterbore or countersink on a face.
 
         See server.py's @mcp.tool docstring for user-facing semantics.
 
@@ -11455,17 +13741,14 @@ class WinComSolidWorksClient:
               EndType as VT_I2 (short int) — late binding silently
               mismarshals; DISPID + InvokeTypes with explicit types is
               the only reliable path.
-            - Pre-selection: face at Mark=0 via IFace2.Select4 (NOT
-              SelectByID2 — accent-name trap).
-            - Multi-position is NOT supported in v1: SW Hole Wizard
-              absorbs sketch points but late binding can't reliably
-              pre-select them. Each call drops ONE hole at the face's
-              centroid. Use add_bolt_circle for multi-hole patterns.
+            - Pre-selection: the sketch points marking the hole centers
+              (see _select_hole_points), one feature for all of them.
             - Clearance hole_type (swWzdHole=2) is NOT supported in v1:
               all FTI 0..250 silently return None on SW 2026 ES.
               Use add_bolt_circle / extrude_cut for clearance holes.
-            - Returns IFeature directly (DISPATCH return). The new
-              feature's Spanish name is "Taladro roscado M{size}{n}" for
+            - Returns IFeature directly (DISPATCH return). On a
+              Spanish-language install the new feature's name is
+              "Taladro roscado M{size}{n}" for
               tap or "Refrentado para tornillo con cabeza hueca de
               M{size}{n}" for counterbore. _TYPE_MAP maps "HoleWzd" to
               "hole_wizard" regardless of the localized display name.
@@ -11480,10 +13763,7 @@ class WinComSolidWorksClient:
                 f"got {hole_type!r}. Use add_bolt_circle for clearance "
                 "through-holes (clearance is not supported in v1)."
             )
-        valid_sizes = (
-            _HOLE_WIZARD_SIZES_TAP if hole_type == "tap"
-            else _HOLE_WIZARD_SIZES_COUNTERBORE
-        )
+        valid_sizes = _HOLE_WIZARD_SIZES[hole_type]
         if size not in valid_sizes:
             raise ValueError(
                 f"size {size!r} not supported for hole_type={hole_type!r}; "
@@ -11494,10 +13774,7 @@ class WinComSolidWorksClient:
                 f"end_condition must be 'blind' or 'through_all'; "
                 f"got {end_condition!r}"
             )
-        if end_condition == "blind" and depth_mm <= 0:
-            raise ValueError(
-                "depth_mm must be positive when end_condition='blind'"
-            )
+        _require_hole_depth(hole_type, size, end_condition, depth_mm)
         if (
             not isinstance(face_centroid_mm, (list, tuple))
             or len(face_centroid_mm) != 3
@@ -11515,134 +13792,31 @@ class WinComSolidWorksClient:
             model, list(face_centroid_mm)
         )
 
-        # --- Pre-call validation: face must be at a body bbox extreme ---
-        # along its dominant normal axis. Defensive guard for the
-        # "stale list_faces centroid lands on a mid-shaft step face"
-        # pattern surfaced by the MCP validation loop (PROPOSED_TOOLS.md
-        # entry for flecha_escalonada v3). Cheap, catches a class of
-        # user errors with a clear message.
-        #
-        # NB: this check does NOT catch the SECONDARY truncation surprise
-        # in scripts/diag_holewizard_after_cut.py — there the end-face
-        # centroid IS at the bbox extreme, yet HoleWizard5 still
-        # consumes the entire last step of the shaft. That case is
-        # caught by the POST-call bbox-shrink check below.
         try:
-            face_box = face.GetBox
-            if callable(face_box):
-                face_box = face_box()
+            face_box = [float(v) / _M_PER_MM for v in _call(face.GetBox)][:6]
         except Exception:
             face_box = None
-        if face_box is not None and len(face_box) >= 6:
-            extents = [
-                face_box[3] - face_box[0],
-                face_box[4] - face_box[1],
-                face_box[5] - face_box[2],
-            ]
-            dom_axis = extents.index(min(extents))
-            face_extreme_m = (face_box[dom_axis] + face_box[dom_axis + 3]) / 2.0
-            body_dispatch = None
-            for bn, bd in self._iter_bodies(model):
-                if bn == body_name:
-                    body_dispatch = bd
-                    break
-            body_box = None
-            if body_dispatch is not None:
-                try:
-                    body_box = body_dispatch.GetBodyBox
-                    if callable(body_box):
-                        body_box = body_box()
-                except Exception:
-                    body_box = None
-            if body_box is not None and len(body_box) >= 6:
-                body_min_m = body_box[dom_axis]
-                body_max_m = body_box[dom_axis + 3]
-                TOL_M = 0.01 * _M_PER_MM
-                is_at_min = abs(face_extreme_m - body_min_m) < TOL_M
-                is_at_max = abs(face_extreme_m - body_max_m) < TOL_M
-                if not (is_at_min or is_at_max):
-                    axis_name = ["X", "Y", "Z"][dom_axis]
-                    raise SolidWorksError(
-                        _bilingual(
-                            f"face_centroid_mm={face_centroid_mm!r} parece "
-                            "ser una cara intermedia (transición de "
-                            "escalón / cuñero, no cara final del cuerpo). "
-                            f"La cara está en {axis_name}="
-                            f"{face_extreme_m / _M_PER_MM:.3f}mm pero el "
-                            f"cuerpo extremo en {axis_name} es "
-                            f"[{body_min_m / _M_PER_MM:.3f}, "
-                            f"{body_max_m / _M_PER_MM:.3f}]mm. Re-ejecuta "
-                            "list_faces() después del cambio topológico "
-                            "más reciente — los centroides cambian cuando "
-                            "se agregan cortes intermedios.",
-                            f"face_centroid_mm={face_centroid_mm!r} appears "
-                            "to be an intermediate step face "
-                            "(step-transition or keyway face), not a "
-                            f"primary end face. The face sits at "
-                            f"{axis_name}={face_extreme_m / _M_PER_MM:.3f}mm "
-                            f"but the body extends in {axis_name} from "
-                            f"{body_min_m / _M_PER_MM:.3f} to "
-                            f"{body_max_m / _M_PER_MM:.3f}mm. Re-fetch "
-                            "list_faces() after the most recent topology "
-                            "change — centroids shift when intermediate "
-                            "cuts are added.",
-                        )
-                    )
 
         # Capture the part bbox for the post-call shrink check (see
         # below). Stored in protocol-mm units; whole-part scope so we
         # catch corruption that touches other bodies too.
         bbox_before = self.get_bounding_box()
         bbox_dom_axis = None
-        if face_box is not None and len(face_box) >= 6:
-            extents = [
-                face_box[3] - face_box[0],
-                face_box[4] - face_box[1],
-                face_box[5] - face_box[2],
-            ]
+        if face_box is not None and len(face_box) == 6:
+            extents = [face_box[i + 3] - face_box[i] for i in range(3)]
             bbox_dom_axis = extents.index(min(extents))
 
-        # Clear and select the face at Mark=0 — same mechanic as
-        # create_sketch_on_face. SW Hole Wizard uses the active selection
-        # plus its own UseAutoSelect logic.
+        # Holes go where preselected sketch points are. With only the face
+        # selected SW drops ONE hole where the part origin projects onto it.
+        # The holes stay tied to this sketch, so it ends up hidden, not deleted.
+        pre_names = self._safe_feature_names()
         try:
-            model.ClearSelection2(True)
+            points_sketch = self._select_hole_points(
+                model, list(face_centroid_mm), positions_mm, face_box
+            )
         except Exception:
-            pass
-        sel_data = self._make_select_data(model, 0)
-        if sel_data is None:
-            raise SolidWorksError(
-                "Could not create ISelectData for hole_wizard face selection."
-            )
-        try:
-            ok = face.Select4(False, sel_data)
-            if callable(ok):
-                ok = ok()
-        except Exception as e:
-            raise SolidWorksError(
-                f"IFace2.Select4 failed for face at "
-                f"{face_centroid_mm!r}: {e}"
-            ) from e
-        if not bool(ok):
-            raise SolidWorksError(
-                f"Could not select face at {face_centroid_mm!r}. "
-                "The face may be hidden or outside the current view."
-            )
-
-        # Resolve hole-type → SW enum + FTI.
-        generic_hole_type, fastener_type_index = _HOLE_TYPE_TO_SW[hole_type]
-
-        # End-condition int (VT_I2 — see _HOLE_WIZARD5_ARGS).
-        end_type_int = (
-            _SW_END_COND_BLIND if end_condition == "blind"
-            else _SW_END_COND_THROUGH_ALL
-        )
-
-        # Thread class only applies to tap. Pass empty string for CBORE.
-        thread_class_str = thread_class if hole_type == "tap" else ""
-
-        # Depth in meters; 0.0 for through_all.
-        depth_m = float(depth_mm) * _M_PER_MM if end_condition == "blind" else 0.0
+            self._rollback_new_features(pre_names)
+            raise
 
         fm = model.FeatureManager
         try:
@@ -11650,103 +13824,63 @@ class WinComSolidWorksClient:
                 _DISPID_HOLE_WIZARD5, 0, 1,
                 _HOLE_WIZARD5_RET,
                 _HOLE_WIZARD5_ARGS,
-                int(generic_hole_type),         # 1  GenericHoleType
-                int(_SW_STANDARD_ISO),          # 2  StandardIndex (ISO)
-                int(fastener_type_index),       # 3  FTI
-                str(size),                       # 4  SSize ("M8" etc.)
-                int(end_type_int),              # 5  EndType (VT_I2)
-                0.0,                             # 6  Diameter (Toolbox-driven)
-                depth_m,                         # 7  Depth (m)
-                0.0,                             # 8  Length (slot only)
-                0.0, 0.0, 0.0, 0.0,             # 9-12  Value1-4
-                0.0, 0.0, 0.0, 0.0,             # 13-16 Value5-8
-                0.0, 0.0, 0.0, 0.0,             # 17-20 Value9-12
-                str(thread_class_str),           # 21 ThreadClass
-                False,                           # 22 RevDir
-                True,                            # 23 FeatureScope
-                True,                            # 24 AutoSelect
-                False,                           # 25 AssemblyFeatureScope
-                False,                           # 26 AutoSelectComponents
-                False,                           # 27 PropagateFeatureToParts
+                *_hole_wizard5_args(
+                    hole_type, size, end_condition, depth_mm, str(thread_class)
+                ),
             )
         except Exception as e:
+            self._rollback_new_features(pre_names)
             raise SolidWorksError(f"HoleWizard5 failed: {e}") from e
         if ret is None:
+            self._rollback_new_features(pre_names)
             raise SolidWorksError(
-                f"HoleWizard5 returned None for {hole_type!r} "
-                f"size={size!r}. Likely causes: "
-                "(1) SOLIDWORKS Toolbox add-in not loaded — enable via "
-                "Herramientas > Complementos > SOLIDWORKS Toolbox + "
-                "Toolbox Library; "
-                "(2) the Toolbox database does not have an ISO entry "
-                f"for {size!r} of this type — check the .mdb config; "
-                "(3) the face selection didn't propagate to HoleWizard5."
+                f"SolidWorks made no hole for {hole_type!r} size={size!r}. "
+                "Likely causes: "
+                "(1) a position is not on solid material (e.g. inside an "
+                "existing hole in that face); "
+                "(2) SOLIDWORKS Toolbox add-in not loaded — enable via "
+                "Tools > Add-Ins > SOLIDWORKS Toolbox + "
+                "Toolbox Library (Spanish UI: Herramientas > "
+                "Complementos); "
+                "(3) the Toolbox database does not have an ISO entry "
+                f"for {size!r} of this type — check the .mdb config."
             )
 
-        # --- Post-call bbox-shrink check (rollback on corruption) ---
-        # The reproducible failure mode from
-        # scripts/diag_holewizard_after_cut.py: HoleWizard5 on the end
-        # face of a multi-step shaft consumes the entire last step
-        # (e.g., a 10mm tap on a Ø20×40mm tip removes the full 40mm
-        # step), regardless of M-size or end_condition. Root cause not
-        # isolated — likely a HoleWizard5 + step-boundary interaction in
-        # the COM layer. Defense: snapshot the part bbox before the
-        # call, compare after, and if the part shrank along the face
-        # normal axis by more than (2 * depth_mm + 2)mm OR by more than
-        # 1mm along any other axis, undo the feature and raise with
-        # diagnostic details. The "2x + 2mm" envelope accommodates the
-        # standard tap-pilot extension; legitimate taps stay inside it.
+        # --- Post-call bbox-shrink check (removes the hole again) ---
+        # A hole inside a face never shortens the part. When the hole or its
+        # screw head is wider than the face (the end step of a shaft), SW eats
+        # the whole end instead, without an error. Sideways, up to 1 mm may go
+        # where a hole breaks out through an edge.
         bbox_after = self.get_bounding_box()
         size_before = bbox_before["size_mm"]
         size_after = bbox_after["size_mm"]
         deltas = [size_after[i] - size_before[i] for i in range(3)]
-        depth_for_check = float(depth_mm) if end_condition == "blind" else 0.0
-        normal_axis_budget = 2.0 * depth_for_check + 2.0
         offending: list[str] = []
         for i in range(3):
             axis_name = ["X", "Y", "Z"][i]
-            budget = normal_axis_budget if i == bbox_dom_axis else 1.0
+            budget = 0.01 if i == bbox_dom_axis else 1.0
             if deltas[i] < -budget:
                 offending.append(
                     f"{axis_name}: {size_before[i]:.2f} -> {size_after[i]:.2f} "
                     f"(delta {deltas[i]:+.2f}mm, budget {-budget:+.2f}mm)"
                 )
         if offending:
-            try:
-                self.undo()
-            except Exception:
-                pass  # best-effort rollback; surface the raise either way
+            self._rollback_new_features(pre_names)
             raise SolidWorksError(
-                _bilingual(
-                    "HoleWizard5 dejó la pieza corrupta — el bbox se "
-                    f"redujo más de lo esperado en: {'; '.join(offending)}. "
-                    "Causa típica: el llamado en una cara final de una "
-                    "flecha multi-escalón consume el último escalón "
-                    "entero, independiente de depth_mm. La función "
-                    "ejecutó undo para revertir; la pieza vuelve al "
-                    "estado anterior. Workaround: para taladros sobre "
-                    "escalones finales, usa add_drill_pattern o "
-                    "extrude_cut sobre una cara intermedia.",
-                    f"HoleWizard5 left the part corrupted — bbox shrank "
+                (f"HoleWizard5 left the part corrupted — bbox shrank "
                     f"more than expected on: {'; '.join(offending)}. "
-                    "Typical cause: calling on the end face of a "
-                    "multi-step shaft consumes the entire last step "
-                    "regardless of depth_mm. The function ran undo to "
-                    "roll back; the part is restored. Workaround: for "
-                    "drilled holes on end steps, prefer add_drill_pattern "
-                    "or extrude_cut on an intermediate face.",
-                )
+                    "Typical cause: the hole (or its counterbore) is "
+                    "wider than the shaft step it lands on. The hole was "
+                    "removed again. Use a smaller size or a larger face.")
             )
 
+        self._sketch_origin = None  # the helper sketch is closed
+        self._hide_sketch(model, points_sketch)  # only now: hidden points can't be picked
         import win32com.client
         new_feat = win32com.client.Dispatch(ret)
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "Taladro?" if hole_type == "tap" else "Refrentado?"
+        feat_name = _feature_name_or(
+            new_feat, "Taladro?" if hole_type == "tap" else "Refrentado?"
+        )
 
         # Return values mirror the mock's synthetic dimensions, but
         # the live feature's actual D1/D2 round-trip via
@@ -11864,13 +13998,7 @@ class WinComSolidWorksClient:
 
         import win32com.client
         new_feat = win32com.client.Dispatch(ret)
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "Barrido?"
+        feat_name = _feature_name_or(new_feat, "Barrido?")
 
         return Feature(
             name=feat_name,
@@ -11957,6 +14085,10 @@ class WinComSolidWorksClient:
         except Exception as e:
             raise SolidWorksError(f"InsertCutSwept5 failed: {e}") from e
         if ret is None:
+            fallback = self._sweep_cut_by_subtraction(
+                model, profile_sketch_name, path_sketch_name)
+            if fallback is not None:
+                return fallback
             raise SolidWorksError(
                 "InsertCutSwept5 returned None. Likely causes: "
                 "(1) profile sketch isn't closed; (2) path sketch is "
@@ -11966,19 +14098,39 @@ class WinComSolidWorksClient:
 
         import win32com.client
         new_feat = win32com.client.Dispatch(ret)
-        try:
-            feat_name = new_feat.Name
-            if callable(feat_name):
-                feat_name = feat_name()
-            feat_name = str(feat_name)
-        except Exception:
-            feat_name = "CortarBarrido?"
+        feat_name = _feature_name_or(new_feat, "CortarBarrido?")
 
         return Feature(
             name=feat_name,
             type="cut_sweep",
             dimensions={},
         )
+
+    def _sweep_cut_by_subtraction(self, model, profile: str, path: str) -> Feature | None:
+        """The same volume as a swept body subtracted from the part, or None.
+
+        SolidWorks refuses some swept cuts whose profile and path it sweeps as a
+        boss without complaint (live: grooves that follow a bend). Only for a
+        part with one body: with several, which one to cut is the caller's call."""
+        names = self._safe_feature_names()
+        bodies = self._list_body_names(model)
+        if len(bodies) != 1 or names is None:
+            return None
+        try:
+            self.sweep_sketch(profile, path, merge=False)
+            now = dict(self._iter_bodies(model))
+            tool = [b for b in now if b not in bodies]
+            if len(now) != 2 or len(tool) != 1:
+                raise SolidWorksError("the sweep did not make one separate body")
+            main = next(b for b in now if b != tool[0])
+            out = self.combine_bodies("subtract", [main, tool[0]])
+        except (SolidWorksError, ValueError):
+            self._rollback_new_features(names)
+            return None
+        return Feature(
+            name=out["name"], type="cut_sweep", dimensions={},
+            note="SolidWorks refused a swept cut here, so the same volume was swept as a "
+                 "separate body and subtracted (two features in the tree).")
 
     def _infer_reference_type(
         self, end_condition: str, reference_name: str
@@ -12029,14 +14181,9 @@ class WinComSolidWorksClient:
             title = title[:-1].rstrip()
         return title
 
-    def _feature_from_com(self, model, com_feature) -> Feature | None:
-        """Build a Feature dataclass from an IFeature COM handle."""
-        try:
-            type_str = _call(com_feature.GetTypeName2)
-            name = com_feature.Name  # property in any binding
-        except Exception:
-            return None
-        norm_type = _TYPE_MAP.get(type_str, str(type_str).lower())
+    @staticmethod
+    def _normalized_type(com_feature, type_str: str) -> str:
+        """The Protocol's name for a feature type; unknown ones in lower case."""
         if type_str == "ICE":
             # SW 2026 returns "ICE" from GetTypeName2 for BOTH boss- and
             # cut-extrudes built via FeatureExtrusion3 (only the base extrude
@@ -12044,13 +14191,20 @@ class WinComSolidWorksClient:
             # ("Boss" / "Cut"). Without this, every API-built boss reads as a
             # cut and poisons the verifier heuristics. Verified live SW2026 ES.
             try:
-                v1 = _call(com_feature.GetTypeName)
-                if v1 in ("Boss", "Extrusion"):
-                    norm_type = "boss_extrude"
-                elif v1 == "Cut":
-                    norm_type = "cut_extrude"
+                if _call(com_feature.GetTypeName) in ("Boss", "Extrusion"):
+                    return "boss_extrude"
             except Exception:
-                pass  # keep the legacy cut_extrude mapping
+                pass  # keep the cut_extrude mapping
+        return _TYPE_MAP.get(type_str, str(type_str).lower())
+
+    def _feature_from_com(self, model, com_feature) -> Feature | None:
+        """Build a Feature dataclass from an IFeature COM handle."""
+        try:
+            type_str = _call(com_feature.GetTypeName2)
+            name = com_feature.Name  # property in any binding
+        except Exception:
+            return None
+        norm_type = self._normalized_type(com_feature, type_str)
         dims = self._read_dimensions(model, name, type_str)
         return Feature(name=name, type=norm_type, dimensions=dims)
 
@@ -12106,6 +14260,7 @@ class WinComSolidWorksClient:
             if f is not None:
                 yield f
 
+    @_in_one_command
     def _list_feature_names(self, model) -> list[str]:
         """Enumerate every feature name in the active part.
 
@@ -12216,6 +14371,7 @@ class WinComSolidWorksClient:
                 name=str(name), path=path, suppressed=suppressed,
                 state=comp_state, origin_mm=origin_mm,
                 rotation_rows=rotation_rows,
+                fixed=self._component_is_fixed(comp),
             )
 
     def _iter_com_components(self, model):
@@ -12260,54 +14416,42 @@ class WinComSolidWorksClient:
         whose faces + normals then read normally. GetBody2 is not a member here
         and GetModelDoc2 hits the same name-invoke wall, so this is the route.
         """
-        try:
-            ole = com_component._oleobj_
-        except Exception:
-            return None
-        dispid = _DISPID_ICOMPONENT2_GET_BODY
-        try:
-            dispid = ole.GetIDsOfNames(0, "GetBody")
-        except Exception:
-            pass
-        for did in (dispid, _DISPID_ICOMPONENT2_GET_BODY):
-            try:
-                # DISPATCH_METHOD (1), VT_DISPATCH return (9, 0), no args.
-                raw = ole.InvokeTypes(did, 0, 1, (9, 0), ())
-            except Exception:
-                continue
-            if raw is not None:
-                try:
-                    import win32com.client.dynamic
-                    return win32com.client.dynamic.Dispatch(raw)
-                except Exception:
-                    return raw
-        return None
+        return _invoke_dispid(
+            com_component, "GetBody", _DISPID_ICOMPONENT2_GET_BODY
+        )
 
     def _face_at_position(self, com_component, position: str):
-        """Return the IFace whose OUTWARD normal points along the named axis.
+        """Return (face, diagnosis) — the IFace whose OUTWARD normal points
+        along the named axis, or (None, why-not).
 
         Primary path reads each face's outward unit normal directly via
         IFace2.Normal — host-verified on SW 2026 ES (returns the sense-correct
-        outward normal, e.g. [0, -1, 0] for a -Y "bottom" face). This replaces a
-        bounding-box-extent heuristic that inferred the normal from the face's
-        thinnest box axis; the direct read is robust on featured faces and any
-        body whose face boxes aren't cleanly axis-aligned. The old heuristic is
-        kept as a fallback for any face whose normal can't be read.
+        outward normal, e.g. [0, -1, 0] for a -Y "bottom" face; a CURVED face
+        reads [0, 0, 0]). This replaces a bounding-box-extent heuristic that
+        inferred the normal from the face's thinnest box axis; the direct read
+        is robust on featured faces and any body whose face boxes aren't
+        cleanly axis-aligned. The old heuristic is kept as a fallback for any
+        face whose normal can't be read.
+
+        The diagnosis (second element, None on success) distinguishes an
+        unreachable body from a curved/cylindrical body with NO planar face in
+        that direction (e.g. a disc flange only has top/bottom — the fix is
+        concentric/axis mating, not a different position name) and lists the
+        planar positions that DO exist.
 
         The component body is fetched via _component_body (DISPID + InvokeTypes —
         late binding can't invoke IComponent2.GetBody by name; this was the root
-        cause of the app-test 2026-06-22 assembly-mate failures). Returns None
-        when the body can't be reached. Verified live on SW 2026 ES.
+        cause of assembly-mate failures).
         """
         body = self._component_body(com_component)
         if body is None:
-            return None
+            return None, "component body could not be read"
         try:
             faces = body.GetFaces()
         except Exception:
-            return None
+            faces = None
         if not faces:
-            return None
+            return None, "body reports no faces"
 
         target_axis, target_sign = _FACE_POSITIONS[position]
         axis_idx = {"X": 0, "Y": 1, "Z": 2}[target_axis]
@@ -12319,6 +14463,8 @@ class WinComSolidWorksClient:
         x_max = y_max = z_max = float("-inf")
         normal_best = None
         normal_best_score = float("-inf")
+        curved_count = 0
+        available: set = set()  # planar positions that DO exist (diagnosis)
         for f in faces:
             try:
                 box = f.GetBox
@@ -12342,6 +14488,20 @@ class WinComSolidWorksClient:
                 n = None
             if not n or len(n) < 3:
                 continue
+            # Classify for the failure diagnosis: a curved face reads
+            # Normal = [0,0,0]; a planar face's dominant axis names the
+            # position it WOULD satisfy.
+            mags = [abs(float(v)) for v in n[:3]]
+            peak = max(mags)
+            if peak < 0.9:
+                curved_count += 1
+            else:
+                dom = mags.index(peak)
+                available.add(
+                    _POSITION_BY_AXIS_SIGN.get(
+                        ("XYZ"[dom], 1 if float(n[dom]) > 0 else -1)
+                    )
+                )
             comp = float(n[axis_idx])
             # Dominant along the target axis AND the correct outward sign.
             if abs(comp) < 0.9 or (comp > 0) != (target_sign > 0):
@@ -12352,12 +14512,12 @@ class WinComSolidWorksClient:
                 normal_best_score = score
                 normal_best = f
         if normal_best is not None:
-            return normal_best
+            return normal_best, None
 
         # Fallback: original bounding-box-extent heuristic (normals unavailable) —
         # the face's thinnest box axis is its normal; sign from the body centroid.
         if not face_boxes:
-            return None
+            return None, self._face_search_diagnosis(available, curved_count)
         cx = (x_min + x_max) / 2
         cy = (y_min + y_max) / 2
         cz = (z_min + z_max) / 2
@@ -12378,13 +14538,46 @@ class WinComSolidWorksClient:
                 if score > best_score:
                     best_score = score
                     best_face = f
-        return best_face
+        if best_face is not None:
+            return best_face, None
+        return None, self._face_search_diagnosis(available, curved_count)
+
+    @staticmethod
+    def _face_search_diagnosis(available: set, curved_count: int) -> str:
+        """Explain WHY no face matched: name the planar positions that DO
+        exist, and point curved bodies at concentric/axis mating instead of
+        leaving the caller guessing position names."""
+        avail = sorted(p for p in available if p)
+        parts: list[str] = []
+        if avail:
+            parts.append(f"planar faces available: {', '.join(avail)}")
+        else:
+            parts.append("the body has no axis-aligned planar faces")
+        if curved_count:
+            parts.append(
+                f"{curved_count} curved face(s) — for cylindrical bodies "
+                "use add_concentric_mate or axis/plane mates, not a face "
+                "position"
+            )
+        return "; ".join(parts)
 
     def _component_path(self, com_component) -> str:
         try:
             return str(_call(com_component.GetPathName) or "")
         except Exception:
             return ""
+
+    @staticmethod
+    def _component_is_fixed(com_component) -> bool:
+        """Read IComponent2.IsFixed, defaulting to False (None handle,
+        unreadable). The ONE copy — verify_assembly_report's floating gate
+        keys on this, so every Component construction site must agree."""
+        if com_component is None:
+            return False
+        try:
+            return bool(_call(com_component.IsFixed))
+        except Exception:
+            return False
 
     def _find_component(self, model, component_name: str):
         """Return the IComponent2 dispatch for a component matching `component_name`,
@@ -12415,16 +14608,23 @@ class WinComSolidWorksClient:
     ) -> dict:
         """Set a component's pose via IComponent2.Transform2 (drag-equivalent).
 
-        Implementation notes (verified live, SW 2026 ES, chain-link build):
+        Implementation notes (verified live, SW 2026 ES, out-of-process COM):
             - IMathUtility.CreateTransform is unreachable on this late
               binding ("Member not found" / write-only property walls), but
               MUTATING an existing IMathTransform works: read Transform2,
-              assign its ArrayData (VT_ARRAY|VT_R8 via pywin32 VARIANT
-              marshalling of a plain list works), assign the transform back.
+              assign its ArrayData, apply. The ArrayData put MUST be an
+              explicit VARIANT(VT_ARRAY|VT_R8) — a plain Python list
+              "succeeds" but ZEROES the whole transform out-of-process
+              (the apptest's silent moved:false).
+            - Apply via IComponent2.SetTransformAndSolve2 (callable by
+              name; returns True and moves even a FIXED component — it is
+              the API-level forced reposition), falling back to the
+              Transform2 property put.
             - EditRebuild3 afterwards lets active mates re-solve; the
-              post-rebuild pose is the receipt (`moved`) — a FIXED component
-              or a fully mate-driven one snaps back, and that is REPORTED,
-              never assumed away.
+              post-rebuild pose is the receipt (`moved`) — a fully
+              mate-driven component snaps back, and that is REPORTED,
+              never assumed away. `fixed` reports IsFixed so the caller
+              knows the pose is anchored, not floating.
         """
         if not component_name:
             raise ValueError("component_name must not be empty")
@@ -12459,12 +14659,43 @@ class WinComSolidWorksClient:
         new_data[9:12] = [float(v) * _M_PER_MM for v in origin_mm]
         new_data[12] = 1.0  # scale
         try:
-            xf.ArrayData = new_data
-            comp.Transform2 = xf
+            import pythoncom
+            from win32com.client import VARIANT
+
+            xf.ArrayData = VARIANT(
+                pythoncom.VT_ARRAY | pythoncom.VT_R8,
+                [float(v) for v in new_data],
+            )
         except Exception as e:
             raise SolidWorksError(
-                f"Could not set Transform2 of {component_name!r}: {e}"
+                f"Could not write Transform2.ArrayData of "
+                f"{component_name!r}: {e}"
             ) from e
+        # The put reports success even when the data did not land (the
+        # plain-list form zeroed everything) — verify on the live object.
+        check = xf.ArrayData
+        if callable(check):
+            check = check()
+        if check is None or any(
+            abs(float(check[9 + i]) - new_data[9 + i]) > 1e-9 for i in range(3)
+        ):
+            raise SolidWorksError(
+                f"Transform2.ArrayData write did not land for "
+                f"{component_name!r} (marshalling)."
+            )
+        try:
+            applied = comp.SetTransformAndSolve2(xf)
+            if callable(applied):
+                applied = applied()
+        except Exception:
+            applied = None
+        if not applied:
+            try:
+                comp.Transform2 = xf
+            except Exception as e:
+                raise SolidWorksError(
+                    f"Could not set Transform2 of {component_name!r}: {e}"
+                ) from e
         try:
             _call(model.EditRebuild3)
         except Exception:
@@ -12473,12 +14704,14 @@ class WinComSolidWorksClient:
         moved = after_origin is not None and all(
             abs(after_origin[i] - float(origin_mm[i])) < 0.01 for i in range(3)
         )
+        fixed = self._component_is_fixed(comp)
         return {
             "name": component_name,
             "requested_origin_mm": [float(v) for v in origin_mm],
             "origin_mm": after_origin,
             "rotation_rows": after_rotation,
             "moved": moved,
+            "fixed": fixed,
         }
 
     def _iter_mates(self, model):
@@ -12534,13 +14767,20 @@ class WinComSolidWorksClient:
         leg can fail to marshal, so every read degrades independently to
         ("?", "?") / None rather than breaking mate enumeration.
         ReferenceComponent is legitimately None for assembly-level references
-        (top-level planes/axes/origin) — reported as "(ensamble)".
+        (top-level planes/axes/origin) — reported as "(assembly)".
         """
         components: tuple[str, str] = ("?", "?")
         distance_mm = None
         angle_deg = None
         try:
-            mate2 = _call(com_feat.GetSpecificFeature2)
+            # Newer mate feature types (e.g. MateDistanceDim on SW 2026)
+            # hit the pywin32 name-invoke wall on GetSpecificFeature2
+            # ("Member not found") — fall back to DISPID 76 (verified live,
+            # same as _select_refplane_with_mark).
+            try:
+                mate2 = _call(com_feat.GetSpecificFeature2)
+            except Exception:
+                mate2 = _invoke_dispid(com_feat, "GetSpecificFeature2", 76)
             if mate2 is None:
                 return components, distance_mm, angle_deg
             names: list[str] = []
@@ -12551,9 +14791,18 @@ class WinComSolidWorksClient:
             for i in range(count):
                 try:
                     ent = mate2.MateEntity(i)
-                    comp = _call(ent.ReferenceComponent)
+                    try:
+                        comp = _call(ent.ReferenceComponent)
+                    except Exception:
+                        # IMateEntity2.ReferenceComponent hits the pywin32
+                        # name-invoke wall on face-based mates (SW 2026,
+                        # MateDistanceDim et al.) — DISPID 6 PROPERTYGET
+                        # works (verified live).
+                        comp = _invoke_dispid(
+                            ent, "ReferenceComponent", 6, flags=2
+                        )
                     if comp is None:
-                        cn = "(ensamble)"
+                        cn = "(assembly)"
                     else:
                         cn = _call(comp.Name2)
                     if isinstance(cn, str) and cn not in names:
@@ -12635,9 +14884,9 @@ class WinComSolidWorksClient:
         if not ok1 or not ok2:
             raise SolidWorksError(
                 f"SelectByID2 failed for {entity1!r} or {entity2!r}. "
-                "Names are locale-sensitive. Try 'Alzado@Pieza-N@Assembly' for "
-                "Front plane, 'Planta@...' for Top, 'Vista lateral@...' for Right "
-                "in Spanish-locale SW."
+                "Names are locale-sensitive. On a Spanish-language SW install "
+                "try 'Alzado@Pieza-N@Assembly' for Front plane, 'Planta@...' "
+                "for Top, 'Vista lateral@...' for Right."
             )
 
         # Step 2: AddMate3 via InvokeTypes-bypass for the BYREF errorStatus param.
@@ -12657,10 +14906,7 @@ class WinComSolidWorksClient:
             )
         except Exception as e:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo crear el mate {mate_type_label}: {e}",
-                    "Could not create the mate.",
-                )
+                f"Could not create the {mate_type_label} mate: {e}"
             ) from e
 
         # AddMate3 returns (IMate2, errorStatus) when the BYREF OUT param fires.
@@ -12672,14 +14918,9 @@ class WinComSolidWorksClient:
             err_status = 0
         if mate_obj is None:
             raise SolidWorksError(
-                _bilingual(
-                    f"No se pudo crear el mate (errorStatus={err_status}). "
-                    f"Las dos entidades seleccionadas ({entity1!r}, {entity2!r}) "
-                    f"pueden no ser geométricamente válidas para un mate "
-                    f"{mate_type_label}.",
-                    "Could not create mate. The two selected entities may not "
-                    "be geometrically valid for the requested mate type.",
-                )
+                f"Could not create mate (errorStatus={err_status}). The two "
+                f"selected entities ({entity1!r}, {entity2!r}) may not be "
+                f"geometrically valid for a {mate_type_label} mate."
             )
 
         # AddMate3 returns IMate2, but its Name property doesn't expose the
@@ -12914,7 +15155,7 @@ def _entity_type_hint(entity_name: str) -> str:
         return "EDGE"
     if head.startswith("vertex") or head.startswith("vertice") or head.startswith("vértice"):
         return "VERTEX"
-    # PLANE: matches Spanish ("alzado", "planta", "vista lateral"), English
+    # PLANE: matches UI-locale aliases ("alzado", "planta", "vista lateral"), English
     # default-plane names ("front plane", "top plane", "right plane"), or any
     # user-named ref-plane via the "plane"/"plano" prefix.
     if (head.startswith("plane") or head.startswith("plano")

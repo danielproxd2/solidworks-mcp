@@ -171,7 +171,6 @@ namespace McpCad.Addin.Ipc
                 {
                     return JsonConvert.SerializeObject(Response.Failure(
                         "ValueError",
-                        "Solicitud sin 'tool'.",
                         "Request missing 'tool'."));
                 }
                 var args = req["args"] as JObject ?? new JObject();
@@ -181,7 +180,6 @@ namespace McpCad.Addin.Ipc
             {
                 return JsonConvert.SerializeObject(Response.Failure(
                     "ValueError",
-                    "JSON inválido en la solicitud: " + ex.Message,
                     "Invalid request JSON: " + ex.Message));
             }
             catch (Exception ex)
@@ -189,7 +187,6 @@ namespace McpCad.Addin.Ipc
                 Log.Write("HandleLine error (" + (tool ?? "?") + "): " + ex.Message);
                 return JsonConvert.SerializeObject(Response.Failure(
                     "SolidWorksError",
-                    "Error procesando la solicitud: " + ex.Message,
                     "Error handling request: " + ex.Message));
             }
         }

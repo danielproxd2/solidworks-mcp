@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from mcp_cad.ir_common import _coerce_confidence, _require_text
 from mcp_cad.verification import has_unresolved_placeholder
 
 
@@ -43,11 +44,9 @@ _ENTITY_NAME_MATE_TOOLS = frozenset({
 })
 
 # Placeholders the executor substitutes with LIVE instance names at run time
-# (instance numbering like "Pieza1-3" is unknowable at record time).
+# (instance numbering like "Part1-3" is unknowable at record time).
 THIS_PLACEHOLDER = "<this>"
 SKELETON_PLACEHOLDER = "<skeleton>"
-
-_GO_LADDER = ("unrated", "go", "go_with_caution", "partial_or_handback")
 
 
 def _params_contain(value: Any, needle: str) -> bool:
@@ -62,7 +61,7 @@ def _params_contain(value: Any, needle: str) -> bool:
 
 def substitute_placeholders(value: Any, this_name: str, skeleton_name: str) -> Any:
     """Replace `<this>` / `<skeleton>` inside any string param (including
-    inside entity-name strings like 'Cara<1>@<this>@assy') with the live
+    inside entity-name strings like 'Face<1>@<this>@assy') with the live
     instance names captured from insert_component at execution time."""
     if isinstance(value, str):
         return (value
@@ -76,12 +75,6 @@ def substitute_placeholders(value: Any, this_name: str, skeleton_name: str) -> A
     return value
 
 
-def _require_text(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field_name} must be a non-empty string")
-    return value.strip()
-
-
 def _coerce_xyz(value: Any, field_name: str) -> list[float]:
     if value is None:
         return [0.0, 0.0, 0.0]
@@ -91,14 +84,6 @@ def _coerce_xyz(value: Any, field_name: str) -> list[float]:
         return [float(v) for v in value]
     except (TypeError, ValueError):
         raise ValueError(f"{field_name} must hold three numbers; got {value!r}")
-
-
-def _coerce_confidence(value: Any, field_name: str) -> int | None:
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 10:
-        raise ValueError(f"{field_name} must be an integer 0-10 or None")
-    return value
 
 
 @dataclass
@@ -180,7 +165,7 @@ class ComponentPlanEntry:
         )
 
     def label(self) -> str:
-        return self.file_path or "<sin ruta>"
+        return self.file_path or "<no path>"
 
     def to_dict(self) -> dict:
         return {
@@ -268,24 +253,21 @@ class AssemblyPlan:
         ]:
             if not entry.file_path:
                 warnings.append(
-                    f"{where}: file_path vacío — bloquea run_assembly_plan. "
-                    "[en: empty file_path blocks the run.]"
+                    f"{where}: empty file_path — blocks run_assembly_plan."
                 )
             if has_unresolved_placeholder(entry.file_path) or any(
                 has_unresolved_placeholder(m.params) for m in entry.mates
             ):
                 warnings.append(
-                    f"{where}: contiene '<required>' — bloquea run_assembly_plan "
-                    "siempre (nunca se inventa un valor). [en: unresolved "
-                    "<required> sentinel always blocks the run.]"
+                    f"{where}: contains '<required>' — always blocks "
+                    "run_assembly_plan (a value is never invented)."
                 )
         for i, entry in enumerate(self.components):
             if not entry.mates:
                 unmated.append(entry.label())
                 warnings.append(
-                    f"components[{i}] ({entry.label()}): SIN mates — un componente "
-                    "flotante es ensamble incompleto (mate-or-incomplete). "
-                    "[en: no mates — floating component, incomplete assembly.]"
+                    f"components[{i}] ({entry.label()}): NO mates — a floating "
+                    "component is an incomplete assembly (mate-or-incomplete)."
                 )
 
         # Advisory warnings -------------------------------------------------
@@ -294,22 +276,21 @@ class AssemblyPlan:
                 where = f"components[{i}].mates[{j}]"
                 if m.tool in _ENTITY_NAME_MATE_TOOLS:
                     warnings.append(
-                        f"{where}: {m.tool} usa nombres de entidad crudos — "
-                        "sensibles a locale/orden de modelado; cópialos verbatim "
-                        "de get_active_assembly_info, o prefiere "
+                        f"{where}: {m.tool} uses raw entity names — "
+                        "locale/modeling-order sensitive; copy them verbatim "
+                        "from get_active_assembly_info, or prefer "
                         "add_mate_by_face_position / stack_components."
                     )
                 if m.tool in _BISTABLE_MATE_TOOLS:
                     warnings.append(
-                        f"{where}: {m.tool} es biestable (dos soluciones) — "
-                        "envuélvelo en place_and_mate (pose exacta primero) para "
-                        "capturar la rama correcta."
+                        f"{where}: {m.tool} is bistable (two solutions) — "
+                        "wrap it in place_and_mate (exact pose first) to "
+                        "capture the correct branch."
                     )
                 if not _params_contain(m.params, THIS_PLACEHOLDER):
                     warnings.append(
-                        f"{where}: ningún parámetro referencia '<this>' — el mate "
-                        "no parece restringir al componente recién insertado. "
-                        "[en: mate does not reference the inserted component.]"
+                        f"{where}: no param references '<this>' — the mate "
+                        "does not appear to constrain the just-inserted component."
                     )
 
         # go_recommendation — deterministic confidence→recommendation ladder.

@@ -119,7 +119,7 @@ def build_query(spec: dict) -> str:
     explicit = str(spec.get("query") or "").strip()
     if explicit:
         return explicit
-    parts = [str(spec.get(k, "")).strip() for k in ("type", "standard", "size", "material")]
+    parts = [str(spec.get(k) or "").strip() for k in ("type", "standard", "size", "material")]
     return " ".join(p for p in parts if p).strip()
 
 

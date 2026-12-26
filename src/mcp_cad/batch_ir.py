@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from mcp_cad.ir_common import _coerce_confidence, _coerce_str_list, _require_text
 from mcp_cad.verification import has_unresolved_placeholder
 
 
@@ -40,30 +41,6 @@ BATCH_OP_VERBS = frozenset({
 # Single source of truth: the server-side handlers import this to set their
 # `mutates_source` flag, so the IR and the engine never drift.
 SOURCE_MUTATING_VERBS = frozenset({"set_custom_property"})
-
-_GO_LADDER = ("unrated", "go", "go_with_caution", "partial_or_handback")
-
-
-def _require_text(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field_name} must be a non-empty string")
-    return value.strip()
-
-
-def _coerce_confidence(value: Any, field_name: str) -> int | None:
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 10:
-        raise ValueError(f"{field_name} must be an integer 0-10 or None")
-    return value
-
-
-def _coerce_str_list(value: Any, field_name: str) -> list[str]:
-    if value is None:
-        return []
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        raise ValueError(f"{field_name} must be a list of strings or None")
-    return [v.strip() for v in value]
 
 
 def _is_network_path(path: Any) -> bool:
@@ -105,7 +82,7 @@ class BatchOp:
 class FilesetSpec:
     """The set of documents a batch op runs over: a folder (+glob/recurse) or an
     explicit path list. Resolving it is path-metadata only — no geometry is read
-    or transmitted at scope time (constraint #1)."""
+    or transmitted at scope time."""
 
     root: str = ""
     glob: str = ""
@@ -145,8 +122,8 @@ class FilesetSpec:
         if self.root:
             return self.root
         if self.paths:
-            return f"{len(self.paths)} rutas"
-        return "<sin fileset>"
+            return f"{len(self.paths)} paths"
+        return "<no fileset>"
 
     def to_dict(self) -> dict:
         return {
@@ -227,43 +204,37 @@ class BatchJobPlan:
         # Run-blocking gates (also reported by has_required_sentinels) ---------
         if self.fileset.is_empty():
             blocking.append(
-                "fileset vacío (sin root ni paths) — bloquea run_batch_job. "
-                "[en: empty fileset blocks the run.]"
+                "empty fileset (no root or paths) — blocks run_batch_job."
             )
         if (has_unresolved_placeholder(self.fileset.root)
                 or has_unresolved_placeholder(self.fileset.paths)
                 or has_unresolved_placeholder(self.op.params)):
             blocking.append(
-                "contiene '<required>' sin resolver — bloquea run_batch_job "
-                "siempre (nunca se inventa un valor). [en: unresolved <required> "
-                "sentinel always blocks the run.]"
+                "contains an unresolved '<required>' — always blocks "
+                "run_batch_job (a value is never invented)."
             )
 
         # Advisory warnings (overridable via override_warnings) ----------------
         if self.op.verb in SOURCE_MUTATING_VERBS and not self.save_after:
             risky.append(
-                f"{self.op.verb} modifica el documento pero save_after=False — "
-                "el cambio se descarta al cerrar. [en: source-mutating verb with "
-                "save_after=False discards the change on close.]"
+                f"{self.op.verb} modifies the document but save_after=False — "
+                "the change is discarded on close."
             )
         if _is_network_path(self.fileset.root):
             risky.append(
-                "ruta de red/UNC en el ORIGEN — archivos PDM/protegidos pueden "
-                "estar bloqueados o de solo lectura; revisa antes de aplicar. "
-                "[en: UNC/network SOURCE root — PDM/checked-out files may be "
-                "read-only.]"
+                "UNC/network SOURCE root — PDM/checked-out files may be locked "
+                "or read-only; review before applying."
             )
-        # Output destination residency (constraint #1): exporting / BOM / manifest
-        # to a network share writes geometry-DERIVED data off-host. The dest can
-        # come from plan.out_dir OR op.params['out_dir'] — check both.
+        # Output destination: exporting / BOM / manifest
+        # to a network share writes geometry-derived data off-host without
+        # further notice. The dest can come from
+        # plan.out_dir OR op.params['out_dir'] — check both (handlers honor
+        # params['out_dir'] as the fallback destination).
         out_targets = [self.out_dir, self.op.params.get("out_dir")]
         if any(_is_network_path(t) for t in out_targets):
             risky.append(
-                "destino de SALIDA en red/UNC — exportar/BOM/manifiesto ahí SACA "
-                "datos derivados de geometría del host (roza la restricción #1); "
-                "confirma que el destino es local. [en: UNC/network OUTPUT dir — "
-                "export/BOM/manifest would write geometry-derived data off-host "
-                "(brushes constraint #1); confirm the destination is on-host.]"
+                "UNC/network OUTPUT dir — export/BOM/manifest there writes "
+                "geometry-derived data off-host; confirm the destination."
             )
 
         # go_recommendation — deterministic confidence→recommendation ladder.

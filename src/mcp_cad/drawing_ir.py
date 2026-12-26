@@ -535,6 +535,8 @@ def _match_spec_bore(
     position_mm: Any = None,
     dia_tol_mm: float = 0.2,
     dia_tol_pct: float = 2.0,
+    consumed: set[int] | None = None,
+    prefer_through: bool | None = None,
 ) -> tuple[dict[str, Any] | None, float | None]:
     """Pick the geometry bore (from enumerate_bores) that realises an expected hole
     spec, by Ø — then axis, then nearest PERPENDICULAR position. Returns
@@ -542,27 +544,45 @@ def _match_spec_bore(
 
     Position is matched perpendicular to the bore axis: where a hole sits ALONG its
     own axis is arbitrary (a through hole starts at either face), so only the
-    cross-axis offset is meaningful. With >1 same-Ø bore and no position to
-    disambiguate, returns (None, None) — honest, so the caller falls back rather
-    than guessing which bore the spec meant."""
+    cross-axis offset is meaningful. `consumed` (bore indices already claimed by
+    earlier specs this reconcile) makes N same-Ø specs each claim one of N same-Ø
+    bores instead of the 2nd..Nth reading as false MISSING; without positions the
+    same-Ø bores are interchangeable, so the first unclaimed one is taken."""
     if not bores or diameter_mm is None:
         return None, None
     tol = max(dia_tol_mm, abs(float(diameter_mm)) * dia_tol_pct / 100.0)
     cands = [
-        b
-        for b in bores
+        (i, b)
+        for i, b in enumerate(bores)
         if b.get("diameter_mm") is not None
         and abs(float(b["diameter_mm"]) - float(diameter_mm)) <= tol
+        and (consumed is None or i not in consumed)
     ]
     if axis is not None and _as_axis_vector(axis) is not None:
-        cands = [b for b in cands if _axes_parallel(b.get("axis"), axis)]
+        cands = [(i, b) for i, b in cands if _axes_parallel(b.get("axis"), axis)]
     if not cands:
         return None, None
     pos = position_mm if (position_mm and len(position_mm) >= 3) else None
     if pos is None:
-        return (cands[0], None) if len(cands) == 1 else (None, None)
-    best: tuple[dict[str, Any], float] | None = None
-    for b in cands:
+        # Without a position the same-Ø bores are interchangeable — prefer one
+        # whose measured through-ness agrees with the spec so an arbitrary
+        # pairing can't fabricate a through-vs-blind mismatch.
+        pick = None
+        if prefer_through is not None:
+            pick = next(
+                (
+                    (i, b) for i, b in cands
+                    if b.get("through") is not None
+                    and bool(b["through"]) == prefer_through
+                ),
+                None,
+            )
+        i, b = pick if pick is not None else cands[0]
+        if consumed is not None:
+            consumed.add(i)
+        return b, None
+    best: tuple[int, dict[str, Any], float] | None = None
+    for i, b in cands:
         c = b.get("center_mm")
         au = _as_axis_vector(b.get("axis")) or (0.0, 0.0, 1.0)
         if not c or len(c) < 3:
@@ -571,9 +591,13 @@ def _match_spec_bore(
         along = d[0] * au[0] + d[1] * au[1] + d[2] * au[2]
         perp = (d[0] - along * au[0], d[1] - along * au[1], d[2] - along * au[2])
         dist = (perp[0] ** 2 + perp[1] ** 2 + perp[2] ** 2) ** 0.5
-        if best is None or dist < best[1]:
-            best = (b, dist)
-    return best if best is not None else (None, None)
+        if best is None or dist < best[2]:
+            best = (i, b, dist)
+    if best is None:
+        return None, None
+    if consumed is not None:
+        consumed.add(best[0])
+    return best[1], best[2]
 
 
 def reconcile_internal_features(
@@ -633,6 +657,7 @@ def reconcile_internal_features(
             )
 
     consumed: set[int] = set()
+    consumed_bores: set[int] = set()   # geometry-fallback bores already claimed
     matched: list[dict[str, Any]] = []
     mismatched: list[dict[str, Any]] = []
     missing: list[dict[str, Any]] = []
@@ -663,6 +688,8 @@ def reconcile_internal_features(
                     position_mm=ef.position_mm,
                     dia_tol_mm=diameter_tolerance_mm,
                     dia_tol_pct=diameter_tolerance_pct,
+                    consumed=consumed_bores,
+                    prefer_through=(ef.type == "through_hole"),
                 )
             if geo_bore is None:
                 missing.append(
@@ -798,16 +825,18 @@ def reconcile_internal_features(
                 position_mm=ef.position_mm,
                 dia_tol_mm=diameter_tolerance_mm,
                 dia_tol_pct=diameter_tolerance_pct,
+                consumed=consumed_bores,
+                prefer_through=(ef.type == "through_hole"),
             )
         # Geometry-first gate: the bore inventory is AUTHORITATIVE for holes. When
         # geometry IS available (bores non-empty) and NO realised bore of this hole's
         # Ø exists — and the Ø wasn't confirmed from feature dims or a cylindrical face
         # either — the hole is NOT in the solid. A compatible-type cut feature (e.g. a
         # bolt-circle cut) is not a substitute: report MISSING rather than a false
-        # type/presence PASS. Fires only on a genuine ABSENCE — a Ø that exists but is
-        # merely position-ambiguous (several same-Ø bores) keeps matched_bore None yet
-        # any_dia_match True, so it is NOT declared missing. With bores absent the
-        # degraded type/presence match below is preserved unchanged.
+        # type/presence PASS. Fires only on a genuine ABSENCE: any_dia_match scans ALL
+        # bores (consumed included), so a Ø that exists but was claimed by an earlier
+        # same-Ø spec is not declared missing here. With bores absent the degraded
+        # type/presence match below is preserved unchanged.
         if (
             ef.type in ("through_hole", "blind_hole")
             and bores
@@ -963,11 +992,7 @@ def reconcile_internal_features(
     ]
 
     ok = not mismatched and not missing
-    es = (
-        f"Internos: {len(matched)} OK, {len(mismatched)} con discrepancia, "
-        f"{len(missing)} faltantes."
-    )
-    en = (
+    message = (
         f"Internal features: {len(matched)} matched, {len(mismatched)} mismatched, "
         f"{len(missing)} missing."
     )
@@ -981,7 +1006,7 @@ def reconcile_internal_features(
         "missing": missing,
         "extra": extra,
         "caveats": caveats,
-        "message": f"{es} [en: {en}]",
+        "message": message,
     }
 
 
