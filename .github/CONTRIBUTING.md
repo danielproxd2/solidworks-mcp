@@ -64,9 +64,10 @@ adapter in `src/mcp_cad/addin_client.py`.
 
 ## Conventions
 
-- **Spanish is a product requirement**, not a translation. Tool docstrings and error
-  messages use the Spanglish CAD vocabulary; plane-name args accept both English and
-  Spanish UI names. Preserve this.
+- **English only, any UI language.** Docstrings, messages, documentation and names in
+  the code are in English. SOLIDWORKS translates plane, material and entity names, so
+  never match on a translated name: find default planes by their place in the feature
+  tree, features by type, and pass the document's own names through.
 - **Surgical changes.** Every changed line should trace to the stated goal. Prefer the
   minimum change that solves the problem.
 - **No customer geometry in the repo.** Use synthetic fixtures only. `.sldprt` /

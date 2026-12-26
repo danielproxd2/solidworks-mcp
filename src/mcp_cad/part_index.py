@@ -68,7 +68,7 @@ _CUT_TYPES = {"hole_wizard", "cut_extrude", "cut_revolve", "cut_sweep"}
 
 
 def normalize_text(text: str) -> str:
-    """Lowercase + strip accents/diacritics, so 'Café' matches 'cafe'."""
+    """Lowercase + strip accents/diacritics, so accents never decide a match."""
     decomposed = unicodedata.normalize("NFD", str(text or "").lower())
     return "".join(c for c in decomposed if not unicodedata.combining(c))
 
@@ -261,7 +261,7 @@ class PartIndex:
         """Structured + free-text query over the index. All filters AND together.
 
         - text: normalized tokens, EVERY token must appear in filename/part
-          name/notes (accent-insensitive — 'café' matches 'cafe').
+          name/notes (accent- and case-insensitive).
         - bore_diameter_mm: part must contain a bore within ±diameter_tol_mm.
         - min/max_mass_g: mass window.
         - fits_envelope_mm: [x, y, z] stock envelope; matches parts whose bbox

@@ -219,19 +219,17 @@ class _PipeClient:
 def _normalize_error(error) -> dict:
     """Return an add-in error as {"type", "message"} — the shape every backend
     uses. Compatibility shim: add-in DLLs built before the English-only switch
-    send {"type", "es", "en"}; keep the English half as the message. Remove
-    once no deployed DLL predates the switch."""
+    send one text per language under two-letter keys; keep the English one."""
     err = dict(error) if isinstance(error, dict) else {}
-    if "message" not in err and ("es" in err or "en" in err):
-        err["message"] = err.get("en") or err.get("es") or "Error"
-    err.pop("es", None)
-    err.pop("en", None)
+    texts = {k: err.pop(k) for k in [k for k in err if len(k) == 2]}
+    if "message" not in err and texts:
+        err["message"] = texts.get("en") or next(iter(texts.values())) or "Error"
     err.setdefault("message", "Error")
     return err
 
 
 # Compatibility shim, same lifetime as _normalize_error: a pre-switch DLL also
-# returns two successful-result strings as "<Spanish> [en: <English>]" —
+# returns two successful-result strings as "<other language> [en: <English>]" —
 # get_mass_properties' `warning` and undo's `note`. Keep the English half. Only
 # these top-level keys are covered (the error shape and the mate slot are
 # handled separately); rebuilding + redeploying the add-in retires all three.
@@ -240,7 +238,7 @@ _LEGACY_EN_MARKER = "[en: "
 
 
 def _english_half(text):
-    """'<es> [en: <en>]' -> '<En>'; any other value is returned unchanged."""
+    """'<text> [en: <English>]' -> '<English>'; any other value is returned unchanged."""
     if not isinstance(text, str) or _LEGACY_EN_MARKER not in text:
         return text
     tail = text.split(_LEGACY_EN_MARKER, 1)[1].strip()
@@ -302,14 +300,13 @@ def _as_component(d: dict) -> Component:
 
 # A mate slot that references a top-level assembly plane/axis/origin reads
 # "(assembly)" (COM driver + current add-in). Compatibility shim: add-in DLLs
-# built before the English-only switch send "(ensamble)". Remove together with
-# _normalize_error once no deployed DLL predates the switch.
-_LEGACY_ASSEMBLY_SLOT = "(ensamble)"
+# built before the English-only switch send that word in another language, also in
+# parentheses, which no component name is.
 
 
 def _as_mate(d: dict) -> Mate:
     comps = [
-        "(assembly)" if c == _LEGACY_ASSEMBLY_SLOT else c
+        "(assembly)" if str(c).startswith("(") and str(c).endswith(")") else c
         for c in (d.get("components") or ["?", "?"])
     ]
     return Mate(

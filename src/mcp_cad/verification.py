@@ -10,6 +10,7 @@ about DrawingSpec. Split out of drawing_ir.py in the June-2026 automation pivot.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -87,8 +88,7 @@ def section_view_for_axis(axis: Any, position_mm: Any = None) -> dict | None:
 
 def _looks_like_section_view(view: Any) -> bool:
     """True if a recorded `views` entry reads like a section view (SECTION A-A,
-    or a locale label such as 'CORTE A-A' / 'SECCIÓN' on a Spanish-language
-    drawing). Heuristic over the free-form view dict — section views are 'gospel'
+    or just A-A). Heuristic over the free-form view dict — section views are 'gospel'
     for internal dims (DESIGN_GUIDE.md), so the warner needs to know whether
     one was captured at all."""
     if not isinstance(view, dict):
@@ -96,8 +96,8 @@ def _looks_like_section_view(view: Any) -> bool:
     blob = " ".join(
         str(view.get(k, "")) for k in ("kind", "type", "label", "name", "note", "title")
     ).lower()
-    # "secc" / "corte": locale aliases for Spanish-language drawings.
-    return any(tok in blob for tok in ("section", "secc", "corte"))
+    # Or by its letters, A-A, which every language uses.
+    return "section" in blob or re.search(r"\b([a-z])\s*-\s*\1\b", blob) is not None
 
 
 def cylindrical_face_diameters(faces: list[Any] | None) -> list[float]:

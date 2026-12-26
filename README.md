@@ -30,7 +30,7 @@ Call the MCP tool `list_capabilities` for the authoritative runtime tool invento
 
 The public tool surface uses millimetres for lengths and degrees for angles. Conversion to SOLIDWORKS-native units occurs at the backend boundary.
 
-Some inputs accept localized SOLIDWORKS entity names, including English and Spanish default plane names. This is a compatibility feature for installations using different UI languages; the project documentation and API guidance use neutral English.
+Some inputs accept localized SOLIDWORKS entity names, such as the default planes. This is a compatibility feature for installations using different UI languages; the project documentation and API guidance use neutral English.
 
 ## Requirements
 

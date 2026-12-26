@@ -171,7 +171,7 @@ def _require_plane(plane: str) -> None:
     """Guard: raise ValueError unless ``plane`` is a non-empty string.
 
     Deliberately shallow — accepts any non-empty string so locale-sensitive UI
-    names ("Alzado"/"Planta") and custom reference planes ("Plano1@Pieza1") pass
+    names and custom reference planes ("Plane1@Part1") pass
     through; the actual plane resolution happens in create_sketch at the COM
     boundary. The guard only catches the empty/None/non-string footgun before any
     state change."""
@@ -798,7 +798,7 @@ def add_sketch_dimension(
     """Sketch dimension — add a driving dimension to the sketch entity at a point.
 
     Auto-named "D1@Sketch1", "D2@Sketch1", ... (sketch names are
-    locale-dependent, e.g. "Croquis1"). Makes a sketch parametric: modify the
+    locale-dependent, e.g. "Sketch1"). Makes a sketch parametric: modify the
     dim in place (modify_dimension) or bind it to a global variable. Typical
     use: after drawing an outline with create_line/create_arc, dimension the
     key segments (A = overall length, B = overall height), then bind them to
@@ -1420,8 +1420,7 @@ def new_part(material: str | None = None) -> dict:
 
     Args:
         material: Optional — applied right after creation (same path as
-            set_material, including its SolidWorks UI-locale alias retry,
-            e.g. 'Alloy Steel' -> 'Acero aleado'); saves a separate call.
+            set_material, including its one retry); saves a separate call.
 
     Returns: {"name": str, "type": "part", "created": True} (+ `material`: the
     applied name; if it was not applied, `material_error` — the part WAS
@@ -1486,7 +1485,7 @@ def rollback_to_feature(feature_name: str) -> dict:
 
     Args:
         feature_name: exact feature name, e.g. "Cut-Extrude1"
-            (locale-dependent, e.g. "Cortar-Extruir1").
+            (locale-dependent, e.g. "Cut-Extrude1").
 
     Returns {rolled_back_to, rollback_index, suspended_count, ok}.
 
@@ -1518,13 +1517,10 @@ _STD_PLANE_SKETCH_AXES = {
     "top": ([1.0, 0.0, 0.0], [0.0, 0.0, -1.0]),
     "right": ([0.0, 0.0, -1.0], [0.0, 1.0, 0.0]),
 }
-# SolidWorks UI-locale plane names (e.g. a Spanish-language install).
-_STD_PLANE_ALIASES = {"alzado": "front", "planta": "top", "vista lateral": "right"}
-
 
 def _std_plane_axis_mapping(plane_name: str) -> dict | None:
     key = str(plane_name or "").strip().lower()
-    axes = _STD_PLANE_SKETCH_AXES.get(_STD_PLANE_ALIASES.get(key, key))
+    axes = _STD_PLANE_SKETCH_AXES.get(key.removesuffix(" plane"))
     if axes is None:
         return None
     return {"sketch_x_world_direction": axes[0], "sketch_y_world_direction": axes[1],
@@ -1536,8 +1532,8 @@ def create_sketch(plane_name: str) -> dict:
     """Start a new sketch on a named reference plane.
 
     Args:
-        plane_name: 'front' | 'top' | 'right' (SolidWorks locale names like
-            'Alzado'/'Planta'/'Vista lateral' also accepted), or a
+        plane_name: 'front' | 'top' | 'right' (the names in your SolidWorks
+            UI language also accepted), or a
             user-created plane's exact name.
 
     Returns the new sketch's name (e.g. "Sketch5"; locale-dependent) and the
@@ -1565,7 +1561,7 @@ def edit_sketch(sketch_name: str) -> dict:
     to lock the change in.
 
     Args:
-        sketch_name: exact sketch name, e.g. "Croquis1".
+        sketch_name: exact sketch name, e.g. "Sketch1".
 
     Returns {name, editing: True}. The sketch stays OPEN — you MUST exit it
     (extrude_sketch or another sketch-consuming op) to lock the changes in;
@@ -1882,8 +1878,8 @@ def create_reference_plane(
        sketch origin and x/y axes lie in the model. Read it before drawing.
 
     Args:
-        offset_from: "front" / "top" / "right" (SolidWorks locale names like
-            "Alzado" / "Planta" / "Vista lateral" also accepted).
+        offset_from: "front" / "top" / "right" (the names in your SolidWorks
+            UI language also accepted).
         offset_mm: Signed distance in mm. Positive = along the source plane's
             normal (or the face's outward normal); negative = opposite. Zero
             is rejected (would produce a coincident plane). Negative offsets
@@ -1893,7 +1889,7 @@ def create_reference_plane(
             (no custom planes).
         face_centroid_mm: [x, y, z] in mm — face centroid from list_faces().
 
-    Returns the new plane's SW-assigned name (e.g. "Plano1"), parent
+    Returns the new plane's SW-assigned name (e.g. "Plane1"), parent
     reference, and the signed offset.
 
     Typical uses:
@@ -1943,7 +1939,7 @@ def create_reference_axis(
 
     2. **Single reference (limited)** — pass only `reference_name`. Works
        for refplane / refaxis feature names, but face/edge names
-       ("Cara<n>@Pieza1") don't resolve in part-document context in this
+       ("Face<n>@Part1") don't resolve in part-document context in this
        binding. Until face introspection ships, prefer the two-plane path.
 
     **World-axis mapping** (two-plane mode): two default planes through the
@@ -1955,7 +1951,7 @@ def create_reference_axis(
     | "front"        | "right"     | Y (up-down)         |
     | "top"          | "right"     | Z (in-out)          |
 
-    (Locale plane names map identically: "Alzado"+"Planta" → X, etc.)
+    (Localized plane names map identically.)
 
     For axisymmetric revolves around world X — the orientation
     `build_stepped_shaft` and `build_revolved_profile` assume, and the same
@@ -1965,13 +1961,13 @@ def create_reference_axis(
 
     Args:
         reference_name: First entity. For two-plane mode, the first plane:
-            "front"/"top"/"right" (SolidWorks locale names like
-            "Alzado"/"Planta"/"Vista lateral" also accepted), or a custom
-            "Plano1" from create_reference_plane.
+            "front"/"top"/"right" (the names in your SolidWorks
+            UI language also accepted), or a custom
+            "Plane1" from create_reference_plane.
         reference_2: Second plane for two-plane intersection mode; same
             naming rules as reference_name. None for single-reference mode.
 
-    Returns: {"name": "Eje1", "type": "two_plane_intersection" | "from_one_object"}
+    Returns: {"name": "Axis1", "type": "two_plane_intersection" | "from_one_object"}
 
     Use case: a rotation axis for circular_pattern when you have no
     cylindrical-face name. Two perpendicular default planes through the
@@ -1980,7 +1976,7 @@ def create_reference_axis(
     Example — axis through the part origin (Front + Top intersection), then a
     6-instance circular pattern around it:
         axis = create_reference_axis("front", reference_2="top")
-        circular_pattern(["Cortar-Extruir1"], axis["name"], count=6)
+        circular_pattern(["Cut-Extrude1"], axis["name"], count=6)
     """
     return client.create_reference_axis(reference_name, reference_2)
 
@@ -2003,11 +1999,11 @@ def linear_pattern(
 
     Args:
         feature_names: Names of features to pattern, exact from
-            get_active_part_info — e.g. ["Cortar-Extruir1"] for a single hole,
-            ["Cortar-Extruir1", "Saliente-Extruir2"] for a hole + boss pair.
+            get_active_part_info — e.g. ["Cut-Extrude1"] for a single hole,
+            ["Cut-Extrude1", "Boss-Extrude2"] for a hole + boss pair.
         direction_reference: Entity defining the pattern direction. Easiest
-            source: an "Eje1" name returned by create_reference_axis. Also
-            accepted: a linear edge name (e.g. "Arista<1>@Pieza1") or a
+            source: an "Axis1" name returned by create_reference_axis. Also
+            accepted: a linear edge name (e.g. "Edge<1>@Part1") or a
             sketch-line name. Names are locale-sensitive.
         spacing_mm: Distance between consecutive instances in mm. Must be
             positive.
@@ -2022,8 +2018,8 @@ def linear_pattern(
     ("linear_pattern"), and dimensions (D1=spacing, Num=count).
 
     Example — 5 holes spaced 15 mm apart along an existing axis:
-        axis = create_reference_axis("Arista<1>@Pieza1")  # use a long edge
-        linear_pattern(["Cortar-Extruir1"], axis["name"], spacing_mm=15.0, count=5)
+        axis = create_reference_axis("Edge<1>@Part1")  # use a long edge
+        linear_pattern(["Cut-Extrude1"], axis["name"], spacing_mm=15.0, count=5)
     """
     feature = client.linear_pattern(
         feature_names, direction_reference, spacing_mm, count, reverse,
@@ -2045,26 +2041,25 @@ def mirror_feature(
 
     Args:
         feature_names: Names of features to mirror, exact from
-            get_active_part_info — e.g. ["Cortar-Extruir1"] for a single
-            hole, ["Saliente-Extruir2", "Cortar-Extruir3"] to mirror a boss
+            get_active_part_info — e.g. ["Cut-Extrude1"] for a single
+            hole, ["Boss-Extrude2", "Cut-Extrude3"] to mirror a boss
             + a hole together.
         mirror_plane: Plane or planar face to mirror about. Accepts:
-            - Default plane: "front" / "top" / "right" (SolidWorks locale
-              names like "Alzado" / "Planta" / "Vista lateral" also accepted).
-            - User-created reference plane: "Plano1" / "Plano2" etc.
+            - Default plane: "front" / "top" / "right" (the names in your SolidWorks UI language also accepted).
+            - User-created reference plane: "Plane1" / "Plane2" etc.
               (returned by create_reference_plane).
-            - Planar face name: e.g. "Cara<3>@Pieza1" for a flat face.
+            - Planar face name: e.g. "Face<3>@Part1" for a flat face.
         geometry_pattern: True (default) makes a fast exact-geometry copy.
             False makes SW recompute each mirrored feature's dimensions from
             scratch — useful when the source feature's sketch dimensions
             should re-evaluate on the mirrored side.
 
-    Returns the new mirror Feature with name (e.g. "Simetría1") and type
+    Returns the new mirror Feature with name (e.g. "Mirror1") and type
     ("mirror_feature").
 
     Example — mirror a hole pattern about the part's centerline (Front plane
     in this binding):
-        mirror_feature(["Cortar-Extruir1", "LPattern1"], "front")
+        mirror_feature(["Cut-Extrude1", "LPattern1"], "front")
     """
     feature = client.mirror_feature(
         feature_names, mirror_plane, geometry_pattern,
@@ -2090,8 +2085,8 @@ def circular_pattern(
 
     Args:
         feature_names: Names of features to pattern, exact from
-            get_active_part_info — e.g. ["Cortar-Extruir1"] for one hole.
-        axis_name: Axis to rotate around — the "Eje1"-style name returned by
+            get_active_part_info — e.g. ["Cut-Extrude1"] for one hole.
+        axis_name: Axis to rotate around — the "Axis1"-style name returned by
             create_reference_axis.
         count: Total number of instances INCLUDING the original (>= 2).
             For 6 holes around a bolt circle, pass count=6.
@@ -2109,12 +2104,12 @@ def circular_pattern(
 
     Example — bolt circle of 6 evenly spaced holes around an axis through a
     hole's center:
-        axis = create_reference_axis("Cara<3>@Cortar-Extruir1")
-        circular_pattern(["Cortar-Extruir2"], axis["name"], count=6)
+        axis = create_reference_axis("Face<3>@Cut-Extrude1")
+        circular_pattern(["Cut-Extrude2"], axis["name"], count=6)
 
     Example — 3 ribs over the top half of a flange (180° arc, equal spacing):
         circular_pattern(
-            ["Saliente-Extruir1"], "Eje1",
+            ["Boss-Extrude1"], "Axis1",
             count=3, total_angle_deg=180.0,
         )
     """
@@ -2162,7 +2157,7 @@ def extrude_sketch(
             body), and for any multi-body workflow where target_bodies must
             address the new body independently.
 
-    Returns the new Feature with name (e.g. "Saliente-Extruir1"), type
+    Returns the new Feature with name (e.g. "Boss-Extrude1"), type
     ("boss_extrude"), and dimensions. Afterwards the sketch is closed and the
     part has a new solid feature.
 
@@ -2245,7 +2240,7 @@ def extrude_cut(
               binding): FeatureCut4 with T1=UpToSurface accepts FACE
               references but rejects reference planes (returns None even
               with the plane correctly selected at Mark=32). Use a face name
-              (e.g. "Cara<2>@Pieza1"). To cut up to a reference plane, use
+              (e.g. "Face<2>@Part1"). To cut up to a reference plane, use
               "offset_from_surface" with a very small offset, which works
               for both faces and planes.
             - "offset_from_surface": cut up to an offset distance past a
@@ -2256,8 +2251,8 @@ def extrude_cut(
               "bodies"). Common in multi-body weldments and fixture layouts.
 
         reference_name: Locale-sensitive entity name from
-            get_active_part_info — face/plane name (e.g. "Cara<2>@Pieza1",
-            "Plano1@Pieza1") or solid-body name (e.g. "Saliente-Extruir1").
+            get_active_part_info — face/plane name (e.g. "Face<2>@Part1",
+            "Plane1@Part1") or solid-body name (e.g. "Boss-Extrude1").
             Required when end_condition needs a reference; pass None
             otherwise (conditions that don't accept one reject it — fail
             loud rather than silently ignored).
@@ -2292,7 +2287,7 @@ def extrude_cut(
         start_flip: Flip the offset to the other side of the sketch plane.
         draft_deg: Taper. > 0 narrows with depth, < 0 widens.
 
-    Returns the new Feature with name (e.g. "Cortar-Extruir1"),
+    Returns the new Feature with name (e.g. "Cut-Extrude1"),
     type ("cut_extrude"), and dimensions.
 
     Caveat: requires an active sketch whose geometry intersects existing
@@ -2307,7 +2302,7 @@ def extrude_cut(
         extrude_cut(5.0, "blind")
     Example — in a 2-body part, cut only through the upper boss:
         extrude_cut(end_condition="through_all",
-                    target_bodies=["Saliente-Extruir2"])
+                    target_bodies=["Boss-Extrude2"])
 
     Related composites: build_rectangular_pocket (sketch+cut in one call),
     add_bolt_circle (N holes on a bolt circle), linear_pattern (repeat an
@@ -2332,7 +2327,7 @@ def extrude_cut(
 # Edge introspection + edge-break primitives.
 #
 # Edges in this binding can't be addressed by string name (SelectByID2 with
-# type "EDGE" doesn't resolve "Arista<n>@Pieza1" in part-doc context). The
+# type "EDGE" doesn't resolve "Edge<n>@Part1" in part-doc context). The
 # LLM-friendly workflow is coordinate-based:
 #
 #   1. Call list_edges() to get [{index, body_name, type, midpoint_mm, ...}]
@@ -2995,10 +2990,10 @@ def set_material(
                 - Aluminum: "6061-T6 Aluminum", "7075-T6 Aluminum",
                   "AlSi10Mg" (cast / die-cast)
                 - Plastics: "Nylon 6/10", "ABS", "PC High Viscosity"
-            Names are LOCALE-sensitive: a Spanish-language SW install uses
-            translated names (e.g. "Acero aleado"). If a name is not
-            applied, ONE retry uses the install catalog's English<->Spanish
-            alias (result carries `requested`); no alias -> the error lists
+            Names are LOCALE-sensitive: SolidWorks translates them on an
+            install in another language: look them up with `list_materials`.
+            If a name is not applied, ONE retry uses the catalog's own
+            spelling when only case or accents differ (result carries `requested`); no alias -> the error lists
             the closest catalog names.
         database_path: Optional absolute path to a .sldmat material
             database. None (default) uses the SW system database. Pass a
@@ -3034,13 +3029,12 @@ def list_materials(
     Covers the system DBs and any shop-custom .sldmat libraries registered in
     Tools > Options > File Locations. Read-only; needs no open document.
 
-    Material names are locale-sensitive (a Spanish-language install has
-    "Acero AISI 1045", not "AISI 1045 Steel"), so guessing fails: call this
-    first, then pass a returned name VERBATIM to `set_material`.
+    Material names are locale-sensitive (SolidWorks translates them on an
+    install in another language), so guessing fails: call this first, then pass a returned name VERBATIM to `set_material`.
 
     Args:
         query: Optional substring filter, case- and accent-insensitive
-            ("aleacion" matches "Aleación 6061-T6"). Matches material names
+            ("steel" matches "AISI 1045 Steel"). Matches material names
             AND classification names ("steel" returns the whole steel
             family). None returns everything (up to `limit`).
         database_path: Optional absolute path to one .sldmat file to list
@@ -3055,8 +3049,8 @@ def list_materials(
     top-level `matched`, `returned`, `truncated`, `query`.
 
     Example — find the exact name before assigning:
-        list_materials(query="1045")   # → "Acero AISI 1045" on a Spanish install
-        set_material("Acero AISI 1045")
+        list_materials(query="1045")   # → "AISI 1045 Steel, cold drawn", ...
+        set_material("AISI 1045 Steel, cold drawn")
     """
     return client.list_materials(
         query=query, database_path=database_path, limit=limit
@@ -3320,8 +3314,7 @@ def capture_views(
         with_dims: accepted but a v1 NO-OP (a dimension-annotation overlay
             needs a much larger surface); it exists so the signature is
             stable. TODO(with_dims).
-        section: optional {"plane": "front"|"top"|"right" (SolidWorks locale
-            names like "Alzado"/"Planta"/"Vista lateral" also accepted),
+        section: optional {"plane": "front"|"top"|"right" (the names in your SolidWorks UI language also accepted),
             "offset_mm": float} — render each view through a graphics CUT
             PLANE so INTERNAL cuts the outer silhouette hides (pockets,
             banded/saddle cuts, bores) become visible. offset_mm is signed
@@ -3410,9 +3403,8 @@ def hole_wizard(
             frame as list_faces), on that face. All become one feature.
             Default: one hole at face_centroid_mm.
 
-    Returns dict with name (SW-assigned, locale-dependent; e.g. 'Taladro
-    roscado M81' or 'Refrentado para tornillo con cabeza hueca de M81' on a
-    Spanish-language install), type 'hole_wizard', and dimensions
+    Returns dict with name (SW-assigned, in its UI language; the size comes
+    before a running number), type 'hole_wizard', and dimensions
     {'D1': diameter_mm, 'D2': depth_mm}.
 
     Caveat (v1 limitations):
@@ -3786,8 +3778,7 @@ def build_rectangular_pocket(
         create_sketch(plane) -> create_rectangle(corners) -> extrude_cut
 
     Args:
-        plane: Sketch plane — 'front' | 'top' | 'right' (SolidWorks locale
-            names like 'Alzado'/'Planta'/'Vista lateral' also accepted), or a
+        plane: Sketch plane — 'front' | 'top' | 'right' (the names in your SolidWorks UI language also accepted), or a
             custom plane returned by create_reference_plane (e.g. 'Plane1').
         center_x_mm, center_y_mm: Pocket center in sketch coords.
         width_mm: Pocket extent along sketch X. Must be > 0.
@@ -4047,8 +4038,8 @@ def build_closed_profile(
     extrude_sketch.
 
     Args:
-        plane: Sketch plane ('front' | 'top' | 'right', SolidWorks locale names
-            like 'Alzado'/'Planta'/'Vista lateral', or a reference-plane name).
+        plane: Sketch plane ('front' | 'top' | 'right', the names in your
+            SolidWorks UI language, or a reference-plane name).
         segments: Ordered loop. Each item is either
             {"type":"line", "x1","y1","x2","y2"} or
             {"type":"arc", "cx","cy","radius_mm","start_angle_deg",
@@ -4915,8 +4906,8 @@ def add_drill_pattern(
             counterbore accepts M5/M6/M8/M10 (no M12 in v1).
         positions_mm: [x_mm, y_mm] points in the plane/face local frame. At
             least 1; no duplicates within 0.01mm.
-        plane: 'front' | 'top' | 'right' (SolidWorks locale names like
-            'Alzado'/'Planta'/'Vista lateral' also accepted), or a user-created
+        plane: 'front' | 'top' | 'right' (the names in your SolidWorks
+            UI language also accepted), or a user-created
             plane (e.g. 'Plane1'). Mutually exclusive with face_centroid_mm.
         face_centroid_mm: Face centroid from list_faces() — mutually exclusive
             with plane. Use for face-anchored drilling (e.g. mounting holes on
@@ -5282,7 +5273,7 @@ def build_stepped_shaft(
     max_diameter_mm = float(max(diameters_mm))
 
     # Build it: axis -> sketch -> profile lines -> revolve.
-    eje = client.create_reference_axis("front", reference_2="top")
+    axis = client.create_reference_axis("front", reference_2="top")
     client.create_sketch("front")
     # Draw profile segments. Closing segment from last vertex back to (0,0)
     # lies on the rotation axis itself — SW accepts axis-coincident edges.
@@ -5292,7 +5283,7 @@ def build_stepped_shaft(
             continue  # skip degenerate zero-length segments
         client.create_line(x1, y1, x2, y2)
     feature = client.revolve_sketch(
-        axis_name=eje["name"],
+        axis_name=axis["name"],
         angle_deg=angle_deg,
         merge=merge,
     )
@@ -5300,7 +5291,7 @@ def build_stepped_shaft(
         "name": feature.name,
         "type": feature.type,
         "dimensions": feature.dimensions,
-        "axis_name": eje["name"],
+        "axis_name": axis["name"],
         "step_count": len(diameters_mm),
         "total_length_mm": total_length_mm,
         "max_diameter_mm": max_diameter_mm,
@@ -5330,8 +5321,8 @@ def build_threaded_boss(
         tap hole      -> extrude_cut    (ISO 2306 tap-drill diameter)
 
     Args:
-        plane: 'front' | 'top' | 'right' (SolidWorks locale names like
-            'Alzado'/'Planta'/'Vista lateral' also accepted), or a custom plane
+        plane: 'front' | 'top' | 'right' (the names in your SolidWorks
+            UI language also accepted), or a custom plane
             name returned by create_reference_plane.
         center_x_mm, center_y_mm: Boss center in sketch coords.
         outer_diameter_mm: Boss OD. Must be > 0 and > the tap-drill diameter
@@ -8157,7 +8148,7 @@ def verify_build_report(
     except Exception as e:  # Mass is advisory; never block the report.
         mass_props = {"error": f"{type(e).__name__}: {e}"}
     # Locale-ρ trap, surfaced AT READ TIME: no material (or a grade from a
-    # localized material DB, e.g. a Spanish-language install, that fell back)
+    # localized material DB, on an install in another language, that fell back)
     # reads as ρ=1000 (water) — mass_g is then non-physical.
     density_warning = None
     if isinstance(mass_props, dict) and "error" not in mass_props:
@@ -8401,99 +8392,6 @@ def verify_build_report(
     if images:
         return [report] + images
     return report
-
-
-# --- Informal vocabulary ------------------------------------------------------
-
-
-@mcp.tool()
-def clarify_autoparts_intent(term: str) -> dict:
-    """Devuelve interpretaciones autoparts para un término en español/spanglish.
-
-    Phase 2 / Layer 2: cuando un usuario use un término informal de
-    autopartes ('rin', 'buje', 'soporte', 'brida', 'cubo', 'flecha',
-    'polea', 'tapa', 'caja', 'gancho', 'balero', etc.) y necesites
-    confirmar qué arquetipo geométrico quiere ANTES de proponer un
-    plan, llama esta herramienta para obtener el mapeo curado.
-
-    Devuelve:
-      - primary_archetype: la interpretación más común
-      - alternative_archetypes: otras lecturas razonables
-      - typical_dimensions: rangos esperados (mm/grados/conteos)
-      - disambiguation_question: pregunta exacta para el usuario
-
-    [en: Look up an informal Mexican-Spanish autoparts term and get
-    its curated geometric interpretation — primary archetype +
-    alternatives + typical dim ranges + a ready-to-ask
-    disambiguation question — use it to ground your interpretation when the
-    user's request hinges on an ambiguous term. v1 vocabulary is
-    Mexican-Spanish-specific and fixed in code; v1.1 may make it
-    customer-extensible.]
-
-    Args:
-        term: The Spanish / Spanglish term to look up. Case- and
-            accent-insensitive ('Rin', 'rin', 'RIN' all match).
-
-    Returns:
-        On match:
-            {
-              "term": str,                        # canonical spelling
-              "primary_archetype": str,           # internal handle
-              "primary_description": str,         # Spanish description
-              "alternative_archetypes": [str, ...],
-              "alternative_descriptions": [str, ...],
-              "typical_dimensions": {key: [min, max], ...},
-              "disambiguation_question": str,
-              "notes": str,
-              "found": True,
-            }
-        On miss:
-            {
-              "term": str,
-              "found": False,
-              "fallback": str,                    # what to do instead
-              "available_terms": [str, ...],      # what IS in the glossary
-            }
-
-    Caveat: this v1 vocabulary is Mexican-Spanish autoparts only.
-    Argentine, Brazilian, or Peninsular Spanish usage may differ.
-    Customers wanting their own vocabulary need v1.1 customer-config
-    support.
-
-    Caveat: NOT all terms have a clean primary archetype. Generic
-    terms like 'soporte', 'caja', 'balero', 'tornillo', 'rosca' map
-    to 'ambiguous' or 'needs_custom_modeling' — use the
-    disambiguation_question to narrow down.
-
-    Example — disambiguating 'rin' before building geometry:
-        intent = clarify_autoparts_intent("rin")
-        # → primary_archetype="wheel_rim",
-        #   alternatives=["wheel_hub_disc", "brake_rotor"],
-        #   typical_dimensions={od_mm: [330, 560], pcd_mm: [98, 120], ...}
-        # Use the disambiguation_question to confirm the reading with
-        # the user before any geometry runs.
-    """
-    from . import vocabulary as _vocab
-
-    if not isinstance(term, str) or not term.strip():
-        raise ValueError("term must be a non-empty string")
-
-    entry = _vocab.lookup(term)
-    if entry is None:
-        return {
-            "term": term,
-            "found": False,
-            "fallback": (
-                "Término no encontrado en el glosario v1. Para piezas "
-                "no cubiertas, interpreta tú la pieza y confirma con el "
-                "usuario antes de modelar. [en: term not in v1 glossary — "
-                "interpret the part yourself and confirm with the user "
-                "before modeling.]"
-            ),
-            "available_terms": _vocab.all_terms(),
-        }
-    return _vocab.to_dict(entry)
-
 
 
 # --- PDM-lite: local part-knowledge index -----------------------------------

@@ -73,7 +73,7 @@ _SW_COMP_STATE_SUPPRESSED = 0
 _SW_COMP_STATE_LIGHTWEIGHT = 1
 _SW_COMP_STATE_RESOLVED = 2
 
-# swAddComponentConfigOptions_e — verified empirically against SW Spanish 2024:
+# swAddComponentConfigOptions_e — verified empirically against SW 2024:
 # 0 = use the source document's currently-selected configuration. (1 silently
 # fails for AddComponent5 in this binding.)
 _SW_ADD_COMP_CURRENT_CONFIG = 0
@@ -83,7 +83,7 @@ _SW_ADD_COMP_CURRENT_CONFIG = 0
 # Protocol stays mm-native.
 _M_PER_MM = 0.001
 
-# swStandardViews_e — verified empirically against SW 2026 ES.
+# swStandardViews_e — verified empirically against SW 2026.
 # CRITICAL: passed to ShowNamedView2("", id). The NAME form
 # ShowNamedView2("*Front", -1) silently NO-OPS under this late binding
 # (every "view" came out as the current orientation); the numeric ID
@@ -117,7 +117,7 @@ _DEFAULT_VIEWS = ("iso", "front", "top", "right")
 # captures the PRIOR view's frame (the pipeline lags ~one capture —
 # verified live: <1.0s gives non-deterministic 1–3/4 distinct views;
 # 1.0s with a message pump before and after gives a stable 4/4 across
-# repeated runs on SW 2026 ES). 4 views ≈ 4s — acceptable for a
+# repeated runs on SW 2026). 4 views ≈ 4s — acceptable for a
 # verification step that prevents unwinding ten wrong feature calls.
 # MCP_CAD_VIEW_SETTLE_SEC overrides (slower machine still aliasing →
 # raise it; fast machine → lower it ONLY if every requested view still
@@ -152,17 +152,13 @@ def _resolve_views(views: list[str] | None) -> list[str]:
     return resolved
 
 
-_SECTION_PLANES = {
-    "front": "front", "alzado": "front",
-    "top": "top", "planta": "top",
-    "right": "right", "vista lateral": "right",
-}
+_SECTION_PLANES = {"front": "front", "top": "top", "right": "right"}
 
 
 def _validate_section_spec(section: dict | None) -> tuple[str, float] | None:
     """Validate a capture_views `section` spec → (plane, offset_mm) or None.
 
-    section = {"plane": front|top|right (or a UI-locale alias), "offset_mm": float}.
+    section = {"plane": front|top|right, "offset_mm": float}.
     A section renders each view through a graphics cut plane so internal cuts
     (pockets, banded/saddle cuts, bores) that the outer silhouette OCCLUDES become
     visible — the comparison a standard projection cannot show. offset_mm is the
@@ -175,8 +171,7 @@ def _validate_section_spec(section: dict | None) -> tuple[str, float] | None:
     plane_raw = section.get("plane")
     if not isinstance(plane_raw, str) or plane_raw.strip().lower() not in _SECTION_PLANES:
         raise ValueError(
-            "section.plane must be front/top/right (or Alzado/Planta/Vista "
-            f"lateral); got {plane_raw!r}"
+            f"section.plane must be front/top/right; got {plane_raw!r}"
         )
     offset_raw = section.get("offset_mm", 0.0)
     if isinstance(offset_raw, bool) or not isinstance(offset_raw, (int, float)):
@@ -294,7 +289,7 @@ _TYPE_MAP = {
     # Cut-Extrude features: SW returns "ICE" (Insert Cut Extrude) on the
     # live binding; "Cut-Extrude" is kept for older SW versions that may
     # have used the human-readable name. Both map to the same logical
-    # type. Verified empirically against SW 2026 ES via diag_typenames.py.
+    # type. Verified empirically against SW 2026 via diag_typenames.py.
     # PR #10 documented the missing "ICE" entry as a known follow-up;
     # this is the fix.
     "ICE": "cut_extrude",
@@ -528,7 +523,7 @@ _SW_BODY_TYPE_SOLID = 0
 _SW_MARK_REF_GEOMETRY = 32
 
 # Mark value for Feature Scope body pre-selection (UseAutoSelect=False path).
-# Verified empirically against SW Spanish 2024: Mark=8 is what FeatureCut4
+# Verified empirically against SW 2024: Mark=8 is what FeatureCut4
 # actually honors. Community docs (cadbooster.com, "Selections in the SW API
 # part 8") claim Mark=1 — that fails in this binding/version. Marks 1, 2, 4,
 # and 16 all produce FeatureCut4 returning None; only Mark=8 succeeds.
@@ -546,7 +541,7 @@ _START_CONDITION_TO_T0 = {
 }
 
 # swRefPlaneReferenceConstraint_e — flag values for InsertRefPlane's
-# Constraint1 argument. Verified live against SW Spanish 2024 by sweeping
+# Constraint1 argument. Verified live against SW 2024 by sweeping
 # values 1..64 and observing where the resulting plane actually lands when
 # called as InsertRefPlane(constraint, distance_m, 0, 0.0, 0, 0.0):
 #   - 1, 2, 3, 16, 32, 64 → InsertRefPlane returns None (rejected)
@@ -570,7 +565,7 @@ _SW_REF_PLANE_OFFSET = 8     # offset/distance constraint (verified live)
 _SW_REF_PLANE_FLIP = 256
 
 # swAxisType_e — used by IModelDoc2.InsertAxis2 (NOT FeatureManager — verified
-# live against SW Spanish 2024: InsertAxis2 lives on IModelDoc2, not
+# live against SW 2024: InsertAxis2 lives on IModelDoc2, not
 # IFeatureManager). Type=1 with one or two pre-selected references creates
 # the axis. Empirically Type=1 with two planes selected creates the axis at
 # their intersection (the "two-plane intersection" case in the SW UI).
@@ -579,12 +574,12 @@ _SW_REF_PLANE_FLIP = 256
 _SW_REF_AXIS_TYPE_ONE_OBJECT = 1
 
 # swFeatureNameID_e — used by IFeatureManager.CreateDefinition. Verified
-# empirically on SW Spanish 2024 by enumerating valid input integers and
+# empirically on SW 2024 by enumerating valid input integers and
 # probing the resulting feature-data object's properties.
 _SW_FM_CIR_PATTERN = 5    # has Spacing/TotalInstances/EqualSpacing
 _SW_FM_L_PATTERN = 6      # has D1Spacing/D1TotalInstances
 
-# IEdge / ICurve / IVertex DISPIDs — verified empirically on SW Spanish 2024
+# IEdge / ICurve / IVertex DISPIDs — verified empirically on SW 2024
 # via _oleobj_.GetIDsOfNames probing. Late binding can't expose any of these
 # directly ("Member not found"), but DISPID + InvokeTypes works.
 _DISPID_IEDGE_GET_CURVE = 1
@@ -595,7 +590,7 @@ _DISPID_ICURVE_IS_CIRCLE = 4
 # ICurve.CircleParams — property-get returning [Cx,Cy,Cz, Ax,Ay,Az, R] (meters,
 # axis unit). DISPID is probed lazily via GetIDsOfNames the first time a circle
 # edge is read, then cached here, because the value can differ across SW
-# builds. Verified live on SW 2026 ES (dispid=2): a Ø30 edge returns R=0.015.
+# builds. Verified live on SW 2026 (dispid=2): a Ø30 edge returns R=0.015.
 # Sentinel states: None = not yet probed, -1 = unreachable on this binding
 # (degrade — circle center/radius stay None, callers fall back to edge_indices).
 _DISPID_ICURVE_CIRCLE_PARAMS: int | None = None
@@ -603,7 +598,7 @@ _DISPID_ICURVE_CIRCLE_PARAMS: int | None = None
 # IFace2 / ISurface DISPIDs — same wall as the IEdge family. Late binding
 # raises "Member not found" on every method-style call (e.g.
 # `face.GetSurface`, `surf.IsPlane`); DISPID + InvokeTypes works. Probed
-# empirically on SW Spanish 2024 via _oleobj_.GetIDsOfNames against a
+# empirically on SW 2024 via _oleobj_.GetIDsOfNames against a
 # block face. Used by list_faces for the face-type / normal / area
 # fallback that Milestone 2b couldn't reach.
 _DISPID_IFACE_GET_SURFACE = 3
@@ -627,7 +622,7 @@ _DISPID_ISURFACE_CYLINDER_PARAMS: int | None = None
 # hole is misreported blind.
 _DISPID_ISURFACE_CONE_PARAMS: int | None = None
 
-# IComponent2.GetBody — DISPID 6 (verified live, SW 2026 ES via GetIDsOfNames).
+# IComponent2.GetBody — DISPID 6 (verified live, SW 2026 via GetIDsOfNames).
 # Same wall as the IEdge/IFace family: late binding raises "Member not found" when
 # GetBody is invoked BY NAME (comp.GetBody()), even though GetIDsOfNames resolves
 # the DISPID — so the component BODY (needed for face-position mate resolution) must
@@ -693,7 +688,7 @@ _HOLE_WIZARD5_ARGS = (
 # Temp\gen_py\3.14\4687F359-...x0x34x0.py. NOTE: earlier web research had
 # wrong values for Tap/PipeTap; the typelib is authoritative. Only the
 # values the tool surface uses are mirrored here. Do NOT add swWzdHole (=2,
-# plain drilled / clearance): it DOES NOT WORK via API on the SW 2026 ES
+# plain drilled / clearance): it DOES NOT WORK via API on the SW 2026
 # install (verified empirically against all FTI 0..250) — use
 # add_bolt_circle / extrude_cut instead for clearance through-holes.
 _SW_WZD_COUNTERBORE = 0
@@ -902,47 +897,34 @@ _INSERT_CUT_SWEPT5_ARGS = (
     (3, 1),                              # Direction
 )
 
-# SolidWorks UI-locale aliases for the default reference planes (e.g. a
-# Spanish-language install): Alzado=Front, Planta=Top, Vista lateral=Right.
-_REFERENCE_PLANES_ES = {
-    "front": "Alzado",
-    "top":   "Planta",
-    "right": "Vista lateral",
-}
-_VALID_PLANE_NAMES = tuple(_REFERENCE_PLANES_ES.keys()) + tuple(_REFERENCE_PLANES_ES.values())
-
-# Cross-locale synonyms per canonical plane key. Plane names are stored in the
-# DOCUMENT (not the install), so a localized SW routinely opens parts that carry
-# "Front Plane"/"Top Plane"/"Right Plane" (imported files, English templates).
-# Selection helpers walk these candidates in order; first selectable name wins.
+# The 3 default planes. A document names them in the language it was made in, so
+# the live driver finds them by their place in the feature tree (see
+# WinComSolidWorksClient._plane_candidates); these are the English names.
+_DEFAULT_PLANES = ("front", "top", "right")  # their order in every feature tree
 _PLANE_SYNONYMS = {
-    "front": ("Alzado", "Front Plane", "Front"),
-    "top":   ("Planta", "Top Plane", "Top"),
-    "right": ("Vista lateral", "Right Plane", "Right"),
+    "front": ("Front Plane", "Front"),
+    "top":   ("Top Plane", "Top"),
+    "right": ("Right Plane", "Right"),
 }
 
-
-# Every spelling of the 3 default planes accepted across locales, lowercased.
-# The mock validates against this so the dual-input plane-name contract stays
-# aligned with the WinCom candidate walk below.
+# Every spelling of the 3 default planes, lowercased; the mock validates against it.
 _PLANE_NAME_ALIASES = frozenset(
     set(_PLANE_SYNONYMS)
     | {c.lower() for cands in _PLANE_SYNONYMS.values() for c in cands}
 )
 
 
+def _default_plane_key(name: str) -> str | None:
+    """"front" / "top" / "right" when the name means a default plane, else None."""
+    key = (name or "").strip().lower().removesuffix(" plane")
+    return key if key in _PLANE_SYNONYMS else None
+
+
 def _plane_name_candidates(name: str) -> list[str]:
-    """Ordered selection candidates for a plane name: locale synonyms when the
-    name maps to a canonical front/top/right key, then the raw name itself
-    (covers user-named planes like "Plano1" and per-document stored names)."""
-    key = (name or "").strip().lower()
-    if key in ("alzado", "front plane"):
-        key = "front"
-    elif key in ("planta", "top plane"):
-        key = "top"
-    elif key in ("vista lateral", "right plane"):
-        key = "right"
-    candidates = list(_PLANE_SYNONYMS.get(key, ()))
+    """Ordered selection candidates for a plane name: the English names when it means
+    a default plane, then the raw name itself (covers user-named planes like "Plane1"
+    and a document's own names)."""
+    candidates = list(_PLANE_SYNONYMS.get(_default_plane_key(name), ()))
     if name and name.lower() not in (c.lower() for c in candidates):
         candidates.append(name)
     return candidates
@@ -969,7 +951,7 @@ _SKETCH_RELATION_ARITY = {
 }
 
 # Feature-tree "rollback" is implemented via IFeature.SetSuppression2 (suspend /
-# restore), NOT IFeatureManager.EditRollback. Live probing on SW 2026 ES
+# restore), NOT IFeatureManager.EditRollback. Live probing on SW 2026
 # (tools/com_probe*.py) showed EditRollback(action, name) returns True but
 # leaves the rollback bar in place (no-op) for every action code, and
 # GetRollbackBarPosition isn't exposed to detect the no-op. SetSuppression2
@@ -1090,7 +1072,7 @@ def _invoke_dispid(obj, member: str, default_dispid: int, flags: int = 1):
 # fresh GetActiveObject. Distinct from ordinary API failures (a feature call
 # returning None, a bad selection): those are NOT retried, only a dead channel
 # is. Kept permissive on purpose; narrow against live evidence (a kill-test
-# logs the exact code SW 2026 ES emits) rather than guessing it away.
+# logs the exact code SW 2026 emits) rather than guessing it away.
 #   0x800706BA RPC_S_SERVER_UNAVAILABLE  — server process gone
 #   0x80010108 RPC_E_DISCONNECTED        — object disconnected from clients
 #   0x800706BE RPC_S_CALL_FAILED         — the remote call failed mid-flight
@@ -1694,7 +1676,7 @@ def _compute_sketch_axes_from_normal(
     sketch X and Y axes as world-coord unit vectors using SolidWorks'
     right-hand-rule convention.
 
-    SW convention (verified empirically against live SW 2024 ES):
+    SW convention (verified empirically against live SW 2024):
 
       - sketch X is `world_Y × n` normalized — i.e. the projection of
         a vector "rightward" in the natural face view.
@@ -2233,8 +2215,8 @@ def _sketch_state_note(active: bool, name: str | None, expected: str | None) -> 
     AFTER the failure — never an assumed re-open. The C# add-in emits the
     same shape: 'sketch_state: active=<true|false> name=<name|none>'."""
     state = f"sketch_state: active={'true' if active else 'false'} name={name or 'none'}"
-    # "Croquis?" = open but its name is unreadable: can't prove it differs.
-    if active and (expected is None or name in (expected, "Croquis?")):
+    # "Sketch?" = open but its name is unreadable: can't prove it differs.
+    if active and (expected is None or name in (expected, "Sketch?")):
         return f"{state}. Sketch '{name}' is open for editing."
     if active:
         return f"{state}. A different sketch is open (not '{expected}')."
@@ -2708,7 +2690,7 @@ def _describe_feature_from_features(feature_name: str, features, source: str) ->
 
 
 def _norm_material_text(text: str) -> str:
-    """Casefold + strip diacritics so 'aleacion' matches 'Aleación' (UI-locale names)."""
+    """Casefold + strip diacritics so accents never decide a match (UI-locale names)."""
     decomposed = unicodedata.normalize("NFD", text)
     return "".join(c for c in decomposed if not unicodedata.combining(c)).casefold()
 
@@ -2794,37 +2776,6 @@ def _build_materials_result(
     }
 
 
-# SolidWorks UI-locale aliases for common system materials: English name ->
-# the name a Spanish-language install uses. A HINT table only: an
-# alias is applied solely when it is present in the install's live catalog
-# (list_materials), so an entry can never invent a material. Literal
-# translations — a wrong entry is inert (absent from the catalog), not harmful.
-_MATERIAL_ALIASES_EN_ES = {
-    "Alloy Steel": "Acero aleado",
-    "Alloy Steel (SS)": "Acero aleado (SN)",
-    "Cast Alloy Steel": "Acero aleado fundido",
-    "Cast Carbon Steel": "Acero al carbono fundido",
-    "Plain Carbon Steel": "Acero al carbono no aleado",
-    "Cast Stainless Steel": "Acero inoxidable fundido",
-    "Wrought Stainless Steel": "Acero inoxidable forjado",
-    "AISI 1045 Steel": "Acero AISI 1045",
-    "1060 Alloy": "Aleación 1060",
-    "6061 Alloy": "Aleación 6061",
-    "6061-T6 Aluminum": "Aleación 6061-T6",
-    "6061-T6 (SS)": "Aleación 6061-T6 (SN)",
-    "7075-T6 (SS)": "Aleación 7075-T6 (SN)",
-    "Gray Cast Iron": "Fundición gris",
-    "Ductile Iron": "Fundición dúctil",
-    "Malleable Cast Iron": "Fundición maleable",
-    "Brass": "Latón",
-    "Copper": "Cobre",
-}
-_MATERIAL_ALIASES_NORM: dict[str, str] = {}
-for _en, _es in _MATERIAL_ALIASES_EN_ES.items():
-    _MATERIAL_ALIASES_NORM[_norm_material_text(_en)] = _es
-    _MATERIAL_ALIASES_NORM[_norm_material_text(_es)] = _en
-
-
 def _material_catalog_names(listing: dict) -> list[str]:
     """Flatten a list_materials result into its material names (dedup, ordered)."""
     names: list[str] = []
@@ -2837,23 +2788,11 @@ def _material_catalog_names(listing: dict) -> list[str]:
 
 
 def _material_alias_for(name: str, catalog: list[str]) -> str | None:
-    """Deterministic locale alias for `name` that EXISTS in `catalog`, else None:
-    (1) the same name modulo case/accents, (2) the UI-locale alias table, (3) the
-    "(SS)"<->"(SN)" suffix swap. Never returns a name absent from the catalog."""
+    """The catalog's own spelling of `name` when only case or accents differ, else
+    None. Never returns a name absent from the catalog."""
     by_norm = {_norm_material_text(c): c for c in catalog}
-    norm = _norm_material_text(name.strip())
-    hit = by_norm.get(norm)
-    if hit is not None:
-        return hit if hit != name else None
-    alias = _MATERIAL_ALIASES_NORM.get(norm)
-    if alias is not None and _norm_material_text(alias) in by_norm:
-        return by_norm[_norm_material_text(alias)]
-    for a, b in (("(ss)", "(sn)"), ("(sn)", "(ss)")):
-        if norm.endswith(a):
-            swapped = by_norm.get(norm[: -len(a)] + b)
-            if swapped is not None:
-                return swapped
-    return None
+    hit = by_norm.get(_norm_material_text(name.strip()))
+    return hit if hit != name else None
 
 
 def _closest_material_names(name: str, catalog: list[str], n: int = 5) -> list[str]:
@@ -2872,10 +2811,9 @@ _MATERIAL_NOT_APPLIED_EN = "did not apply material"
 
 
 def apply_material_with_alias(client, name: str, database_path: str | None = None) -> dict:
-    """set_material with a deterministic locale fallback, shared by every backend:
-    try `name`; if SolidWorks does not apply it, retry ONCE with the catalog's
-    known UI-locale alias (e.g. 'Alloy Steel' -> 'Acero aleado' on a
-    Spanish-language install).
+    """set_material with one deterministic retry, shared by every backend: try
+    `name`; if SolidWorks does not apply it, retry ONCE with the catalog's own
+    spelling when only case or accents differ.
     On a miss, raise listing the closest catalog names — never an invented one.
     Every raise carries the backend's own error text (incl. the material that
     is currently applied), flattened to one line."""
@@ -2906,7 +2844,7 @@ def apply_material_with_alias(client, name: str, database_path: str | None = Non
             closest = _closest_material_names(name, catalog)
             raise SolidWorksError(
                 f"SolidWorks did not apply material {name!r} and the catalog "
-                f"has no alias for it. Closest: {closest}. Pass a "
+                f"does not have it. Closest: {closest}. Pass a "
                 f"list_materials name verbatim. Detail: {first_detail}"
             ) from first
         try:
@@ -3442,8 +3380,8 @@ class SolidWorksClient(Protocol):
 
     def sweep_sketch(
         self,
-        profile_sketch_name: str,                # closed sketch (e.g. "Croquis1")
-        path_sketch_name: str,                   # open or closed path (e.g. "Croquis2")
+        profile_sketch_name: str,                # closed sketch (e.g. "Sketch1")
+        path_sketch_name: str,                   # open or closed path (e.g. "Sketch2")
         *,
         merge: bool = True,
     ) -> Feature: ...
@@ -3566,7 +3504,7 @@ class MockSolidWorksClient:
         # that single-table semantics. Keys are names ("A", "B", "C"); values
         # are GlobalVariable instances with their current value+units+index.
         self._mock_global_variables: dict[str, GlobalVariable] = {}
-        # Sketch dimensions, keyed by full path "Dn@Croquis1". Each entry is
+        # Sketch dimensions, keyed by full path "Dn@Sketch1". Each entry is
         # {"value_mm": float, "entity_x_mm": float, "entity_y_mm": float,
         #  "entity_z_mm": float}. Counter per sketch tracks D-index assignment.
         self._mock_sketch_dimensions: dict[str, dict] = {}
@@ -3615,7 +3553,7 @@ class MockSolidWorksClient:
                 feature_name, dimension_name, new_value_mm
             )
         # Sketch-dimension routing: feature_name might be a sketch name
-        # (e.g., "Croquis1") and the dim's full path "Dn@Croquis1" lives in
+        # (e.g., "Sketch1") and the dim's full path "Dn@Sketch1" lives in
         # _mock_sketch_dimensions. Check there first so callers of
         # add_sketch_dimension can roundtrip via modify_dimension uniformly.
         full_path = f"{dimension_name}@{feature_name}"
@@ -3920,7 +3858,7 @@ class MockSolidWorksClient:
                 "Cannot add sketch dimension: no sketch is open. "
                 "Call create_sketch or create_sketch_on_face first."
             )
-        sketch_name = self._mock_active_sketch or "Croquis1"
+        sketch_name = self._mock_active_sketch or "Sketch1"
         counter = self._mock_sketch_dim_counters.get(sketch_name, 0) + 1
         self._mock_sketch_dim_counters[sketch_name] = counter
         dim_name = f"D{counter}@{sketch_name}"
@@ -3951,7 +3889,7 @@ class MockSolidWorksClient:
                 "Cannot add sketch chamfer: no sketch is open. "
                 "Call create_sketch or create_sketch_on_face first."
             )
-        sketch_name = self._mock_active_sketch or "Croquis1"
+        sketch_name = self._mock_active_sketch or "Sketch1"
         entry = {
             "sketch_name": sketch_name,
             "line1_x_mm": float(line1_x_mm),
@@ -3982,7 +3920,7 @@ class MockSolidWorksClient:
                 "Cannot add sketch fillet: no sketch is open. "
                 "Call create_sketch or create_sketch_on_face first."
             )
-        sketch_name = self._mock_active_sketch or "Croquis1"
+        sketch_name = self._mock_active_sketch or "Sketch1"
         entry = {
             "sketch_name": sketch_name,
             "line1_x_mm": float(line1_x_mm),
@@ -4020,7 +3958,7 @@ class MockSolidWorksClient:
                 f"relation {rel!r} needs {expected} entity point(s); "
                 f"got {len(pts)}"
             )
-        sketch_name = self._mock_active_sketch or "Croquis1"
+        sketch_name = self._mock_active_sketch or "Sketch1"
         entry = {
             "relation": rel,
             "constraint": _SKETCH_RELATION_MAP[rel],
@@ -4351,7 +4289,7 @@ class MockSolidWorksClient:
             )
         # Derive a display title from the path's stem.
         leaf = path.replace("\\", "/").rsplit("/", 1)[-1]
-        stem = leaf.rsplit(".", 1)[0] or "Pieza1"
+        stem = leaf.rsplit(".", 1)[0] or "Part1"
         # Reset state to a "doc-just-opened" snapshot. The Mock tracks
         # one part at a time, so opening a doc replaces what's there —
         # parallel to SW activating the newly opened doc.
@@ -4435,7 +4373,7 @@ class MockSolidWorksClient:
         # and material state are cleared so a stale sketch can't bleed
         # into the new document.
         self._part = PartInfo(
-            name="Pieza1", is_modified=False, features=[], bodies=[]
+            name="Part1", is_modified=False, features=[], bodies=[]
         )
         self._reset_mock_document_state()
         self._mock_saved_path = ""
@@ -4515,7 +4453,7 @@ class MockSolidWorksClient:
         is_known_ref = plane_name in self._mock_reference_planes
         if not is_default and not is_known_ref:
             raise ValueError(
-                f"plane_name must be one of {_VALID_PLANE_NAMES} or a name "
+                f"plane_name must be one of {_DEFAULT_PLANES} or a name "
                 f"returned by a prior create_reference_plane call; "
                 f"got {plane_name!r}"
             )
@@ -4537,7 +4475,7 @@ class MockSolidWorksClient:
         self._mock_in_sketch_mode = True
         self._mock_sketch_origin = origin
         self._mock_sketch_counter += 1
-        sketch_name = f"Croquis{self._mock_sketch_counter}"
+        sketch_name = f"Sketch{self._mock_sketch_counter}"
         self._mock_active_sketch = sketch_name
         self._mock_sketch_rectangles = []
         self._mock_sketch_circles = []
@@ -4563,11 +4501,11 @@ class MockSolidWorksClient:
         return _sketch_state_note(*self._mock_sketch_state(), self._mock_active_sketch)
 
     def edit_sketch(self, sketch_name: str) -> dict:
-        # Accept any Croquis{n} produced this session (1 <= n <= counter).
+        # Accept any Sketch{n} produced this session (1 <= n <= counter).
         valid = False
-        if sketch_name.startswith("Croquis"):
+        if sketch_name.startswith("Sketch"):
             try:
-                idx = int(sketch_name[len("Croquis"):])
+                idx = int(sketch_name[len("Sketch"):])
                 valid = 1 <= idx <= self._mock_sketch_counter
             except ValueError:
                 valid = False
@@ -4721,12 +4659,12 @@ class MockSolidWorksClient:
         elif offset_from is not None:
             # Mirror the live behavior: locale keywords resolve through the
             # synonym table; any other non-empty string is accepted verbatim
-            # (plane names are per-document — e.g. "Top Plane", "Plano1").
+            # (plane names are per-document — e.g. "Top Plane", "Plane1").
             candidates = _plane_name_candidates(offset_from)
             if not candidates:
                 raise ValueError(
                     f"offset_from must be a plane name (e.g. "
-                    f"{sorted(_VALID_PLANE_NAMES)} or a document plane name); "
+                    f"{sorted(_DEFAULT_PLANES)} or a document plane name); "
                     f"got {offset_from!r}"
                 )
             parent = candidates[0]
@@ -4736,12 +4674,12 @@ class MockSolidWorksClient:
             match = self._find_mock_face_by_centroid(
                 face_centroid_mm, unique=False
             )
-            parent = f"Cara@{match['body_name']}"
+            parent = f"Face@{match['body_name']}"
 
         if not hasattr(self, "_mock_ref_plane_counter"):
             self._mock_ref_plane_counter = 0
         self._mock_ref_plane_counter += 1
-        plane_name = f"Plano{self._mock_ref_plane_counter}"
+        plane_name = f"Plane{self._mock_ref_plane_counter}"
         self._mock_reference_planes.add(plane_name)
         return {
             "name": plane_name,
@@ -4766,7 +4704,7 @@ class MockSolidWorksClient:
         if not hasattr(self, "_mock_ref_axis_counter"):
             self._mock_ref_axis_counter = 0
         self._mock_ref_axis_counter += 1
-        axis_name = f"Eje{self._mock_ref_axis_counter}"
+        axis_name = f"Axis{self._mock_ref_axis_counter}"
         self._mock_reference_axes.add(axis_name)
         self._last_create_reference_axis = {
             "reference_name": reference_name,
@@ -4918,7 +4856,7 @@ class MockSolidWorksClient:
         else:
             # Arc-only sketch — should be rare; use the chord length.
             d2 = self._mock_sketch_arcs[0].get("length_mm", 0.0)
-        feature_name = f"Saliente-Extruir{1 + sum(1 for f in self._part.features if f.type == 'boss_extrude')}"
+        feature_name = f"Boss-Extrude{1 + sum(1 for f in self._part.features if f.type == 'boss_extrude')}"
         feat = Feature(
             name=feature_name,
             type="boss_extrude",
@@ -4983,7 +4921,7 @@ class MockSolidWorksClient:
             )
         # Mock doesn't model 3D geometry, so we don't validate that the sketch
         # actually intersects existing solid material — just record the cut.
-        feature_name = f"Cut-Extruir{1 + sum(1 for f in self._part.features if f.type == 'cut_extrude')}"
+        feature_name = f"Cut-Extrude{1 + sum(1 for f in self._part.features if f.type == 'cut_extrude')}"
         # The Feature dimensions dict carries D1 the way SW exposes it (depth
         # for blind/mid_plane/offset_from_surface; 0.0 otherwise). end_condition,
         # reference_name, target_bodies, offset_reverse, and reverse_direction
@@ -5110,7 +5048,7 @@ class MockSolidWorksClient:
             raise ValueError(
                 f"angle_deg must be in (0, 90); got {angle_deg}"
             )
-        feature_name = f"Chaflán{1 + sum(1 for f in self._part.features if f.type == 'chamfer')}"
+        feature_name = f"Chamfer{1 + sum(1 for f in self._part.features if f.type == 'chamfer')}"
         feat = Feature(
             name=feature_name,
             type="chamfer",
@@ -5153,7 +5091,7 @@ class MockSolidWorksClient:
         self._resolve_mock_circles(edge_circles)
         if radius_mm <= 0:
             raise ValueError(f"radius_mm must be positive; got {radius_mm}")
-        feature_name = f"Redondeo{1 + sum(1 for f in self._part.features if f.type == 'fillet')}"
+        feature_name = f"Fillet{1 + sum(1 for f in self._part.features if f.type == 'fillet')}"
         feat = Feature(
             name=feature_name,
             type="fillet",
@@ -5364,7 +5302,7 @@ class MockSolidWorksClient:
                 "Active sketch has no profile. Add lines / arcs / a "
                 "rectangle / a circle before calling revolve_sketch."
             )
-        feature_name = f"Revolución{1 + sum(1 for f in self._part.features if f.type == 'boss_revolve')}"
+        feature_name = f"Revolve{1 + sum(1 for f in self._part.features if f.type == 'boss_revolve')}"
         feat = Feature(
             name=feature_name,
             type="boss_revolve",
@@ -5409,7 +5347,7 @@ class MockSolidWorksClient:
                 "Active sketch has no profile. Add a closed contour before "
                 "calling revolve_cut."
             )
-        feature_name = f"CortarRevolución{1 + sum(1 for f in self._part.features if f.type == 'cut_revolve')}"
+        feature_name = f"Cut-Revolve{1 + sum(1 for f in self._part.features if f.type == 'cut_revolve')}"
         feat = Feature(
             name=feature_name,
             type="cut_revolve",
@@ -5484,7 +5422,7 @@ class MockSolidWorksClient:
             )
         previous_name = self._mock_material[0] if self._mock_material else None
         resolved_db = database_path or ""
-        # Behave like a localized (e.g. Spanish-language) install: only a name present in the
+        # Behave like a real install: only a name present in the
         # (mock) catalog applies; anything else is SW's "not applied" failure,
         # which apply_material_with_alias turns into a catalog alias retry.
         catalog = _material_catalog_names(
@@ -5502,28 +5440,27 @@ class MockSolidWorksClient:
             "database": resolved_db,
         }
 
-    # Fixed fake catalog mirroring a Spanish-language install's system DB (UI-locale
-    # names; accented classification names exercise the diacritic-insensitive query).
+    # Fixed fake catalog in the shape of an install's system DB plus a custom one.
     _MOCK_MATERIAL_DBS: list[tuple[str, dict[str, list[str]]]] = [
         (
             r"C:\mock\sldmaterials\solidworks materials.sldmat",
             {
-                "Acero": [
+                "Steel": [
                     "AISI 1020",
-                    "Acero AISI 1045",
-                    "Acero aleado",
-                    "Acero al carbono fundido",
+                    "AISI 1045 Steel",
+                    "Alloy Steel",
+                    "Cast Carbon Steel",
                 ],
-                "Aleaciones de aluminio": [
-                    "Aleación 6061-T6",
-                    "Aleación 7075-T6 (SN)",
+                "Aluminum Alloys": [
+                    "6061-T6 Aluminum",
+                    "7075-T6 (SS)",
                 ],
-                "Plásticos": ["Nylon 6/10", "ABS"],
+                "Plastics": ["Nylon 6/10", "ABS"],
             },
         ),
         (
-            r"C:\mock\sldmaterials\materiales personalizados.sldmat",
-            {"Aceros del taller": ["Acero 4140 templado"]},
+            r"C:\mock\sldmaterials\custom materials.sldmat",
+            {"Shop Steels": ["4140 Steel, hardened"]},
         ),
     ]
 
@@ -5773,12 +5710,11 @@ class MockSolidWorksClient:
         diameter_mm = _MOCK_HOLE_DIAMETER_MM[(hole_type, size)]
         d2_mm = float(depth_mm) if end_condition == "blind" else 0.0
 
-        # Feature naming mirrors the names a Spanish-language SW install
-        # produces (UI-locale names) so docstring examples line up.
+        # Feature naming follows an English SW install, as the docstrings do.
         # Count by name prefix — dimensions must stay float-only (list_dimensions
         # calls float() on every value).
-        prefix = {"tap": "Taladro roscado", "countersink": "Avellanado"}.get(
-            hole_type, "Refrentado"
+        prefix = {"tap": "Tapped Hole", "countersink": "Countersink"}.get(
+            hole_type, "Counterbore"
         )
         n_existing = sum(
             1 for f in self._part.features
@@ -5932,7 +5868,7 @@ class MockSolidWorksClient:
         merge: bool = True,
     ) -> Feature:
         _validate_loft(profile_sketch_names, guide_sketch_names)
-        feat = self._mock_feature("Recubrir", "cut_loft" if cut else "boss_loft")
+        feat = self._mock_feature("Loft", "cut_loft" if cut else "boss_loft")
         if not cut and (not self._part.bodies or not merge):
             self._part.bodies.append(feat.name)
         self._last_loft = {
@@ -6845,7 +6781,7 @@ class WinComSolidWorksClient:
         # geometry matches the desired dimension exactly. SetSystemValue3
         # updates the sketch in place without exiting it — we deliberately
         # do NOT call EditRebuild3 here because rebuild EXITS the sketch on
-        # SW 2026 ES, blocking subsequent add_sketch_dimension calls on the
+        # SW 2026, blocking subsequent add_sketch_dimension calls on the
         # same sketch. The next sketch-exit op (extrude_sketch, extrude_cut,
         # etc.) will trigger the rebuild that locks in the new dim value.
         param = model.Parameter(dim_name)
@@ -7028,7 +6964,7 @@ class WinComSolidWorksClient:
         segment by a point on it, then ModelDoc2.SketchAddConstraints with
         the mapped sg* constant. This is the piece that lets a sketch become
         FULLY DEFINED so it stops drifting 1-2 mm under SW's auto-relations.
-        No rebuild (rebuild exits the sketch on SW 2026 ES); the next
+        No rebuild (rebuild exits the sketch on SW 2026); the next
         sketch-exit op locks it in.
 
         Each point in entity_points_mm must lie ON (or nearest) the target
@@ -7083,7 +7019,7 @@ class WinComSolidWorksClient:
 
     @staticmethod
     def _active_sketch_name(model) -> str:
-        """Get the name of the currently open sketch (e.g., "Croquis1")."""
+        """Get the name of the currently open sketch (e.g., "Sketch1")."""
         try:
             sm = model.SketchManager
             sk = sm.ActiveSketch
@@ -7139,7 +7075,7 @@ class WinComSolidWorksClient:
         pointer directly. The method-call form `model.GetEquationMgr()`
         raises "Member not found" because COM IDispatch reads
         zero-arg properties as properties, not methods. Verified
-        empirically against SW 2026 ES.
+        empirically against SW 2026.
 
         Note: do NOT pass through `_call()` here — pywin32's CDispatch
         objects are callable (they have __call__ for COM dispatching),
@@ -8300,7 +8236,7 @@ class WinComSolidWorksClient:
         rollback_to_end restores it.
 
         Implemented with IFeature.SetSuppression2, NOT IFeatureManager.
-        EditRollback: on this binding (SW 2026 ES — verified live with
+        EditRollback: on this binding (SW 2026 — verified live with
         tools/com_probe*.py) EditRollback returns True yet leaves the rollback
         bar in place, and GetRollbackBarPosition isn't exposed to catch the
         no-op. Suppression suspends the feature the same visible way (its solid
@@ -8394,11 +8330,9 @@ class WinComSolidWorksClient:
 
         Args:
             plane_name: One of "front" | "top" | "right" (lowercase English),
-                or the UI-locale aliases "Alzado" | "Planta" | "Vista lateral"
-                (e.g. a Spanish-language install). Case-sensitive for the
-                UI-locale aliases.
+                or the plane's own name in the document.
 
-        Returns the new sketch's name (e.g., "Croquis5") and the resolved
+        Returns the new sketch's name (e.g., "Sketch5") and the resolved
         plane name. The sketch is left in EDIT mode until `extrude_sketch`
         (or another sketch-closing operation) is called.
 
@@ -8406,12 +8340,8 @@ class WinComSolidWorksClient:
         different sketch context (assembly sketch) which is not supported
         in this batch.
         """
-        # Resolve plane name — translate English aliases to UI-locale names
-        # for the 3 defaults; pass any other string through verbatim so
-        # user-created reference planes (e.g. "Plano1" from
-        # create_reference_plane) are accepted. SW's SelectByID2 below is
-        # the actual existence check.
-        resolved = _REFERENCE_PLANES_ES.get(plane_name.lower(), plane_name)
+        # Any name goes through: SW's SelectByID2 below is the existence check.
+        resolved = plane_name
         model = self._active_part()
         self._ensure_sw_typelib()
         sketch_mgr = model.SketchManager
@@ -8420,7 +8350,7 @@ class WinComSolidWorksClient:
         # twice in a row without an intermediate sketch-consuming feature
         # like extrude_sketch), the InsertSketch toggle below would EXIT
         # the existing sketch instead of entering a new one — yielding the
-        # same Croquis name twice and silently swallowing the user's
+        # same Sketch name twice and silently swallowing the user's
         # intent. Detect that state and exit the prior sketch FIRST so
         # the toggle below cleanly enters a new one. This is the canonical
         # path for sweep_sketch / sweep_cut workflows where the user
@@ -8434,7 +8364,7 @@ class WinComSolidWorksClient:
         except Exception:
             pass
         ok = False
-        for candidate in _plane_name_candidates(plane_name):
+        for candidate in self._plane_candidates(model, plane_name):
             ok = bool(ext._oleobj_.InvokeTypes(
                 _DISPID_SELECT_BY_ID2, 0, 1,
                 _SELECT_BY_ID2_RET, _SELECT_BY_ID2_ARGS,
@@ -8453,7 +8383,7 @@ class WinComSolidWorksClient:
                 f"Could not select reference plane {plane_name!r} "
                 f"(tried locale synonyms and the raw name). "
                 f"For default planes use 'front'/'top'/'right' or "
-                f"'Alzado'/'Planta'/'Vista lateral'; for a user-created "
+                f"the plane's name in your SolidWorks UI language; for a user-created "
                 f"plane (e.g. from create_reference_plane), pass its exact "
                 f"name verbatim."
             )
@@ -8472,7 +8402,7 @@ class WinComSolidWorksClient:
         sketch_name = self._last_sketch_name(model)
         self._sketch_origin = "plane"
         out = {"name": sketch_name, "plane": resolved, "sketch_active": True}
-        if plane_name.lower() not in _REFERENCE_PLANES_ES:
+        if _default_plane_key(plane_name) is None:
             mapping = self._live_sketch_axis_mapping(sketch_mgr)
             if mapping:
                 out["sketch_axis_mapping"] = mapping
@@ -8482,7 +8412,7 @@ class WinComSolidWorksClient:
 
     def _live_sketch_name(self, sketch_mgr) -> str | None:
         """Name of the sketch currently in edit mode, None when none is open
-        (a live, read-only check). "Croquis?" if open but its name is unreadable."""
+        (a live, read-only check). "Sketch?" if open but its name is unreadable."""
         try:
             active = sketch_mgr.ActiveSketch
         except Exception:
@@ -8493,7 +8423,7 @@ class WinComSolidWorksClient:
             n = active.Name
             return str(n() if callable(n) else n)
         except Exception:
-            return "Croquis?"
+            return "Sketch?"
 
     def _sketch_state(self, sketch_mgr) -> tuple[bool, str | None]:
         """(active, name) of the sketch edit mode, read live (see _sketch_state_note)."""
@@ -8598,7 +8528,7 @@ class WinComSolidWorksClient:
 
     def _last_sketch_name(self, model) -> str:
         """Most-recently-added ProfileFeature in the tree (the new sketch)."""
-        sketch_name = "Croquis?"
+        sketch_name = "Sketch?"
         try:
             for f in self._iter_features(model):
                 try:
@@ -8650,7 +8580,7 @@ class WinComSolidWorksClient:
         if not ok:
             raise SolidWorksError(
                 (f"Could not find sketch {sketch_name!r} to edit. Use the "
-                    f"exact name (e.g. 'Croquis1').")
+                    f"exact name (e.g. 'Sketch1').")
             )
 
         # Re-enter edit mode (toggle). model.EditSketch() is the documented
@@ -9294,8 +9224,8 @@ class WinComSolidWorksClient:
         `face_centroid_mm`):
 
         1. **Default-plane mode** — pass `offset_from` as a default plane
-           name (English: "front"/"top"/"right" or UI-locale alias:
-           "Alzado"/"Planta"/"Vista lateral"). The new plane is parallel
+           name (English: "front"/"top"/"right" or its
+           name in the SolidWorks UI language). The new plane is parallel
            to that source plane at the given offset.
 
         2. **Face mode (Milestone 3)** — pass `face_centroid_mm` as a 3-element
@@ -9318,7 +9248,7 @@ class WinComSolidWorksClient:
                 plane).
             face_centroid_mm: [x, y, z] in mm. Use list_faces() to get.
 
-        Returns the new plane's name (e.g., "Plano1"), parent reference,
+        Returns the new plane's name (e.g., "Plane1"), parent reference,
         and the signed offset.
 
         Implementation notes:
@@ -9351,11 +9281,9 @@ class WinComSolidWorksClient:
             pass
 
         if offset_from is not None:
-            # Plane names are per-document (an English-template/imported part
-            # carries "Top Plane" even on a localized SW) — walk the cross-locale
-            # candidates plus the raw name; first selectable one wins.
+            # Plane names are per-document; the first selectable one wins.
             parent_label = None
-            for candidate in _plane_name_candidates(offset_from):
+            for candidate in self._plane_candidates(model, offset_from):
                 ok = bool(ext._oleobj_.InvokeTypes(
                     _DISPID_SELECT_BY_ID2, 0, 1,
                     _SELECT_BY_ID2_RET, _SELECT_BY_ID2_ARGS,
@@ -9381,7 +9309,7 @@ class WinComSolidWorksClient:
             body_name, face_index, face, _ = self._find_face_by_centroid(
                 model, list(face_centroid_mm)
             )
-            parent_label = f"Cara<{face_index}>@{body_name}"
+            parent_label = f"Face<{face_index}>@{body_name}"
             self._select4_face(
                 model, face, mark=0, append=False,
                 face_desc=f"{face_centroid_mm!r}",
@@ -9429,7 +9357,7 @@ class WinComSolidWorksClient:
                 plane_name = plane_name()
             plane_name = str(plane_name)
         except Exception:
-            plane_name = "Plano?"
+            plane_name = "Plane?"
         return {
             "name": plane_name,
             "parent_plane": parent_label,
@@ -9448,18 +9376,18 @@ class WinComSolidWorksClient:
         1. **Two-plane intersection** (recommended for v1) — pass both
            `reference_name` and `reference_2` as plane names. The axis is
            created at the intersection of the two planes. Verified live
-           against SW Spanish 2024 with the default-plane pair Alzado +
-           Planta. Useful starting point for circular_pattern axes when
+           against SW 2024 with the default-plane pair Front +
+           Top. Useful starting point for circular_pattern axes when
            you don't have a cylindrical face name to work with.
 
         2. **From one object** (limited in v1) — pass only `reference_name`
            as a face/edge/sketch-line name. WORKS for refplane and refaxis
            feature-tree names; FAILS for face/edge names because this SW
-           binding doesn't resolve `Cara<n>@<part>` strings via SelectByID2
+           binding doesn't resolve `Face<n>@<part>` strings via SelectByID2
            in part-document context (only works inside assembly docs). Use
            the 2-plane path until face introspection ships.
 
-        Returns: {"name": "Eje1", "type": "two_plane_intersection" | "from_one_object"}
+        Returns: {"name": "Axis1", "type": "two_plane_intersection" | "from_one_object"}
         """
         if not reference_name or not reference_name.strip():
             raise ValueError("reference_name must be a non-empty string")
@@ -9479,10 +9407,10 @@ class WinComSolidWorksClient:
         before_names = set(self._list_feature_names(model))
 
         # Select reference_1.
-        # Default planes (Alzado/Planta/Vista lateral) and their English
+        # Default planes under their UI-language names and their English
         # aliases work via _select_refplane_with_mark with Mark=0 (the
         # IRefPlane.Select4 path handles SelectByID2 internally).
-        # Refaxis features (Eje*) and refplane features both register as
+        # Refaxis features (Axis*) and refplane features both register as
         # IFeature in the tree.
         # We deliberately don't try FACE/EDGE/SKETCHSEGMENT for v1 — those
         # name resolutions don't work in part-doc context (see docstring).
@@ -9492,7 +9420,7 @@ class WinComSolidWorksClient:
         if not sel_ok:
             raise SolidWorksError(
                 f"Could not select {reference_name!r}. Pass a default-plane "
-                "name (front/top/right or Alzado/Planta/Vista lateral) or a "
+                "name (front/top/right, or as your SolidWorks UI shows it) or a "
                 "refplane/refaxis feature name from the SW tree."
             )
 
@@ -9602,9 +9530,9 @@ class WinComSolidWorksClient:
         if not direction_ok:
             raise SolidWorksError(
                 f"Could not select direction reference {direction_reference!r}. "
-                "Pass either a reference-axis name (e.g. 'Eje1' from "
+                "Pass either a reference-axis name (e.g. 'Axis1' from "
                 "create_reference_axis) or a default plane name "
-                "(front/top/right or Alzado/Planta/Vista lateral). Edge / "
+                "(front/top/right, or as your SolidWorks UI shows it). Edge / "
                 "sketch-line direction selection isn't supported in this "
                 "binding for part docs (face/edge name resolution failure)."
             )
@@ -9677,7 +9605,7 @@ class WinComSolidWorksClient:
 
         See server.py's @mcp.tool docstring for user-facing semantics.
 
-        Implementation notes (verified against a SW 2024 Spanish recorded
+        Implementation notes (verified against a SW 2024 recorded
         macro):
             - API name is `InsertMirrorFeature` — NOT `InsertMirrorFeature2`.
               The 2-suffix version exists in the typelib but rejects calls
@@ -9704,7 +9632,7 @@ class WinComSolidWorksClient:
             pass
 
         # 1. Select features-to-mirror at Mark=1 FIRST. Order matches the
-        # recorded macro from SW Spanish 2024.
+        # recorded macro from SW 2024.
         for feat_name in feature_names:
             ok = self._select_feature_with_mark(model, feat_name, 1)
             if not ok:
@@ -9721,8 +9649,8 @@ class WinComSolidWorksClient:
             raise SolidWorksError(
                 f"Could not select mirror plane {mirror_plane!r}. Pass a "
                 "default plane name ('front'/'top'/'right' or "
-                "'Alzado'/'Planta'/'Vista lateral'), a user-created "
-                "reference plane (e.g. 'Plano1'), or a planar face name."
+                "its name in your SolidWorks UI language), a user-created "
+                "reference plane (e.g. 'Plane1'), or a planar face name."
             )
 
         # 3. Call InsertMirrorFeature with 4 booleans (verified via macro).
@@ -9750,7 +9678,7 @@ class WinComSolidWorksClient:
         # macro-recorded sig doesn't expose it as an arg.
         del geometry_pattern
 
-        feat_name = _feature_name_or(new_feat, "Simetría?")
+        feat_name = _feature_name_or(new_feat, "Mirror?")
         return Feature(
             name=feat_name,
             type="mirror_feature",
@@ -9770,7 +9698,7 @@ class WinComSolidWorksClient:
 
         See server.py's @mcp.tool docstring for user-facing semantics.
 
-        Implementation notes (verified against a SW 2024 Spanish recorded
+        Implementation notes (verified against a SW 2024 recorded
         macro):
             - The modern SW API for circular pattern is *not*
               FeatureCircularPattern2 (which fails in this binding with
@@ -9906,7 +9834,7 @@ class WinComSolidWorksClient:
               IEdge dispatch fails with "Member not found" — same wall
               we hit for IFace2.
             - Workaround: DISPID + InvokeTypes via _oleobj_. DISPIDs
-              probed empirically on SW Spanish 2024:
+              probed empirically on SW 2024:
                 IEdge.GetCurve         = 1
                 IEdge.GetStartVertex   = 11
                 IEdge.GetEndVertex     = 13
@@ -10920,7 +10848,7 @@ class WinComSolidWorksClient:
         self._sketch_origin = None
 
         # Read back the feature name from the freshly-created IFeature.
-        feat_name = _feature_name_or(new_feat, "Saliente-Extruir?")
+        feat_name = _feature_name_or(new_feat, "Boss-Extrude?")
 
         return Feature(
             name=feat_name,
@@ -11187,7 +11115,7 @@ class WinComSolidWorksClient:
                 + f". {note}"
             )
 
-        feat_name = _feature_name_or(new_feat, "Cortar-Extruir?")
+        feat_name = _feature_name_or(new_feat, "Cut-Extrude?")
 
         # Sketch consumed — clear origin tracking.
         self._sketch_origin = None
@@ -11248,7 +11176,7 @@ class WinComSolidWorksClient:
 
         Implementation notes:
             - Method: IFeatureManager.FeatureRevolve2. Verified empirically
-              to take 20 args on SW 2024 ES via brute-force arg count probe
+              to take 20 args on SW 2024 via brute-force arg count probe
               (scripts/diag_revolve8.py); other arg counts raise
               "Parameter not optional" or "Invalid number of parameters".
               The signature in this binding is:
@@ -11336,7 +11264,7 @@ class WinComSolidWorksClient:
 
         self._sketch_origin = None
 
-        feat_name = _feature_name_or(new_feat, "Revolución?")
+        feat_name = _feature_name_or(new_feat, "Revolve?")
 
         return Feature(
             name=feat_name,
@@ -11434,7 +11362,7 @@ class WinComSolidWorksClient:
 
         self._sketch_origin = None
 
-        feat_name = _feature_name_or(new_feat, "CortarRevolución?")
+        feat_name = _feature_name_or(new_feat, "Cut-Revolve?")
 
         return Feature(
             name=feat_name,
@@ -11741,23 +11669,40 @@ class WinComSolidWorksClient:
             ok = ok()
         return bool(ok)
 
+    def _plane_candidates(self, model, name: str) -> list[str]:
+        """Names to try for a plane, best first. A default plane is found by its
+        place: the first three planes of every feature tree are front, top and
+        right, whatever language the document names them in."""
+        candidates = _plane_name_candidates(name)
+        key = _default_plane_key(name)
+        if key is None:
+            return candidates
+        planes: list[str] = []
+        for f in self._iter_features(model):
+            try:
+                if _call(f.GetTypeName2) == "RefPlane":
+                    planes.append(str(_call(f.Name)))
+            except Exception:
+                continue
+            if len(planes) == len(_DEFAULT_PLANES):
+                own = planes[_DEFAULT_PLANES.index(key)]
+                return [own] + [c for c in candidates if c != own]
+        return candidates
+
     def _select_refplane_with_mark(
         self, model, plane_name: str, mark: int
     ) -> bool:
         """Select a reference plane (default or user-created) at a Mark.
 
-        Resolves `plane_name` against the IFeature tree, accepting both the
-        English aliases ("front"/"top"/"right") and the UI-locale aliases
-        ("Alzado"/"Planta"/"Vista lateral") for the 3 default planes, plus
-        any user-created plane name (e.g. "Plano1"). Casts the IFeature to
+        Resolves `plane_name` against the IFeature tree, accepting
+        "front"/"top"/"right" for the 3 default planes in any language, plus
+        any user-created plane name (e.g. "Plane1"). Casts the IFeature to
         IRefPlane via GetSpecificFeature2 (DISPID 76 — InvokeTypes path,
         same as we use for sketches), then calls `IRefPlane.Select(append,
         ISelectData)` with the Mark in the data object.
         """
-        # Resolve aliases to ALL per-document candidates (UI-locale names,
-        # English stored names, then the raw string) — plane names live in
-        # the document, not the install.
-        candidates = set(_plane_name_candidates(plane_name))
+        # Plane names live in the document, not the install.
+        candidates = set(self._plane_candidates(model, plane_name))
         target = None
         for f in self._iter_features(model):
             try:
@@ -11798,7 +11743,7 @@ class WinComSolidWorksClient:
 
         IRefPlane.Select4 / IFace2.Select4 wipe the implicit Mark=0 sketch
         from the selection despite append=True (verified empirically on SW
-        Spanish 2024). Without the sketch in selection, FeatureCut4 has no
+        2024). Without the sketch in selection, FeatureCut4 has no
         cut profile and returns None. This helper looks up the sketch by
         name in the FeatureManager tree and selects its IFeature with
         IFeature.Select2(append=True, mark=0).
@@ -11911,7 +11856,7 @@ class WinComSolidWorksClient:
         leave center/radius None and fall back to edge_indices. This is the
         durable address for full-circle edges, which have no midpoint.
 
-        Verified live on SW 2026 ES: dispid=2, a Ø30 edge returns R=0.015 m.
+        Verified live on SW 2026: dispid=2, a Ø30 edge returns R=0.015 m.
         """
         global _DISPID_ICURVE_CIRCLE_PARAMS
         if _DISPID_ICURVE_CIRCLE_PARAMS == -1:
@@ -12584,7 +12529,7 @@ class WinComSolidWorksClient:
             if new_feat_raw is None:
                 return None
             import win32com.client
-            return _feature_name_or(win32com.client.Dispatch(new_feat_raw), "Redondeo?")
+            return _feature_name_or(win32com.client.Dispatch(new_feat_raw), "Fillet?")
 
         name, note = self._edge_features(
             model, edges, missing, make, skip_refused,
@@ -12615,7 +12560,7 @@ class WinComSolidWorksClient:
         Implementation notes:
             - Method: IModelDoc2.InsertFeatureShell (DISPID 65581 in this
               binding) — NOT IFeatureManager.InsertFeatureShell3 (which
-              the docs site lists but which doesn't exist on SW 2024 ES
+              the docs site lists but which doesn't exist on SW 2024
               via late binding). Verified empirically via
               scripts/diag_shell.py.
             - Direct late-binding call returns None even on a successful
@@ -12652,7 +12597,7 @@ class WinComSolidWorksClient:
         # centroid raises without partially modifying state. We use the
         # IFace2 dispatch directly (via Select4) — SelectByID2(FACE)
         # can't resolve newly-created face names whose body has accented
-        # characters in the name (e.g. "Cortar-Revolución1").
+        # characters in the name (e.g. "Cut-Revolve1").
         resolved: list[tuple[object, str]] = []  # (IFace2, centroid_repr)
         if face_centroids_mm:
             for centroid in face_centroids_mm:
@@ -12733,8 +12678,7 @@ class WinComSolidWorksClient:
               "Type mismatch"). MaterialIdName returns
               "<database>|<MaterialName>|<ID>"; we parse the middle pipe-
               delimited segment.
-            - On localized installs (e.g. Spanish-language), SW translates material names —
-              e.g. "Alloy Steel" becomes "Acero aleado". This method stays a
+            - On installs in another language, SW translates material names. This method stays a
               single literal attempt; the catalog-alias retry lives in
               apply_material_with_alias (shared by every backend).
         """
@@ -12779,8 +12723,8 @@ class WinComSolidWorksClient:
             raise SolidWorksError(
                 f"SolidWorks {_MATERIAL_NOT_APPLIED_EN} {name!r} from database "
                 f"{resolved_db!r} — currently {applied_name!r}. Locale-"
-                "translated installs may use a different name (e.g. "
-                "'Acero aleado' instead of 'Alloy Steel')."
+                "translated installs may use a different name: "
+                "call list_materials for the exact one."
             )
 
         return {
@@ -13340,7 +13284,7 @@ class WinComSolidWorksClient:
               existing _iter_bodies helper. NOTE: it's GetBodyBox on
               IBody2 — GetBox is the IFace2 method (different
               interface; conflating them raises AttributeError).
-              Verified live against SW 2026 ES. Handles multi-body
+              Verified live against SW 2026. Handles multi-body
               parts correctly.
             - Converted to mm-native at the COM boundary (/ _M_PER_MM),
               matching get_mass_properties' COG convention.
@@ -13480,7 +13424,7 @@ class WinComSolidWorksClient:
               PRIOR view (verified live: views came out aliased /
               duplicated). Fix: pump waiting messages, sleep
               _VIEW_SETTLE_SEC, pump again, THEN SaveAs — empirically
-              a stable 4/4-distinct on SW 2026 ES.
+              a stable 4/4-distinct on SW 2026.
             - SaveAs is the HARD step and is NOT swallowed: the whole
               point of the perception loop is sight, so a view that
               can't be written raises a diagnostic SolidWorksError
@@ -13575,12 +13519,6 @@ class WinComSolidWorksClient:
     # its DISPID must be confirmed against a live SW. On any failure we raise
     # pointing to the deterministic list_faces check, never silently return a
     # non-section image.
-    _STANDARD_PLANE_NAMES = {
-        "front": ("Alzado", "Front Plane", "Front"),
-        "top": ("Planta", "Top Plane", "Top"),
-        "right": ("Vista lateral", "Right Plane", "Right"),
-    }
-
     def _enable_section_view(self, model, plane: str, offset_mm: float):
         """Turn on a graphics section at `plane` + `offset_mm`. Returns a teardown
         token (a temporary reference-plane name to delete, or None)."""
@@ -13597,10 +13535,7 @@ class WinComSolidWorksClient:
             ).get("name")
             selected = self._select_refplane_with_mark(model, temp_plane, 0)
         else:
-            selected = any(
-                self._select_refplane_with_mark(model, nm, 0)
-                for nm in self._STANDARD_PLANE_NAMES[plane]
-            )
+            selected = self._select_refplane_with_mark(model, plane, 0)
         if not selected:
             if temp_plane:
                 self._delete_temp_plane(model, temp_plane)
@@ -13744,13 +13679,10 @@ class WinComSolidWorksClient:
             - Pre-selection: the sketch points marking the hole centers
               (see _select_hole_points), one feature for all of them.
             - Clearance hole_type (swWzdHole=2) is NOT supported in v1:
-              all FTI 0..250 silently return None on SW 2026 ES.
+              all FTI 0..250 silently return None on SW 2026.
               Use add_bolt_circle / extrude_cut for clearance holes.
-            - Returns IFeature directly (DISPATCH return). On a
-              Spanish-language install the new feature's name is
-              "Taladro roscado M{size}{n}" for
-              tap or "Refrentado para tornillo con cabeza hueca de
-              M{size}{n}" for counterbore. _TYPE_MAP maps "HoleWzd" to
+            - Returns IFeature directly (DISPATCH return). The new
+              feature's name comes in the SolidWorks UI language. _TYPE_MAP maps "HoleWzd" to
               "hole_wizard" regardless of the localized display name.
             - Macro-recording trap: SW VBA recorder inserts a phantom
               `-1` before ThreadClass for tap holes. DO NOT add it
@@ -13840,8 +13772,7 @@ class WinComSolidWorksClient:
                 "existing hole in that face); "
                 "(2) SOLIDWORKS Toolbox add-in not loaded — enable via "
                 "Tools > Add-Ins > SOLIDWORKS Toolbox + "
-                "Toolbox Library (Spanish UI: Herramientas > "
-                "Complementos); "
+                "Toolbox Library; "
                 "(3) the Toolbox database does not have an ISO entry "
                 f"for {size!r} of this type — check the .mdb config."
             )
@@ -13879,7 +13810,7 @@ class WinComSolidWorksClient:
         import win32com.client
         new_feat = win32com.client.Dispatch(ret)
         feat_name = _feature_name_or(
-            new_feat, "Taladro?" if hole_type == "tap" else "Refrentado?"
+            new_feat, "Tapped Hole?" if hole_type == "tap" else "Counterbore?"
         )
 
         # Return values mirror the mock's synthetic dimensions, but
@@ -13998,7 +13929,7 @@ class WinComSolidWorksClient:
 
         import win32com.client
         new_feat = win32com.client.Dispatch(ret)
-        feat_name = _feature_name_or(new_feat, "Barrido?")
+        feat_name = _feature_name_or(new_feat, "Sweep?")
 
         return Feature(
             name=feat_name,
@@ -14098,7 +14029,7 @@ class WinComSolidWorksClient:
 
         import win32com.client
         new_feat = win32com.client.Dispatch(ret)
-        feat_name = _feature_name_or(new_feat, "CortarBarrido?")
+        feat_name = _feature_name_or(new_feat, "Cut-Sweep?")
 
         return Feature(
             name=feat_name,
@@ -14139,7 +14070,7 @@ class WinComSolidWorksClient:
 
         - up_to_body: always SOLIDBODY.
         - up_to_surface / offset_from_surface: FACE by default; PLANE when the
-          name looks like a reference plane (Plano1, Alzado, etc.). The caller
+          name looks like a reference plane (Plane1, Front Plane, etc.). The caller
           falls back to PLANE on FACE-selection failure if the heuristic was
           wrong.
         """
@@ -14412,7 +14343,7 @@ class WinComSolidWorksClient:
         GetIDsOfNames resolves its DISPID (the same wall as the IEdge/IFace
         family). We go through DISPID + InvokeTypes, resolving the DISPID
         dynamically with the verified-live value as a fallback. Verified live on
-        SW 2026 ES: returns the body,
+        SW 2026: returns the body,
         whose faces + normals then read normally. GetBody2 is not a member here
         and GetModelDoc2 hits the same name-invoke wall, so this is the route.
         """
@@ -14425,7 +14356,7 @@ class WinComSolidWorksClient:
         along the named axis, or (None, why-not).
 
         Primary path reads each face's outward unit normal directly via
-        IFace2.Normal — host-verified on SW 2026 ES (returns the sense-correct
+        IFace2.Normal — host-verified on SW 2026 (returns the sense-correct
         outward normal, e.g. [0, -1, 0] for a -Y "bottom" face; a CURVED face
         reads [0, 0, 0]). This replaces a bounding-box-extent heuristic that
         inferred the normal from the face's thinnest box axis; the direct read
@@ -14608,7 +14539,7 @@ class WinComSolidWorksClient:
     ) -> dict:
         """Set a component's pose via IComponent2.Transform2 (drag-equivalent).
 
-        Implementation notes (verified live, SW 2026 ES, out-of-process COM):
+        Implementation notes (verified live, SW 2026, out-of-process COM):
             - IMathUtility.CreateTransform is unreachable on this late
               binding ("Member not found" / write-only property walls), but
               MUTATING an existing IMathTransform works: read Transform2,
@@ -14877,16 +14808,13 @@ class WinComSolidWorksClient:
             pass
 
         ext = model.Extension
-        ok1 = self._select_by_id2(ext, entity1, _entity_type_hint(entity1), mark=1)
-        ok2 = self._select_by_id2(
-            ext, entity2, _entity_type_hint(entity2), mark=1, append=True
-        )
+        ok1 = self._select_entity(ext, entity1)
+        ok2 = self._select_entity(ext, entity2, append=True)
         if not ok1 or not ok2:
             raise SolidWorksError(
                 f"SelectByID2 failed for {entity1!r} or {entity2!r}. "
-                "Names are locale-sensitive. On a Spanish-language SW install "
-                "try 'Alzado@Pieza-N@Assembly' for Front plane, 'Planta@...' "
-                "for Top, 'Vista lateral@...' for Right."
+                "Names follow the SolidWorks UI language: copy them from "
+                "get_active_assembly_info, e.g. 'Front Plane@Part-1@Assembly'."
             )
 
         # Step 2: AddMate3 via InvokeTypes-bypass for the BYREF errorStatus param.
@@ -14968,6 +14896,13 @@ class WinComSolidWorksClient:
             ) from e
         cls._sw_typelib_loaded = True
 
+    def _select_entity(self, ext, name: str, append: bool = False) -> bool:
+        """Select a mate entity by name: the type its name suggests first, then the
+        others, as the name may be in any language."""
+        hint = _entity_type_hint(name)
+        types = [hint] + [t for t in ("FACE", "EDGE", "PLANE", "AXIS", "VERTEX") if t != hint]
+        return any(self._select_by_id2(ext, name, t, mark=1, append=append) for t in types)
+
     def _select_by_id2(
         self,
         ext,
@@ -15005,7 +14940,7 @@ class WinComSolidWorksClient:
         """Select the active sketch's segment NEAREST each (x_mm, y_mm[, z_mm])
         point, via ISketchSegment.Select4 + an ISelectData carrying the Mark.
 
-        Two earlier approaches failed on this binding (SW 2026 ES, dynamic
+        Two earlier approaches failed on this binding (SW 2026, dynamic
         late-binding CDispatch — verified live with tools/com_probe*.py):
           - coordinate ``SelectByID2(name="", "SKETCHSEGMENT", x, y, z)`` is
             unreliable (works on lines only when the point is EXACTLY on the
@@ -15146,22 +15081,21 @@ def _entity_type_hint(entity_name: str) -> str:
     """Infer the SelectByID2 'Type' string from the entity name.
 
     SolidWorks names typically look like 'Face@component@assembly'. The first
-    token before '@' tells us what kind of entity it is. Default to FACE.
+    token before '@' tells us what kind of entity it is. Default to FACE: the
+    names of a SolidWorks in another language fall there too, so callers try the
+    other types when the hint does not select (see _select_entity).
     """
     head = entity_name.split("@", 1)[0].lower()
-    if head.startswith("face") or head.startswith("cara"):
+    if head.startswith("face"):
         return "FACE"
-    if head.startswith("edge") or head.startswith("arista"):
+    if head.startswith("edge"):
         return "EDGE"
-    if head.startswith("vertex") or head.startswith("vertice") or head.startswith("vértice"):
+    if head.startswith("vertex"):
         return "VERTEX"
-    # PLANE: matches UI-locale aliases ("alzado", "planta", "vista lateral"), English
-    # default-plane names ("front plane", "top plane", "right plane"), or any
-    # user-named ref-plane via the "plane"/"plano" prefix.
-    if (head.startswith("plane") or head.startswith("plano")
-            or head in ("alzado", "planta", "vista lateral")
+    # PLANE: the default planes, or a ref-plane by its "plane" prefix.
+    if (head.startswith("plane")
             or head in ("front plane", "top plane", "right plane")):
         return "PLANE"
-    if head.startswith("axis") or head.startswith("eje"):
+    if head.startswith("axis"):
         return "AXIS"
     return "FACE"

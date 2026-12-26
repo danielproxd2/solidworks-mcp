@@ -953,21 +953,11 @@ namespace McpCad.Addin.Operations
         // Documented chain: IModelDoc2.ModelViewManager -> CreateSectionViewData()
         // -> CreateSectionView(svData) -> RemoveSectionView() (help.solidworks.com,
         // IModelViewManager). UNVERIFIED until a live add-in rebuild + run.
-        private static readonly Dictionary<string, string[]> SectionPlaneNames = new Dictionary<string, string[]>
-        {
-            ["front"] = new[] { "Alzado", "Front Plane", "Front" },
-            ["top"] = new[] { "Planta", "Top Plane", "Top" },
-            ["right"] = new[] { "Vista lateral", "Right Plane", "Right" },
-        };
-
         private static (string, double, bool) ParseSection(JToken sec)
         {
             if (!(sec is JObject o)) return (null, 0.0, false);
             string plane = ((string)o["plane"] ?? "").Trim().ToLowerInvariant();
-            if (plane == "alzado") plane = "front";
-            else if (plane == "planta") plane = "top";
-            else if (plane == "vista lateral") plane = "right";
-            if (!SectionPlaneNames.ContainsKey(plane))
+            if (Array.IndexOf(DefaultPlanes, plane) < 0)
                 throw SwOpError.BadInput(
                     $"section.plane must be front/top/right; got '{plane}'.");
             double off = o["offset_mm"]?.Value<double>() ?? 0.0;
@@ -978,13 +968,6 @@ namespace McpCad.Addin.Operations
             SwOpError.Failed(
                 reason + ". Use list_faces (radius + centroid) to verify internal cuts instead.");
 
-        private static bool SelectAnyPlane(ModelDocExtension ext, string[] names)
-        {
-            foreach (string nm in names)
-                if (ext.SelectByID2(nm, "PLANE", 0, 0, 0, false, 0, null, 0)) return true;
-            return false;
-        }
-
         private string EnableSectionView(IModelDoc2 model, string plane, double offsetMm)
         {
             ModelDocExtension ext = model.Extension;
@@ -994,7 +977,7 @@ namespace McpCad.Addin.Operations
             // scalar-offset arg); offset 0 sections on the standard plane.
             if (Math.Abs(offsetMm) > 1e-9)
             {
-                if (!SelectAnyPlane(ext, SectionPlaneNames[plane]))
+                if (SelectPlaneByAnyName(model, plane) == null)
                     throw SectionUnavailable($"could not select base plane {plane}");
                 // InsertRefPlane takes the distance as a MAGNITUDE (SW silently
                 // abs()'s a signed value); the side is the OptionFlip constraint
@@ -1010,7 +993,7 @@ namespace McpCad.Addin.Operations
                 if (!ext.SelectByID2(tempPlane, "PLANE", 0, 0, 0, false, 0, null, 0))
                     throw SectionUnavailable("could not select temp plane");
             }
-            else if (!SelectAnyPlane(ext, SectionPlaneNames[plane]))
+            else if (SelectPlaneByAnyName(model, plane) == null)
                 throw SectionUnavailable($"could not select plane {plane}");
             try
             {
@@ -1843,7 +1826,6 @@ namespace McpCad.Addin.Operations
         private object CreateSketch(JObject a)
         {
             string planeName = a.Value<string>("plane_name") ?? "";
-            string resolved = ReferencePlanesEs.TryGetValue(planeName.ToLowerInvariant(), out string es) ? es : planeName;
             IModelDoc2 model = ActivePart();
             ISketchManager sm = model.SketchManager;
 
@@ -1853,10 +1835,10 @@ namespace McpCad.Addin.Operations
 
             ModelDocExtension ext = model.Extension;
             try { model.ClearSelection2(true); } catch { }
-            bool ok = ext.SelectByID2(resolved, "PLANE", 0, 0, 0, false, 0, null, 0);
-            if (!ok)
+            string resolved = SelectPlaneByAnyName(model, planeName);
+            if (resolved == null)
                 throw SwOpError.Failed(
-                    $"Could not select reference plane '{resolved}'. Use front/top/right, Alzado/Planta/Vista lateral, or a user-created plane's exact name.");
+                    $"Could not select reference plane '{planeName}'. Use front/top/right, the plane's name in your SolidWorks UI language, or a user-created plane's exact name.");
 
             try { sm.InsertSketch(true); }
             catch (Exception e) { throw SwOpError.Failed($"Could not start the sketch: {e.Message}"); }
@@ -1869,7 +1851,7 @@ namespace McpCad.Addin.Operations
         }
 
         /// <summary>Name of the sketch in edit mode, or null when none is open (a live,
-        /// read-only check). "Croquis?" if open but unnamed. Mirrors
+        /// read-only check). "Sketch?" if open but unnamed. Mirrors
         /// WinCom._active_sketch_name (ISketch -&gt; IFeature QI for the name).</summary>
         private static string TryActiveSketchName(ISketchManager sm)
         {
@@ -1882,7 +1864,7 @@ namespace McpCad.Addin.Operations
                 if (f != null && !string.IsNullOrEmpty(f.Name)) return f.Name;
             }
             catch { }
-            return "Croquis?";
+            return "Sketch?";
         }
 
         /// <summary>Live sketch edit state of the active doc for a batch failure, read
@@ -1935,7 +1917,7 @@ namespace McpCad.Addin.Operations
             string name = TryActiveSketchName(sm);
             bool active = name != null;
             string state = $"sketch_state: active={(active ? "true" : "false")} name={name ?? "none"}";
-            if (active && (expected == null || name == expected || name == "Croquis?"))
+            if (active && (expected == null || name == expected || name == "Sketch?"))
                 note = $"{state}. Sketch '{name}' is open for editing.";
             else if (active)
                 note = $"{state}. A different sketch is open (not '{expected}').";
@@ -2051,7 +2033,7 @@ namespace McpCad.Addin.Operations
 
             _sketchOrigin = null;  // sketch consumed
             string featName;
-            try { featName = newFeat.Name; } catch { featName = "Saliente-Extruir?"; }
+            try { featName = newFeat.Name; } catch { featName = "Boss-Extrude?"; }
             return new Dictionary<string, object>
             {
                 ["name"] = featName,
@@ -2149,7 +2131,7 @@ namespace McpCad.Addin.Operations
             bool ok = ext.SelectByID2(sketchName, "SKETCH", 0, 0, 0, false, 0, null, 0);
             if (!ok)
                 throw SwOpError.Failed(
-                    $"Could not find sketch '{sketchName}' to edit. Use the exact name (e.g. 'Croquis1').");
+                    $"Could not find sketch '{sketchName}' to edit. Use the exact name (e.g. 'Sketch1').");
 
             try { sm.InsertSketch(true); }
             catch (Exception e) { throw SwOpError.Failed($"Could not reopen sketch '{sketchName}': {e.Message}"); }
@@ -2201,10 +2183,10 @@ namespace McpCad.Addin.Operations
 
             var before = new HashSet<string>(ListFeatureNames(model));
 
-            if (!SelectRef(ext, ref1, false))
+            if (!SelectRef(model, ref1, false))
                 throw SwOpError.Failed(
                     $"Could not select '{ref1}'. Pass a default-plane name (front/top/right) or a refplane/refaxis feature name from the tree.");
-            if (ref2 != null && !SelectRef(ext, ref2, true))
+            if (ref2 != null && !SelectRef(model, ref2, true))
                 throw SwOpError.Failed($"Could not select reference_2='{ref2}'. Same naming rules.");
 
             bool ok;
@@ -2242,7 +2224,7 @@ namespace McpCad.Addin.Operations
             ModelDocExtension ext = model.Extension;
             if (!ext.SelectByID2(axisName, "AXIS", 0, 0, 0, true, 4, null, 0))  // append, Mark=4
                 throw SwOpError.Failed(
-                    $"Could not select axis '{axisName}' (SelectByID2 AXIS). Use the name from create_reference_axis (e.g. 'Eje1').");
+                    $"Could not select axis '{axisName}' (SelectByID2 AXIS). Use the name from create_reference_axis (e.g. 'Axis1').");
 
             double angleRad = angleDeg * Math.PI / 180.0;
             IFeatureManager fm = model.FeatureManager;
@@ -2272,7 +2254,7 @@ namespace McpCad.Addin.Operations
                     "FeatureRevolve2 returned None. Causes: the profile crosses the axis, is open/self-intersecting, or the axis isn't coplanar with the sketch.");
 
             _sketchOrigin = null;
-            string featName; try { featName = newFeat.Name; } catch { featName = "Revolución?"; }
+            string featName; try { featName = newFeat.Name; } catch { featName = "Revolve?"; }
             return new Dictionary<string, object>
             {
                 ["name"] = featName, ["type"] = "boss_revolve",
@@ -2314,7 +2296,7 @@ namespace McpCad.Addin.Operations
                     "FeatureRevolveCut2 returned None. The profile must lie on one side of the axis and the cut must intersect material.");
 
             _sketchOrigin = null;
-            string featName; try { featName = newFeat.Name; } catch { featName = "Corte-Revolución?"; }
+            string featName; try { featName = newFeat.Name; } catch { featName = "Cut-Revolve?"; }
             return new Dictionary<string, object>
             {
                 ["name"] = featName, ["type"] = "cut_revolve",
@@ -2327,15 +2309,14 @@ namespace McpCad.Addin.Operations
         // mirrors WinCom._select_sketch_segments_nearest). In-process early binding
         // collapses the pywin32 DISPID/ISelectData workarounds to plain typed calls:
         // model.SelectionManager.CreateSelectData() + seg.Select4(append, data).
-        // None of these rebuild — rebuild EXITS the open sketch on SW 2026 (seen on
-        // a Spanish-language install); the next sketch-exit op (extrude_*) locks the
+        // None of these rebuild — rebuild EXITS the open sketch on SW 2026; the next sketch-exit op (extrude_*) locks the
         // constraints/dims in.
 
         /// <summary>Add a driving dimension to the sketch entity under the given point.
         /// Mirrors WinCom.add_sketch_dimension: suppress the modal Input-Dimension
         /// dialog, select the nearest segment, AddDimension2, then override the value
         /// via Parameter(name).SetSystemValue3 (the auto value is discarded). Returns
-        /// the auto-assigned dim name (e.g. "D1@Croquis1"), found by diffing the
+        /// the auto-assigned dim name (e.g. "D1@Sketch1"), found by diffing the
         /// sketch's Dn-probe before/after.</summary>
         private object AddSketchDimension(JObject a)
         {
@@ -2567,7 +2548,7 @@ namespace McpCad.Addin.Operations
             ["coincident"] = 2, ["tangent"] = 2, ["equal"] = 2,
         };
 
-        /// <summary>Name of the currently OPEN (active) sketch, e.g. "Croquis1".
+        /// <summary>Name of the currently OPEN (active) sketch, e.g. "Sketch1".
         /// ISketch exposes no Name in this strongly-typed interop (pywin32 reached it
         /// only via IDispatch-&gt;IFeature), so try a QI to IFeature; fall back to the
         /// last ProfileFeature, which IS the active sketch in the create-&gt;constrain
@@ -2590,7 +2571,7 @@ namespace McpCad.Addin.Operations
             }
             catch { }
             string last = LastSketchName(model);
-            if (!string.IsNullOrEmpty(last) && last != "Croquis?") return last;
+            if (!string.IsNullOrEmpty(last) && last != "Sketch?") return last;
             throw SwOpError.Failed(
                 "Could not read the active sketch's name.");
         }
@@ -2779,20 +2760,16 @@ namespace McpCad.Addin.Operations
             string parentLabel;
             if (hasPlane)
             {
-                // Plane names are stored PER-DOCUMENT, not per-install: an imported
-                // or English-template part on a localized (e.g. Spanish-language)
-                // install carries "Top Plane", not "Planta". Try the locale mapping
-                // first, then the raw name, then the cross-locale synonyms — first
-                // selectable name wins.
+                // Plane names are stored PER-DOCUMENT, not per-install.
                 parentLabel = SelectPlaneByAnyName(model, offsetFrom);
                 if (parentLabel == null)
                     throw SwOpError.Failed(
-                        $"Could not select reference plane '{offsetFrom}' (tried the cross-locale synonyms and the raw name).");
+                        $"Could not select reference plane '{offsetFrom}' (tried its place in the tree and the raw name).");
             }
             else
             {
                 FaceMatch m = FindFaceByCentroid(model, centroid);
-                parentLabel = $"Cara<{m.FaceIndex}>@{m.BodyName}";
+                parentLabel = $"Face<{m.FaceIndex}>@{m.BodyName}";
                 if (!SelectFaceMark0(model, m.Face))
                     throw SwOpError.Failed(
                         $"IEntity.Select4 returned False for the face at {Vec3(centroid)}. Reorient the SW view and retry, or pick a different face.");
@@ -2814,7 +2791,7 @@ namespace McpCad.Addin.Operations
                 throw SwOpError.Failed(
                     "InsertRefPlane returned None. Common causes: the parent reference wasn't selected, the offset was mangled, or the face is non-planar.");
 
-            string planeName; try { planeName = newPlane.Name; } catch { planeName = "Plano?"; }
+            string planeName; try { planeName = newPlane.Name; } catch { planeName = "Plane?"; }
             return new Dictionary<string, object>
             {
                 ["name"] = planeName,
@@ -3241,7 +3218,7 @@ namespace McpCad.Addin.Operations
             if (string.IsNullOrEmpty(sketchName))
             {
                 string last = LastSketchName(model);
-                if (!string.IsNullOrEmpty(last) && last != "Croquis?") sketchName = last;
+                if (!string.IsNullOrEmpty(last) && last != "Sketch?") sketchName = last;
             }
 
             // Exit the sketch (toggle). Do NOT ClearSelection — the just-exited
@@ -3357,7 +3334,7 @@ namespace McpCad.Addin.Operations
             }
 
             _sketchOrigin = null;  // sketch consumed
-            string featName; try { featName = newFeat.Name; } catch { featName = "Cortar-Extruir?"; }
+            string featName; try { featName = newFeat.Name; } catch { featName = "Cut-Extrude?"; }
             return new Dictionary<string, object>
             {
                 ["name"] = featName,
@@ -3383,8 +3360,7 @@ namespace McpCad.Addin.Operations
         {
             if (endCondition == "up_to_body") return "SOLIDBODY";
             string head = (referenceName ?? "").Split('@')[0].Trim().ToLowerInvariant();
-            bool plane = head.StartsWith("plane") || head.StartsWith("plano")
-                || head == "alzado" || head == "planta" || head == "vista lateral"
+            bool plane = head.StartsWith("plane")
                 || head == "front plane" || head == "top plane" || head == "right plane";
             return plane ? "PLANE" : "FACE";
         }
@@ -3408,11 +3384,11 @@ namespace McpCad.Addin.Operations
         /// pywin32 GetSpecificFeature2 InvokeTypes dance is a plain typed call here).</summary>
         private bool SelectRefPlaneWithMark(IModelDoc2 model, string planeName, int mark)
         {
-            string resolved = ReferencePlanesEs.TryGetValue((planeName ?? "").ToLowerInvariant(), out string es) ? es : planeName;
+            List<string> names = PlaneCandidates(model, planeName);
             IFeature target = null;
             foreach (IFeature f in IterFeatures(model))
             {
-                try { if (f.Name == resolved) { target = f; break; } } catch { }
+                try { if (names.Contains(f.Name)) { target = f; break; } } catch { }
             }
             if (target == null) return false;
             object specific;
@@ -3457,19 +3433,11 @@ namespace McpCad.Addin.Operations
 
         /// <summary>Select a reference (plane alias resolved; fall back to raw name as
         /// PLANE then AXIS) carrying the given append flag at Mark=0.</summary>
-        private static bool SelectRef(ModelDocExtension ext, string name, bool append)
+        private static bool SelectRef(IModelDoc2 model, string name, bool append)
         {
-            // Try cross-locale synonyms first (plane names are stored per-document,
-            // so "front" must also match "Front Plane" on English-template parts),
-            // then the raw name as a PLANE, then as an AXIS.
-            string key = (name ?? "").Trim().ToLowerInvariant();
-            if (key == "alzado" || key == "front plane") key = "front";
-            else if (key == "planta" || key == "top plane") key = "top";
-            else if (key == "vista lateral" || key == "right plane") key = "right";
-            if (PlaneSynonyms.TryGetValue(key, out string[] syn))
-                foreach (string nm in syn)
-                    if (ext.SelectByID2(nm, "PLANE", 0, 0, 0, append, 0, null, 0)) return true;
-            if (ext.SelectByID2(name, "PLANE", 0, 0, 0, append, 0, null, 0)) return true;
+            ModelDocExtension ext = model.Extension;
+            foreach (string nm in PlaneCandidates(model, name))
+                if (ext.SelectByID2(nm, "PLANE", 0, 0, 0, append, 0, null, 0)) return true;
             return ext.SelectByID2(name, "AXIS", 0, 0, 0, append, 0, null, 0);
         }
 
@@ -3615,7 +3583,7 @@ namespace McpCad.Addin.Operations
                     "FeatureFillet3 returned None. Likely causes: (1) the selected edges weren't recognized at Mark=1; (2) the fillet radius exceeds adjacent edge lengths (SW silently rejects); (3) two selected edges are tangent-discontinuous and tangent_propagation=True can't bridge them.");
 
             string name = SafeName(feat);
-            if (string.IsNullOrEmpty(name)) name = "Redondeo?";
+            if (string.IsNullOrEmpty(name)) name = "Fillet?";
             var filletOut = new Dictionary<string, object>
             {
                 ["name"] = name,
@@ -4120,7 +4088,7 @@ namespace McpCad.Addin.Operations
                     $"InsertProtrusionSwept4 returned None for profile='{profile}', path='{path}'. Likely causes: (1) the profile isn't a closed contour; (2) the path self-intersects; (3) the profile plane isn't (near-)tangent to the path start.");
 
             string name = SafeName(feat);
-            if (string.IsNullOrEmpty(name)) name = "Barrido?";
+            if (string.IsNullOrEmpty(name)) name = "Sweep?";
             return new Dictionary<string, object>
             {
                 ["name"] = name,
@@ -4157,7 +4125,7 @@ namespace McpCad.Addin.Operations
                     "InsertCutSwept5 returned None. Likely causes: (1) the profile isn't closed; (2) the path is invalid; (3) the swept volume doesn't intersect existing solid material.");
 
             string name = SafeName(feat);
-            if (string.IsNullOrEmpty(name)) name = "CortarBarrido?";
+            if (string.IsNullOrEmpty(name)) name = "Cut-Sweep?";
             return new Dictionary<string, object>
             {
                 ["name"] = name,
@@ -4456,7 +4424,7 @@ namespace McpCad.Addin.Operations
             }
 
             string name = SafeName(feat);
-            if (string.IsNullOrEmpty(name)) name = holeType == "tap" ? "Taladro?" : "Refrentado?";
+            if (string.IsNullOrEmpty(name)) name = holeType == "tap" ? "Tapped Hole?" : "Counterbore?";
             double d2 = endCondition == "blind" ? depthMm : 0.0;
             return new Dictionary<string, object>
             {
@@ -4504,12 +4472,12 @@ namespace McpCad.Addin.Operations
             ModelDocExtension ext = model.Extension;
             try { model.ClearSelection2(true); } catch { }
             SelectPatternFeatures(ext, featureNames, "linear");
-            // Direction: an axis (e.g. 'Eje1') or a default/user plane.
+            // Direction: an axis (e.g. 'Axis1') or a default/user plane.
             bool dirOk = ext.SelectByID2(directionRef, "AXIS", 0, 0, 0, true, 1, null, 0)
                          || SelectRefPlaneWithMark(model, directionRef, 1);
             if (!dirOk)
                 throw SwOpError.Failed(
-                    $"Could not select direction reference '{directionRef}'. Pass a reference-axis name (create_reference_axis, e.g. 'Eje1') or a default/user plane name.");
+                    $"Could not select direction reference '{directionRef}'. Pass a reference-axis name (create_reference_axis, e.g. 'Axis1') or a default/user plane name.");
 
             IFeatureManager fm = model.FeatureManager;
             var before = new HashSet<string>(ListFeatureNames(model));
@@ -4567,7 +4535,7 @@ namespace McpCad.Addin.Operations
             SelectPatternFeatures(ext, featureNames, "circular");
             if (!ext.SelectByID2(axisName, "AXIS", 0, 0, 0, true, 1, null, 0))
                 throw SwOpError.Failed(
-                    $"Could not select axis '{axisName}' via SelectByID2(AXIS). Use the name from create_reference_axis (e.g. 'Eje1').");
+                    $"Could not select axis '{axisName}' via SelectByID2(AXIS). Use the name from create_reference_axis (e.g. 'Axis1').");
 
             IFeatureManager fm = model.FeatureManager;
             var before = new HashSet<string>(ListFeatureNames(model));
@@ -4625,7 +4593,7 @@ namespace McpCad.Addin.Operations
 
             if (!SelectRefPlaneWithMark(model, mirrorPlane, 2) && !SelectFaceWithMark(model, mirrorPlane, 2))
                 throw SwOpError.Failed(
-                    $"Could not select mirror plane '{mirrorPlane}'. Pass a default plane (front/top/right or Alzado/Planta/Vista lateral), a reference plane (e.g. 'Plano1'), or a planar face.");
+                    $"Could not select mirror plane '{mirrorPlane}'. Pass a default plane (front/top/right, or as your SolidWorks UI shows it), a reference plane (e.g. 'Plane1'), or a planar face.");
 
             IFeatureManager fm = model.FeatureManager;
             IFeature feat;
@@ -4636,7 +4604,7 @@ namespace McpCad.Addin.Operations
                     "InsertMirrorFeature returned None. Likely causes: (1) the feature(s) and mirror plane didn't both end up selected with their marks (features Mark=1, plane Mark=2); (2) the mirror plane is coincident with the source feature.");
 
             string name = SafeName(feat);
-            if (string.IsNullOrEmpty(name)) name = "Simetría?";
+            if (string.IsNullOrEmpty(name)) name = "Mirror?";
             return new Dictionary<string, object>
             {
                 ["name"] = name,
@@ -4783,8 +4751,7 @@ namespace McpCad.Addin.Operations
         /// <summary>Assign a material to the active part via IPartDoc.SetMaterialPropertyName2,
         /// then read back IPartDoc.MaterialIdName to confirm. Mirrors WinComSolidWorksClient.
         /// set_material. ConfigName="" = this config; Database="" = SW system DB. Locale
-        /// note: localized installs (e.g. Spanish-language) translate names (e.g.
-        /// "Acero AISI 1045"), so a verbatim English name can fail the read-back
+        /// note: installs in another language translate names, so a verbatim English name can fail the read-back
         /// check.</summary>
         private object SetMaterial(JObject a)
         {
@@ -4813,7 +4780,7 @@ namespace McpCad.Addin.Operations
             string applied = ReadMaterialName(part);
             if (applied != name)
                 throw SwOpError.Failed(
-                    $"SolidWorks did not apply material '{name}' from database '{resolvedDb}' — currently '{applied}'. Locale-translated installs may use a different name (e.g. 'Acero AISI 1045' instead of 'AISI 1045 Steel').");
+                    $"SolidWorks did not apply material '{name}' from database '{resolvedDb}' — currently '{applied}'. Locale-translated installs may use a different name: call list_materials for the exact one.");
             return new Dictionary<string, object>
             {
                 ["name"] = name,
@@ -5370,11 +5337,11 @@ namespace McpCad.Addin.Operations
                 throw SwOpError.Failed("The active document is not an assembly.");
             ModelDocExtension ext = model.Extension;
             try { model.ClearSelection2(true); } catch { }
-            bool ok1 = ext.SelectByID2(entity1, EntityTypeHint(entity1), 0, 0, 0, false, 1, null, 0);
-            bool ok2 = ext.SelectByID2(entity2, EntityTypeHint(entity2), 0, 0, 0, true, 1, null, 0);
+            bool ok1 = SelectEntity(ext, entity1, false);
+            bool ok2 = SelectEntity(ext, entity2, true);
             if (!ok1 || !ok2)
                 throw SwOpError.Failed(
-                    $"SelectByID2 failed for '{entity1}' or '{entity2}'. Names are locale-sensitive; e.g. 'Alzado@Part-N@Assembly' for the Front plane on a Spanish-language SW install.");
+                    $"SelectByID2 failed for '{entity1}' or '{entity2}'. Names follow the SolidWorks UI language: copy them from get_active_assembly_info, e.g. 'Front Plane@Part-1@Assembly'.");
 
             double distM = distanceMm.HasValue ? distanceMm.Value * MetersPerMm : 0.0;
             double angleR = angleRad ?? 0.0;
@@ -5408,20 +5375,28 @@ namespace McpCad.Addin.Operations
             };
         }
 
+        /// <summary>Select a mate entity by name: the type its name suggests first, then
+        /// the others, as the name may be in any language. Mirrors _select_entity.</summary>
+        private static bool SelectEntity(ModelDocExtension ext, string name, bool append)
+        {
+            string hint = EntityTypeHint(name);
+            if (ext.SelectByID2(name, hint, 0, 0, 0, append, 1, null, 0)) return true;
+            foreach (string type in new[] { "FACE", "EDGE", "PLANE", "AXIS", "VERTEX" })
+                if (type != hint && ext.SelectByID2(name, type, 0, 0, 0, append, 1, null, 0)) return true;
+            return false;
+        }
+
         /// <summary>Infer the SelectByID2 Type string from an entity name's head token
-        /// (mirrors _entity_type_hint): FACE/EDGE/VERTEX/PLANE/AXIS, default FACE.
-        /// Recognizes English names plus SolidWorks UI-locale aliases (e.g. a
-        /// Spanish-language install's "Cara", "Alzado").</summary>
+        /// (mirrors _entity_type_hint): FACE/EDGE/VERTEX/PLANE/AXIS, default FACE.</summary>
         private static string EntityTypeHint(string entityName)
         {
             string head = (entityName ?? "").Split('@')[0].ToLowerInvariant();
-            if (head.StartsWith("face") || head.StartsWith("cara")) return "FACE";
-            if (head.StartsWith("edge") || head.StartsWith("arista")) return "EDGE";
-            if (head.StartsWith("vertex") || head.StartsWith("vertice") || head.StartsWith("vértice")) return "VERTEX";
-            if (head.StartsWith("plane") || head.StartsWith("plano")
-                || head == "alzado" || head == "planta" || head == "vista lateral"
+            if (head.StartsWith("face")) return "FACE";
+            if (head.StartsWith("edge")) return "EDGE";
+            if (head.StartsWith("vertex")) return "VERTEX";
+            if (head.StartsWith("plane")
                 || head == "front plane" || head == "top plane" || head == "right plane") return "PLANE";
-            if (head.StartsWith("axis") || head.StartsWith("eje")) return "AXIS";
+            if (head.StartsWith("axis")) return "AXIS";
             return "FACE";
         }
 
@@ -5998,7 +5973,7 @@ namespace McpCad.Addin.Operations
         /// sketch). ISketch has no Name member, so we read it from the feature tree.</summary>
         private string LastSketchName(IModelDoc2 model)
         {
-            string name = "Croquis?";
+            string name = "Sketch?";
             foreach (IFeature f in IterFeatures(model))
             {
                 try { if (f.GetTypeName2() == "ProfileFeature") name = f.Name; }
@@ -6007,39 +5982,42 @@ namespace McpCad.Addin.Operations
             return name;
         }
 
-        // front/top/right -> default-plane names on a Spanish-language SW install
-        // (SolidWorks UI-locale aliases; PlaneSynonyms covers the English names).
-        private static readonly Dictionary<string, string> ReferencePlanesEs = new Dictionary<string, string>
-        {
-            ["front"] = "Alzado",
-            ["top"] = "Planta",
-            ["right"] = "Vista lateral",
-        };
+        // The 3 default planes, in their order in every feature tree. A document names
+        // them in the language it was made in, so they are found by their place.
+        private static readonly string[] DefaultPlanes = { "front", "top", "right" };
 
-        // Cross-locale synonyms per canonical plane key (plane names live in the
-        // DOCUMENT, so a localized install routinely opens parts with English names).
-        private static readonly Dictionary<string, string[]> PlaneSynonyms = new Dictionary<string, string[]>
+        /// <summary>Names to try for a plane, best first: a default plane's own name by
+        /// its place in the tree, its English names, then the name as given. Mirrors
+        /// _plane_candidates.</summary>
+        private static List<string> PlaneCandidates(IModelDoc2 model, string name)
         {
-            ["front"] = new[] { "Alzado", "Front Plane", "Front" },
-            ["top"] = new[] { "Planta", "Top Plane", "Top" },
-            ["right"] = new[] { "Vista lateral", "Right Plane", "Right" },
-        };
-
-        /// <summary>Select a reference plane trying, in order: the canonical-key
-        /// synonyms (when `name` is front/top/right or a known locale name), then the
-        /// raw name as given (covers user-named planes like "Plano1" and per-document
-        /// stored names). Returns the name that selected, or null.</summary>
-        private string SelectPlaneByAnyName(IModelDoc2 model, string name)
-        {
-            ModelDocExtension ext = model.Extension;
             var candidates = new List<string>();
             string key = (name ?? "").Trim().ToLowerInvariant();
-            if (key == "alzado" || key == "front plane") key = "front";
-            else if (key == "planta" || key == "top plane") key = "top";
-            else if (key == "vista lateral" || key == "right plane") key = "right";
-            if (PlaneSynonyms.TryGetValue(key, out string[] syn)) candidates.AddRange(syn);
+            if (key.EndsWith(" plane")) key = key.Substring(0, key.Length - 6);
+            int place = Array.IndexOf(DefaultPlanes, key);
+            if (place >= 0)
+            {
+                var planes = new List<string>();
+                foreach (IFeature f in IterFeatures(model))
+                {
+                    try { if (f.GetTypeName2() == "RefPlane") planes.Add(f.Name); } catch { }
+                    if (planes.Count == DefaultPlanes.Length) break;
+                }
+                if (planes.Count == DefaultPlanes.Length) candidates.Add(planes[place]);
+                string english = char.ToUpperInvariant(key[0]) + key.Substring(1);
+                candidates.Add(english + " Plane");
+                candidates.Add(english);
+            }
             if (!string.IsNullOrWhiteSpace(name) && !candidates.Contains(name)) candidates.Add(name);
-            foreach (string nm in candidates)
+            return candidates;
+        }
+
+        /// <summary>Select a reference plane by any of its names (see PlaneCandidates).
+        /// Returns the name that selected, or null.</summary>
+        private static string SelectPlaneByAnyName(IModelDoc2 model, string name)
+        {
+            ModelDocExtension ext = model.Extension;
+            foreach (string nm in PlaneCandidates(model, name))
             {
                 try { model.ClearSelection2(true); } catch { }
                 if (ext.SelectByID2(nm, "PLANE", 0, 0, 0, false, 0, null, 0)) return nm;
