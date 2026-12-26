@@ -12,6 +12,7 @@ The core server communicates over standard input/output and can be used by any M
 - A Python MCP server built with FastMCP.
 - A constrained `SolidWorksClient` protocol with three execution backends.
 - Part, assembly, configuration, drawing, inspection, and verification tools.
+- Direct editing of faces and bodies, lofts, splines, sheet metal, and STEP import.
 - Record-review-run plans for repeatable assembly, batch, and macro workflows.
 - A local part index for reuse-oriented searches.
 - A deterministic in-memory mock for development without SOLIDWORKS.
