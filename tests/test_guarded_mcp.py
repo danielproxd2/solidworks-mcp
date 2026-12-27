@@ -102,3 +102,10 @@ def test_limits_come_from_the_environment(monkeypatch):
     monkeypatch.setenv("SOLIDWORKS_HARNESS_MUTATOR_CAP", "many")
     with pytest.raises(ValueError, match="MUTATOR_CAP must be a number"):
         RunLimits.from_env()
+
+
+def test_server_reports_its_own_version():
+    from importlib.metadata import version
+
+    options = server.mcp._mcp_server.create_initialization_options()
+    assert options.server_version == version("solidworks-harness")

@@ -273,7 +273,8 @@ def _identity(value):
 
 def _as_feature(d: dict) -> Feature:
     return Feature(
-        name=d["name"], type=d["type"], dimensions=dict(d.get("dimensions", {}))
+        name=d["name"], type=d["type"], dimensions=dict(d.get("dimensions", {})),
+        note=d.get("note"),
     )
 
 
@@ -479,9 +480,16 @@ def _call_needs_com(name: str, kwargs: dict, args: tuple = ()) -> bool:
     return False
 
 
-def _selector_needs_com(args: dict) -> bool:
+# Selector filter keys the C# resolver refuses. It only runs inside a batch: for a
+# single call the server resolves the selector itself.
+_COM_ONLY_EDGE_KEYS = {"within_mm", "closed"}
+_COM_ONLY_FACE_KEYS = {"within_mm", "direction", "radius_mm", "radius_tol_mm"}
+
+
+def _selector_needs_com(tool: str, args: dict) -> bool:
     flt = (args.get("selector") or {}).get("filter") if isinstance(args.get("selector"), dict) else None
-    return isinstance(flt, dict) and "within_mm" in flt
+    keys = _COM_ONLY_FACE_KEYS if tool == "create_sketch_on_face" else _COM_ONLY_EDGE_KEYS
+    return isinstance(flt, dict) and not keys.isdisjoint(flt)
 
 
 def _args_need_com(tool: str, args: dict) -> bool:
@@ -489,7 +497,8 @@ def _args_need_com(tool: str, args: dict) -> bool:
     if any(isinstance(x, str) and x[:1] == "$"
            for v in args.values() for x in (v if isinstance(v, list) else [v])):
         return True
-    return (str(args.get("axis_name", "")).lower() in ("x", "y", "z")
+    return (any(str(args.get(k, "")).lower() in ("x", "y", "z")
+                for k in ("axis_name", "direction_reference"))
             or args.get("end_condition") == "through_all_both"
             or args.get("direction") == "minor")
 
@@ -498,7 +507,7 @@ def _batch_needs_com(ops) -> bool:
     return isinstance(ops, (list, tuple)) and any(
         isinstance(op, dict) and (
             _call_needs_com(op.get("tool"), op.get("args") or {})
-            or _selector_needs_com(op.get("args") or {})
+            or _selector_needs_com(op.get("tool"), op.get("args") or {})
             or _args_need_com(op.get("tool"), op.get("args") or {})
         ) for op in ops
     )

@@ -47,8 +47,10 @@ from solidworks_harness.verification import (
     compare_scalar,
     cylindrical_face_diameters,
     enumerate_bores,
+    group_bores,
     has_unresolved_placeholder,
     section_view_for_axis,
+    without_fillet_faces,
 )
 from solidworks_harness.dsl import DslError, compile_dsl
 from solidworks_harness.expr import eval_dim_expression
@@ -339,7 +341,10 @@ def _cheap_build_summary() -> dict | None:
     sketch_open instead of an untrustworthy volume."""
     out: dict = {}
     try:
-        out["feature_count"] = len(client.get_active_part_info().features)
+        part = client.get_active_part_info()
+        out["feature_count"] = len(part.features)
+        if len(part.bodies) > 1:
+            out["solid_bodies"] = len(part.bodies)
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -1386,7 +1391,11 @@ def open_document(path: str) -> dict:
     (To refresh after an external edit:
      close_active_document(force=True) → open_document(...).)
     """
-    return client.open_document(path)
+    out = client.open_document(path)
+    if out.get("warnings", 0) & 128:  # swFileLoadWarning_AlreadyOpen
+        out = {**out, "note": "It was already open: this is the copy in SolidWorks, with any "
+                              "unsaved changes, not the file on disk."}
+    return out
 
 
 @mcp.tool()
@@ -2018,10 +2027,9 @@ def linear_pattern(
         feature_names: Names of features to pattern, exact from
             get_active_part_info — e.g. ["Cut-Extrude1"] for a single hole,
             ["Cut-Extrude1", "Boss-Extrude2"] for a hole + boss pair.
-        direction_reference: Entity defining the pattern direction. Easiest
-            source: an "Axis1" name returned by create_reference_axis. Also
-            accepted: a linear edge name (e.g. "Edge<1>@Part1") or a
-            sketch-line name. Names are locale-sensitive.
+        direction_reference: "x" / "y" / "z", an "Axis1"-style name returned by
+            create_reference_axis, or a plane (the pattern runs along its
+            normal). Edges and sketch lines are not supported.
         spacing_mm: Distance between consecutive instances in mm. Must be
             positive.
         count: Total number of instances INCLUDING the original (must be
@@ -2066,10 +2074,8 @@ def mirror_feature(
             - User-created reference plane: "Plane1" / "Plane2" etc.
               (returned by create_reference_plane).
             - Planar face name: e.g. "Face<3>@Part1" for a flat face.
-        geometry_pattern: True (default) makes a fast exact-geometry copy.
-            False makes SW recompute each mirrored feature's dimensions from
-            scratch — useful when the source feature's sketch dimensions
-            should re-evaluate on the mirrored side.
+        geometry_pattern: Accepted but has no effect yet: SolidWorks' own
+            default is used either way.
 
     Returns the new mirror Feature with name (e.g. "Mirror1") and type
     ("mirror_feature").
@@ -2097,14 +2103,13 @@ def circular_pattern(
     """Circular pattern — repeat features around an axis.
 
     Typical uses: bolt circles on flanges, fan blades, gear-tooth blanks,
-    dial markings. Always preceded by a create_reference_axis call to define
-    the rotation axis.
+    dial markings.
 
     Args:
         feature_names: Names of features to pattern, exact from
             get_active_part_info — e.g. ["Cut-Extrude1"] for one hole.
-        axis_name: Axis to rotate around — the "Axis1"-style name returned by
-            create_reference_axis.
+        axis_name: "x" / "y" / "z" for an axis through the origin, or the
+            "Axis1"-style name returned by create_reference_axis.
         count: Total number of instances INCLUDING the original (>= 2).
             For 6 holes around a bolt circle, pass count=6.
         total_angle_deg: Total angular span in degrees. Default 360 (full
@@ -2285,13 +2290,11 @@ def extrude_cut(
             which side of the reference face the offset goes. Ignored for
             all other end conditions.
 
-        reverse_direction: Flip the cut direction relative to the sketch's
-            natural default. The default (False) cuts INTO the body for both
-            plane-anchored and face-anchored sketches. Pass True when the
-            sketch's orientation breaks that heuristic — sketch on a back
-            face, ref plane inside the body, etc. If the result is
-            "FeatureCut4 returned None" with cut direction listed as a
-            likely cause, retry with True.
+        reverse_direction: Flip the default direction. Default for a sketch on a
+            face: into the body. On a plane: the way extrude_sketch goes (front
+            and its offsets +Z, top +Y, right +X); only if that side has no
+            material does it cut the other way, and says so in a note. So on a
+            plane INSIDE the part, choose the side yourself.
 
         start_condition: Where the cut BEGINS — "sketch_plane" (default) or
             "offset". "offset" starts the cut start_offset_mm off the sketch
@@ -2390,7 +2393,13 @@ def list_edges(body_name: str | None = None, selector: dict | None = None) -> li
     edges = client.list_edges(body_name)
     if selector is not None:
         edges = resolve_edge_selector(edges, selector)
-    return _compact_floats(edges)
+    edges = _compact_floats(edges)
+    # Token economy, as in list_faces: these exist on circles and arcs only.
+    for e in edges:
+        for k in ("center_mm", "radius_mm", "axis"):
+            if e.get("type") != "circle" and e.get(k) is None:
+                e.pop(k, None)
+    return edges
 
 
 @mcp.tool()
@@ -2414,6 +2423,8 @@ def list_faces(body_name: str | None = None, selector: dict | None = None) -> li
             True = bore wall, False = outer boss/step face, None =
             unknown. OMITTED on non-cylindrical faces.
         - feature: bore walls only; the feature that cut it (when known).
+        - axis_point_mm: a point on the axis, only where the wall goes part of the
+            way round (slot ends, rounded corners).
         - box_mm: axis-aligned bounding box [xmin,ymin,zmin,xmax,ymax,
             zmax] in mm (None if SW didn't expose it). Lets
             verify_build_report derive through-vs-blind from geometry
@@ -2459,6 +2470,12 @@ def list_faces(body_name: str | None = None, selector: dict | None = None) -> li
                     f.pop(k, None)
         if f.get("feature") is None:
             f.pop("feature", None)
+        # Exact values for the bore inventory, which reports them for holes. Here only a
+        # part-round wall needs its axis: its centroid is off to the side.
+        sweep = f.pop("sweep_deg", None)
+        f.pop("axial_mm", None)
+        if sweep is None or sweep > 350:
+            f.pop("axis_point_mm", None)
     return faces
 
 
@@ -2491,9 +2508,10 @@ def get_feature_inventory() -> dict:
     capture_views(section=...) / list_faces.
 
     Also returns `bores`: a GEOMETRY-FIRST inventory of every cylindrical bore in
-    the solid (Ø, axis, center, through/blind, and `split`=True when a slot crosses
-    the bore — a clevis/fork, not a solid-hub hole), read from face geometry, not
-    the feature tree. This catches what per-feature detail can't: a split pin hole,
+    the solid (Ø, `count` of identical holes with `centers_mm`, axis, through/blind,
+    and `split`=True when a slot crosses the bore — a clevis/fork, not a solid-hub
+    hole), read from face geometry, not the feature tree; fillets are left out.
+    This catches what per-feature detail can't: a split pin hole,
     a bore shared across features, two bores in one cut.
 
     USE BEFORE modifying any multi-feature part: enumerate every cut, change one,
@@ -2502,7 +2520,7 @@ def get_feature_inventory() -> dict:
     """
     part = client.get_active_part_info()
     try:
-        faces = client.list_faces()
+        faces = without_fillet_faces(client.list_faces(), part.features)
     except Exception:
         faces = None  # geometry read is advisory; diameter just stays unconfirmed
     try:
@@ -2557,15 +2575,7 @@ def get_feature_inventory() -> dict:
         )
     split_bores = [b for b in bores if b.get("split")]
     if split_bores:
-        locs = ", ".join(
-            f"Ø{b['diameter_mm']:.1f}@{b['center_mm']}" for b in split_bores
-        )
-        caveats.append(
-            f"{len(split_bores)} bore(s) are SPLIT/interrupted (a slot crosses the "
-            f"bore — i.e. a clevis/fork, not a solid-hub hole): {locs}. Confirm this "
-            "is intended; a pin hole through a fork reads 'through' but is the wrong "
-            "topology for a solid-hub hole."
-        )
+        caveats.append(_interrupted_bores_note(split_bores))
     if not bores and faces:
         # Only a DEGRADED read earns the caveat: cylindrical bore-candidate
         # faces exist but carry no box_mm. A part with simply no cylindrical
@@ -2589,7 +2599,7 @@ def get_feature_inventory() -> dict:
         "feature_count": len(part.features),
         "cut_count": cut_count,
         "features": features_out,
-        "bores": bores,
+        "bores": group_bores(bores),
         "bodies": list(part.bodies),
         "caveats": caveats,
     })
@@ -3581,7 +3591,9 @@ def sheet_metal_bend(
     """Fold a sheet-metal part along the line(s) in the active sketch.
 
     First create_sketch_on_face on a flat face of the sheet and draw the bend
-    CENTRE line of the flat pattern across the tab to fold. Tabs round one base
+    CENTRE line of the flat pattern across the tab to fold. (Some drawings mark
+    the EDGE of the bend zone instead: its centre is angle_in_radians *
+    (radius + k_factor * thickness) / 2 further on.) Tabs round one base
     with the same angle, radius and direction: draw all their lines, ONE call.
 
     Args:
@@ -3644,8 +3656,9 @@ def move_faces(
         min_area_mm2/max_area_mm2, body}, sort: {axis: x|y|z|area,
         dir}, pick: all|first|last|int|[int]}.
 
-    Returns {name, faces, volume_before_mm3, volume_after_mm3}. The geometry is
-    re-read: an edit that changed nothing is removed again and raises.
+    Returns {name, faces, volume_before_mm3, volume_after_mm3, faces_before,
+    faces_after, note?}. The geometry is re-read: an edit that changed nothing is
+    removed again and raises. READ `note`: new faces can be slivers.
     """
     faces, report = _face_addresses(face_indices, selector)
     out = client.move_faces(
@@ -6525,6 +6538,9 @@ _BATCH_CREATING_OPS = _BATCH_MUTATING_OPS - _BATCH_ENTITY_OPS
 _BATCH_NOTE_KEYS = ("warning", "note", "closed_prior_sketch")
 
 
+_CUT_OPS = {"extrude_cut", "revolve_cut", "sweep_cut", "hole_wizard"}
+
+
 def _batch_runs_in_addin(ops=None) -> bool:
     """True when client.execute_batch(ops) goes over the add-in pipe (it resolves an
     edge selector's scope 'new'/'last_feature'); the mock/COM loops cannot."""
@@ -6755,6 +6771,13 @@ def execute_batch(
         summary = _cheap_build_summary()
         if summary is not None:
             result["summary"] = summary
+            if "solid_bodies" in summary and any(
+                op.get("tool") in _CUT_OPS for op in run_ops if isinstance(op, dict)
+            ):
+                result["warning"] = (
+                    f"The part is {summary['solid_bodies']} separate solid bodies. If a cut here "
+                    "split it, check that cut's direction and depth."
+                )
     result = _with_failed_op(result, ops)
     if isinstance(result, dict) and "failed_op" in result:
         i = result.get("failed_index")
@@ -8141,28 +8164,56 @@ def _report_verdict(ok: bool | None) -> str:
 _REPORT_CORE_KEYS = frozenset({"build_report_id", "ok", "bbox", "mass_properties"})
 # Inventory/prose blocks that carry signal only when cuts exist or a check fails.
 _REPORT_INVENTORY_KEYS = frozenset({
-    "caveats", "bores", "occluded_features", "recommended_section_views",
+    "caveats", "occluded_features", "recommended_section_views",
 })
+
+
+_REPORT_CAVEATS = [
+    "Report is advisory; human visual comparison against the source "
+    "render is still required.",
+    "BBox cannot detect wrong topology that preserves the envelope.",
+    "internal_features_check proves build fidelity (model matches the "
+    "recorded spec), not interpretation (a misread drawing is not caught).",
+    "occluded_features marked UNVERIFIED-by-render need a section render "
+    "(capture_views section) or list_faces read — an iso view can't see them.",
+]
+
+
+def _interrupted_bores_note(split: list[dict]) -> str:
+    dias = ", ".join(f"Ø{d:g}" for d in sorted({round(b["diameter_mm"], 2) for b in split}))
+    return (
+        f"{len(split)} bore(s) ({dias}) are interrupted: walls in line with a gap between "
+        "them, as in a clevis, a bore a slot crosses, or holes through separate flanges. "
+        "`segments_mm` gives each wall. Confirm that is intended."
+    )
 
 
 def _compact_build_report(report: dict, keep_inventory: bool) -> dict:
     """verify_build_report compact=True view: null/empty optional fields are
     omitted, and — on a cut-free part where nothing failed — so are the
-    constant caveats prose and the bores/occluded inventory (all empty or noise
-    there), incl. a PASSING bbox_check's constant caveats (unless its volume is
-    off by >10x). The registry keeps the FULL report either way."""
+    constant caveats prose and the occluded inventory (empty or noise there), incl.
+    a PASSING bbox_check's constant caveats (unless its volume is off by >10x). The
+    prose that is the same on every report is left out, and so are the sizes that
+    bbox_check repeats. The registry keeps the FULL report either way."""
     out = {
         k: v for k, v in report.items()
         if (keep_inventory or k not in _REPORT_INVENTORY_KEYS)
         and (k in _REPORT_CORE_KEYS or v not in (None, "", []))
     }
+    if "bores" in out:
+        out["bores"] = group_bores(out["bores"])
     bc = out.get("bbox_check")
     if (
-        not keep_inventory and isinstance(bc, dict) and "caveats" in bc
+        isinstance(bc, dict) and "caveats" in bc
         and bc.get("pass", bc.get("ok")) is True
         and (bc.get("volume") or {}).get("within_order_of_magnitude", True)
     ):
-        out["bbox_check"] = {k: v for k, v in bc.items() if k != "caveats"}
+        repeated = {"caveats", "measured_size_mm", "expected_size_mm"}
+        out["bbox_check"] = {k: v for k, v in bc.items() if k not in repeated}
+    if "caveats" in out:
+        out["caveats"] = [c for c in out["caveats"] if c not in _REPORT_CAVEATS]
+        if not out["caveats"]:
+            del out["caveats"]
     return out
 
 
@@ -8174,17 +8225,22 @@ def verify_build_report(
     mass_tolerance_pct: float = 2.0,
     expected_volume_mm3: float | None = None,
     expected_feature_count: int | None = None,
+    size_tolerance_mm: float | None = None,
     capture_view_names: list[str] | None = None,
     notes: str | None = None,
     compact: bool = True,
 ) -> dict | list:
     """FINAL verification report for the active part (end-of-build gate).
 
-    bbox (drawing_spec_id|expected_size_mm) = hard check; expected_mass_g
-    (±mass_tolerance_pct)/expected_volume_mm3/expected_feature_count = evidence.
+    Each of these you give must match for a PASS: size (drawing_spec_id|
+    expected_size_mm, ±size_tolerance_mm: default 0.5 mm or 0.1%, the larger),
+    expected_mass_g (±mass_tolerance_pct), expected_feature_count.
+    expected_volume_mm3 is a rough check that never decides. Sizes are compared in
+    any order, so which way the part lies is not checked; nor is where a feature
+    sits: compare `bores` and a render with the drawing.
     capture_view_names=["iso",..] → renders INLINE (privacy: see capture_views).
     compact=True omits nulls and, with no cuts or failures,
-    caveats/bores/occluded. notes: free text. Returns {ok, verdict, bbox, *_check,
+    caveats/occluded. notes: free text. Returns {ok, verdict, bbox, *_check,
     ...}. With no expected value, or only a volume: ok=null,
     verdict="NOT_CHECKED" — not a pass.
     """
@@ -8229,6 +8285,8 @@ def verify_build_report(
         bbox_check = _compute_bbox_verdict(
             measured_size_mm=bbox["size_mm"],
             expected_size_mm=expected_size_mm,
+            tolerance_mm=0.5 if size_tolerance_mm is None else size_tolerance_mm,
+            tolerance_pct=0.1 if size_tolerance_mm is None else 0.0,
             measured_volume_mm3=measured_volume,
             expected_volume_mm3=expected_volume_mm3,
         )
@@ -8261,7 +8319,7 @@ def verify_build_report(
     # the occluded-features readout below. Both are advisory and degrade gracefully.
     faces = None
     try:
-        faces = client.list_faces()
+        faces = without_fillet_faces(client.list_faces(), part.features)
     except Exception:
         faces = None  # geometry read is advisory; both readouts degrade gracefully
     # Body extent for geometric through-vs-blind: a bore face that reaches both ends
@@ -8284,12 +8342,7 @@ def verify_build_report(
     # bores (Ø + axis + position), not against the feature tree — resolves two
     # same-Ø bores, sees a split/clevis bore, and lets location be checked.
     bores = enumerate_bores(faces, body_box_mm)
-    # Bore inventory is only MEANINGFUL when cuts exist (or the spec recorded
-    # internals): with zero cut features, every cylindrical face is an outer
-    # surface and the inventory is noise (see report assembly below).
-    expose_bores = any(f.type in _CUT_BUILT_TYPES for f in part.features) or (
-        spec is not None and bool(spec.internal_features)
-    )
+    split_bores = [b for b in bores if b["split"]]
     internal_features_check = None
     if spec is not None and spec.internal_features:
         internal_features_check = reconcile_internal_features(
@@ -8373,13 +8426,17 @@ def verify_build_report(
     if capture_view_names:
         screenshot_paths = _capture_report_views(capture_view_names)
 
-    checks = [
-        c
-        for c in (bbox_check, mass_check, feature_count_check, internal_features_check)
+    checks = {
+        name: c
+        for name, c in (
+            ("size", bbox_check), ("mass", mass_check),
+            ("feature count", feature_count_check), ("internal features", internal_features_check),
+        )
         if c is not None
-    ]
+    }
+    failed = [name for name, c in checks.items() if not c.get("pass", c.get("ok", False))]
     # No expectation given means nothing was compared: that is not a pass.
-    ok = all(c.get("pass", c.get("ok", False)) for c in checks) if checks else None
+    ok = not failed if checks else None
     report_id = _next_prefixed_id("build_report", _BUILD_REPORT_REGISTRY)
     report = {
         "build_report_id": report_id,
@@ -8387,7 +8444,8 @@ def verify_build_report(
         "ok": ok,
         "verdict": _report_verdict(ok),
         "message": (
-            None if ok is not None
+            None if ok
+            else "Failed: " + ", ".join(failed) + "." if ok is False
             else _NOT_CHECKED_MESSAGE if expected_volume_mm3 is None
             else _VOLUME_ONLY_MESSAGE
         ),
@@ -8399,42 +8457,21 @@ def verify_build_report(
         "volume_check": volume_check,
         "mass_properties": mass_props,
         "mass_check": mass_check,
+        "feature_count": len(part.features),
+        "solid_bodies": len(part.bodies),
         "feature_count_check": feature_count_check,
         "internal_features_check": internal_features_check,
-        # Token economy: the bore inventory exists to catch dropped/misplaced
-        # CUTS. On a part with no cut features and no recorded internals, every
-        # "bore" is an OUTER face of the solid (a stepped shaft's steps read as
-        # split bores) — pure noise plus a false SPLIT alarm. Expose it only
-        # when it can mean something.
-        "bores": bores if expose_bores else [],
+        # Not only on parts with a cut feature: holes also come from a base sketch,
+        # a sheet-metal outline or an imported body.
+        "bores": bores,
         "occluded_features": occluded_features,
         "recommended_section_views": recommended_section_views,
         "screenshot_paths": screenshot_paths,
         "notes": notes or "",
         "density_warning": density_warning,
-        "caveats": [
-            "Report is advisory; human visual comparison against the source "
-            "render is still required.",
-            "BBox cannot detect wrong topology that preserves the envelope.",
-            "internal_features_check proves build fidelity (model matches the "
-            "recorded spec), not interpretation (a misread drawing is not caught).",
-            "occluded_features marked UNVERIFIED-by-render need a section render "
-            "(capture_views section) or list_faces read — an iso view can't see them.",
-        ]
-        + ([density_warning] if density_warning else [])
+        "caveats": _REPORT_CAVEATS
         + (
-            [
-                "SPLIT bore(s) present (a slot crosses the bore — clevis/fork, not a "
-                "solid-hub hole): "
-                + ", ".join(
-                    f"Ø{b['diameter_mm']:.1f}@{b['center_mm']}"
-                    for b in bores
-                    if b.get("split")
-                )
-                + ". Confirm intended."
-            ]
-            if expose_bores and any(b.get("split") for b in bores)
-            else []
+            [_interrupted_bores_note(split_bores)] if split_bores else []
         ),
     }
     # Same serialization hygiene as the simple read tools — the report embeds
@@ -8448,7 +8485,7 @@ def verify_build_report(
         # read that errored.
         keep_inventory = (
             any(f.type in _CUT_BUILT_TYPES for f in part.features)
-            or expose_bores
+            or (spec is not None and bool(spec.internal_features))
             or ok is False
             or (isinstance(mass_props, dict) and "error" in mass_props)
         )

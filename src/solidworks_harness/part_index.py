@@ -32,7 +32,7 @@ from typing import Any, Iterable
 
 from solidworks_harness.settings import prefer_existing
 from solidworks_harness.solidworks import SolidWorksError
-from solidworks_harness.verification import enumerate_bores
+from solidworks_harness.verification import enumerate_bores, without_fillet_faces
 
 #: Index filename, created inside the indexed folder (NOT the repo).
 INDEX_FILENAME = "solidworks_harness_index.sqlite"
@@ -110,7 +110,7 @@ def snapshot_from_client(client: Any) -> dict:
         faces = client.list_faces()
     except Exception:
         pass
-    bores = enumerate_bores(faces, body_box_mm)
+    bores = enumerate_bores(without_fillet_faces(faces, part.features), body_box_mm)
     features = [{"name": f.name, "type": f.type} for f in part.features]
     return {
         "part_name": part.name,

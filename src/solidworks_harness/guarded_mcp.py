@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import difflib
 import time
+from importlib.metadata import version
 from typing import Any, Callable
 
 from mcp.server.fastmcp import FastMCP
@@ -111,6 +112,8 @@ class GuardedMCP(FastMCP):
     def __init__(self, *args: Any, limits: RunLimits | None = None, **kwargs: Any) -> None:
         self.limits = limits or RunLimits.from_env()
         super().__init__(*args, **kwargs)
+        # FastMCP would otherwise introduce the server with the mcp library's version.
+        self._mcp_server.version = version("solidworks-harness")
 
     def add_tool(self, fn, name=None, title=None, description=None, annotations=None, **kwargs):
         name = name or fn.__name__
