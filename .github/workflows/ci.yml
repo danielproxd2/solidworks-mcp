@@ -12,7 +12,8 @@ on:
 
 jobs:
   python:
-    name: Python (${{ matrix.os }})
+    # The branch rule on main requires the checks by this name: change both together.
+    name: Python smoke (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
