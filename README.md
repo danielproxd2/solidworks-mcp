@@ -139,7 +139,7 @@ Lint and confirm the mock backend loads:
 
 ```bash
 uv sync
-uvx ruff check .
+uvx ruff@0.12.0 check .
 MCP_CAD_USE_MOCK=1 uv run mcp_cad
 ```
 
