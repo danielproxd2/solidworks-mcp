@@ -75,6 +75,11 @@ def _selector_from_call(node: ast.Call) -> dict:
     extra = set(kw) - _EDGE_SELECTOR_KW
     if extra:
         raise DslError(f"edges(): unknown arg(s) {sorted(extra)}; allowed {sorted(_EDGE_SELECTOR_KW)}")
+    if "dir" in kw and "sort" not in kw:
+        raise DslError(
+            "edges(): 'dir' requires 'sort' (dir orders the sorted axis; "
+            "without sort it would be silently ignored)"
+        )
     sel: dict = {"type": "edge"}
     flt = {_EDGE_FILTER_MAP[k]: v for k, v in kw.items() if k in _EDGE_FILTER_MAP}
     if flt:
@@ -142,6 +147,10 @@ def _method_to_op(call: ast.Call) -> dict:
     args: dict = {}
     for i, (pname, opname) in enumerate(params):
         if i < len(pos):
+            if pname in kw:
+                raise DslError(
+                    f".{method}(): got multiple values for argument '{pname}'"
+                )
             val = pos[i]
         elif pname in kw:
             val = kw[pname]

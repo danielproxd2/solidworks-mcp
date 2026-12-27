@@ -1,8 +1,8 @@
 """PDM-lite: a LOCAL, on-prem part-knowledge index over a folder of parts.
 
-Answers the shop question "¿ya hicimos algo parecido?" — a junior gets a
-drawing for a Ø40 bushing with a keyway and asks the library for near-matches
-instead of remodeling from scratch.
+Answers the shop question "have we built something like this before?" — a
+designer gets a drawing for a Ø40 shaft with a keyway and asks the library for
+near-matches instead of remodeling from scratch.
 
 Hard product constraints honored BY CONSTRUCTION:
   - The store is a local SQLite file living INSIDE the indexed parts folder.
@@ -14,14 +14,15 @@ Hard product constraints honored BY CONSTRUCTION:
   - The index file must never enter the repo (gitignored); it is derived
     from customer geometry.
 
-Spanish queryability: free text is normalized (lowercase, accents stripped)
-and AND-matched per token against filename + part name + notes, so
-"buje balero" finds "Buje_Balero_v3.SLDPRT".
+Free-text queries: text is normalized (lowercase, accents stripped) and
+AND-matched per token against filename + part name + notes, so
+"shaft keyway" finds "Shaft_Keyway_v3.SLDPRT".
 """
 
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import sqlite3
 import unicodedata
@@ -29,6 +30,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+from mcp_cad.solidworks import SolidWorksError
 from mcp_cad.verification import enumerate_bores
 
 #: Index filename, created inside the indexed folder (NOT the repo).
@@ -66,7 +68,7 @@ _CUT_TYPES = {"hole_wizard", "cut_extrude", "cut_revolve", "cut_sweep"}
 
 
 def normalize_text(text: str) -> str:
-    """Lowercase + strip accents/diacritics, so 'Chaflán' matches 'chaflan'."""
+    """Lowercase + strip accents/diacritics, so accents never decide a match."""
     decomposed = unicodedata.normalize("NFD", str(text or "").lower())
     return "".join(c for c in decomposed if not unicodedata.combining(c))
 
@@ -194,6 +196,26 @@ class PartIndex:
             part_id = con.execute(
                 "SELECT id FROM parts WHERE path = ?", (str(path),)
             ).fetchone()["id"]
+            if not notes:
+                # The upsert preserved the old notes COLUMN but overwrote
+                # search_text with a value computed WITHOUT them — recompute so
+                # preserved notes stay searchable.
+                row = con.execute(
+                    "SELECT notes FROM parts WHERE id = ?", (part_id,)
+                ).fetchone()
+                kept = (row["notes"] or "") if row else ""
+                if kept:
+                    con.execute(
+                        "UPDATE parts SET search_text = ? WHERE id = ?",
+                        (
+                            normalize_text(" ".join((
+                                filename,
+                                snapshot.get("part_name") or "",
+                                kept,
+                            ))),
+                            part_id,
+                        ),
+                    )
             con.execute("DELETE FROM bores WHERE part_id = ?", (part_id,))
             con.executemany(
                 "INSERT INTO bores (part_id, diameter_mm, through, split) "
@@ -239,7 +261,7 @@ class PartIndex:
         """Structured + free-text query over the index. All filters AND together.
 
         - text: normalized tokens, EVERY token must appear in filename/part
-          name/notes (accent-insensitive — 'chaflán' matches 'chaflan').
+          name/notes (accent- and case-insensitive).
         - bore_diameter_mm: part must contain a bore within ±diameter_tol_mm.
         - min/max_mass_g: mass window.
         - fits_envelope_mm: [x, y, z] stock envelope; matches parts whose bbox
@@ -263,8 +285,12 @@ class PartIndex:
             where.append("p.mass_g <= ?")
             args.append(float(max_mass_g))
         for token in normalize_text(text or "").split():
-            where.append("p.search_text LIKE ?")
-            args.append(f"%{token}%")
+            # % and _ are LIKE wildcards ('shaft_key' would also match
+            # 'shaftXkey') — escape them so tokens match literally.
+            escaped = (token.replace("\\", "\\\\")
+                       .replace("%", r"\%").replace("_", r"\_"))
+            where.append(r"p.search_text LIKE ? ESCAPE '\'")
+            args.append(f"%{escaped}%")
         if where:
             sql.append("WHERE " + " AND ".join(where))
         sql.append("ORDER BY p.filename")
@@ -360,6 +386,26 @@ def iter_doc_files(
     )
 
 
+class DocumentOpenInSolidWorks(SolidWorksError):
+    """A folder walk found the file already open in SolidWorks and left it
+    untouched (see `ensure_not_open`)."""
+
+
+def ensure_not_open(client: Any, path: str) -> None:
+    """Raise `DocumentOpenInSolidWorks` if SolidWorks already holds `path` (the
+    designer's own doc, maybe with unsaved edits). Folder walkers (index_folder,
+    the batch lane) open → read → force-close each file; on an already-open file
+    OpenDoc6 re-activates the designer's doc and that force-close would QuitDoc
+    it — silent loss of their work, even from a dry-run preview. So a walker
+    only ever closes what it opened itself. A probe failure propagates as-is:
+    the caller reports the file and never opens it (fail closed)."""
+    if client.is_document_open(path):
+        name = ntpath.basename(str(path))   # SW paths are Windows paths
+        raise DocumentOpenInSolidWorks(
+            f"{name} is open in SolidWorks — save/close it first (a folder "
+            "walk never closes or discards a document you already had open).")
+
+
 def index_folder(
     client: Any,
     folder: str | os.PathLike,
@@ -373,7 +419,9 @@ def index_folder(
 
     SW COM is single-process — parts are opened one at a time, and each one is
     closed (force=True: indexing reads never intend to keep changes) before the
-    next opens. Per-file failures are collected, not fatal."""
+    next opens. A part already open in SW is never opened or closed here (see
+    `ensure_not_open`) — it lands in `failed` and is retried on the next run.
+    Per-file failures are collected, not fatal."""
     root = Path(folder)
     if not root.is_dir():
         raise ValueError(f"folder does not exist or is not a directory: {folder}")
@@ -388,6 +436,7 @@ def index_folder(
             skipped.append(path.name)
             continue
         try:
+            ensure_not_open(client, str(path))   # never QuitDoc the designer's doc
             client.open_document(str(path))
             try:
                 snapshot = snapshot_from_client(client)

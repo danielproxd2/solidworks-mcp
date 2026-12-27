@@ -37,7 +37,7 @@ backend) installs only on Windows via the `platform_system=='Windows'` marker.
 ## Validating changes
 
 ```bash
-uvx ruff check src tools                       # lint
+uvx ruff@0.12.0 check src tools                       # lint
 uv run python -m compileall -q src tools       # compile check
 MCP_CAD_USE_MOCK=1 uv run mcp_cad              # server loads against the mock
 ```
@@ -64,9 +64,10 @@ adapter in `src/mcp_cad/addin_client.py`.
 
 ## Conventions
 
-- **Spanish is a product requirement**, not a translation. Tool docstrings and error
-  messages use the Spanglish CAD vocabulary; plane-name args accept both English and
-  Spanish UI names. Preserve this.
+- **English only, any UI language.** Docstrings, messages, documentation and names in
+  the code are in English. SOLIDWORKS translates plane, material and entity names, so
+  never match on a translated name: find default planes by their place in the feature
+  tree, features by type, and pass the document's own names through.
 - **Surgical changes.** Every changed line should trace to the stated goal. Prefer the
   minimum change that solves the problem.
 - **No customer geometry in the repo.** Use synthetic fixtures only. `.sldprt` /
@@ -80,7 +81,7 @@ adapter in `src/mcp_cad/addin_client.py`.
 
 - Keep PRs focused and reviewable.
 - Include what changed, why, and how you validated it (commands + results).
-- Ensure `uvx ruff check src tools` passes and the server starts in mock mode.
+- Ensure `uvx ruff@0.12.0 check src tools` passes and the server starts in mock mode.
 
 By contributing, you agree your contributions are licensed under the same license as
 this project.

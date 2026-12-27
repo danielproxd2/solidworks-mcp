@@ -5,7 +5,7 @@ description = "Local MCP server and optional in-process add-in for controlled SO
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "mcp>=1.0.0",
+    "mcp>=1.0.0,<2",  # 2.x renamed FastMCP; the server does not start on it
     "pywin32>=306; platform_system=='Windows'",
     "pillow>=10.0.0",
 ]

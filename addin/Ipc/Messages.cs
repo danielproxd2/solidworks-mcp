@@ -8,7 +8,7 @@ namespace McpCad.Addin.Ipc
     ///
     /// Request:  {"id": "...", "tool": "extrude_sketch", "args": { ... }}
     /// Response: {"ok": true,  "result": &lt;dict | DTO-shaped object&gt;}
-    ///        |  {"ok": false, "error": {"type": "...", "es": "...", "en": "..."}}
+    ///        |  {"ok": false, "error": {"type": "...", "message": "..."}}
     ///
     /// Requests are parsed as a <see cref="JObject"/> in
     /// <c>NamedPipeServer.HandleLine</c> (the `args` object is forwarded to the
@@ -25,20 +25,19 @@ namespace McpCad.Addin.Ipc
 
         public static Response Success(object result) => new Response { Ok = true, Result = result };
 
-        public static Response Failure(string type, string es, string en) =>
-            new Response { Ok = false, Error = new ErrorInfo { Type = type, Es = es, En = en } };
+        public static Response Failure(string type, string message) =>
+            new Response { Ok = false, Error = new ErrorInfo { Type = type, Message = message } };
     }
 
     /// <summary>
-    /// Structured, bilingual error. The Python side rehydrates this into the
-    /// matching exception class (SolidWorksError / SolidWorksConnectionError /
-    /// ValueError) and formats the message with `_bilingual(es, en)` so the
-    /// Spanish-first error contract (CLAUDE.md) is preserved end-to-end.
+    /// Structured error, the same {"type", "message"} shape every Python backend
+    /// uses. The Python side rehydrates it into the matching exception class
+    /// (SolidWorksError / SolidWorksConnectionError / ValueError) carrying the
+    /// message verbatim.
     /// </summary>
     internal sealed class ErrorInfo
     {
         [JsonProperty("type")] public string Type;
-        [JsonProperty("es")] public string Es;
-        [JsonProperty("en")] public string En;
+        [JsonProperty("message")] public string Message;
     }
 }

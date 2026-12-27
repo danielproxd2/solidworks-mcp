@@ -33,8 +33,7 @@ namespace McpCad.Addin
 
         private const string Title = "MCP CAD Bridge";
         private const string Description =
-            "Puente IPC local para el copiloto MCP_CAD (SolidWorks-resident). " +
-            "[en: Local IPC bridge for the MCP_CAD copilot.]";
+            "Local IPC bridge between SolidWorks and the MCP_CAD server.";
 
         /// <summary>Named pipe the Python server connects to: \\.\pipe\mcp_cad_bridge.</summary>
         public const string PipeName = "mcp_cad_bridge";

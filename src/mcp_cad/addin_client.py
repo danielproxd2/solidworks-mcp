@@ -33,6 +33,7 @@ import threading
 import time
 
 from mcp_cad.solidworks import (
+    SolidWorksClient,
     AssemblyInfo,
     Component,
     Feature,
@@ -42,11 +43,16 @@ from mcp_cad.solidworks import (
     SolidWorksConnectionError,
     SolidWorksError,
     WinComSolidWorksClient,
-    _bilingual,
 )
 
 PIPE_NAME = "mcp_cad_bridge"
 _PIPE_PATH = r"\\.\pipe\mcp_cad_bridge"
+
+
+class PipeUnreachableError(SolidWorksConnectionError):
+    """The request provably NEVER reached the add-in (write-phase failure after
+    reconnect). Distinct from a lost RESPONSE: falling back to COM for this call
+    cannot double-apply anything, so routing may transparently degrade."""
 
 
 # --------------------------------------------------------------------------- #
@@ -182,23 +188,15 @@ class _PipeClient:
                 except Exception as exc:  # noqa: BLE001
                     self._close()
                     raise SolidWorksConnectionError(
-                        _bilingual(
-                            "La operación se envió al add-in pero se perdió su "
-                            f"respuesta; NO se reintenta para no aplicarla dos veces: {exc}",
-                            "The operation reached the add-in but its response was "
-                            f"lost; not retried, to avoid applying it twice: {exc}",
-                        )
+                        ("The operation reached the add-in but its response was "
+                            f"lost; not retried, to avoid applying it twice: {exc}")
                     ) from exc
                 self._record(tool, (time.monotonic() - _t0) * 1000.0)
                 return envelope
 
-            raise SolidWorksConnectionError(
-                _bilingual(
-                    "No se pudo comunicar con el add-in de SolidWorks por el "
-                    f"named pipe (¿SolidWorks abierto y add-in cargado?): {last_exc}",
-                    "Could not reach the SolidWorks add-in over the named pipe "
-                    f"(is SolidWorks open with the add-in loaded?): {last_exc}",
-                )
+            raise PipeUnreachableError(
+                ("Could not reach the SolidWorks add-in over the named pipe "
+                    f"(is SolidWorks open with the add-in loaded?): {last_exc}")
             ) from last_exc
 
     def _read_line(self) -> bytes:
@@ -209,13 +207,45 @@ class _PipeClient:
             _hr, chunk = win32file.ReadFile(self._handle, 65536)
             if not chunk:
                 raise SolidWorksConnectionError(
-                    _bilingual(
-                        "El add-in cerró la conexión.",
-                        "The add-in closed the connection.",
-                    )
+                    "The add-in closed the connection."
                 )
             buf.extend(chunk)
         return bytes(buf)
+
+
+# --------------------------------------------------------------------------- #
+# Error shape
+# --------------------------------------------------------------------------- #
+def _normalize_error(error) -> dict:
+    """Return an add-in error as {"type", "message"} — the shape every backend
+    uses. Compatibility shim: add-in DLLs built before the English-only switch
+    send one text per language under two-letter keys; keep the English one."""
+    err = dict(error) if isinstance(error, dict) else {}
+    texts = {k: err.pop(k) for k in [k for k in err if len(k) == 2]}
+    if "message" not in err and texts:
+        err["message"] = texts.get("en") or next(iter(texts.values())) or "Error"
+    err.setdefault("message", "Error")
+    return err
+
+
+# Compatibility shim, same lifetime as _normalize_error: a pre-switch DLL also
+# returns two successful-result strings as "<other language> [en: <English>]" —
+# get_mass_properties' `warning` and undo's `note`. Keep the English half. Only
+# these top-level keys are covered (the error shape and the mate slot are
+# handled separately); rebuilding + redeploying the add-in retires all three.
+_LEGACY_BILINGUAL_RESULT_KEYS = ("warning", "note")
+_LEGACY_EN_MARKER = "[en: "
+
+
+def _english_half(text):
+    """'<text> [en: <English>]' -> '<English>'; any other value is returned unchanged."""
+    if not isinstance(text, str) or _LEGACY_EN_MARKER not in text:
+        return text
+    tail = text.split(_LEGACY_EN_MARKER, 1)[1].strip()
+    if not tail.endswith("]"):
+        return text
+    en = tail[:-1].strip()
+    return (en[:1].upper() + en[1:]) if en else text
 
 
 # --------------------------------------------------------------------------- #
@@ -259,11 +289,26 @@ def _as_component(d: dict) -> Component:
         state=d.get("state", "resolved"),
         origin_mm=d.get("origin_mm"),
         rotation_rows=d.get("rotation_rows"),
+        # The C# add-in emits `fixed` from insert_component and
+        # get_active_assembly_info but NOT from the suppression responses
+        # (ComponentSuppressionDict) — default False covers that path;
+        # verify_assembly_report tolerates a fixed-blind backend via its
+        # presumed-skeleton fallback (see server.py).
+        fixed=d.get("fixed", False),
     )
 
 
+# A mate slot that references a top-level assembly plane/axis/origin reads
+# "(assembly)" (COM driver + current add-in). Compatibility shim: add-in DLLs
+# built before the English-only switch send that word in another language, also in
+# parentheses, which no component name is.
+
+
 def _as_mate(d: dict) -> Mate:
-    comps = d.get("components") or ["?", "?"]
+    comps = [
+        "(assembly)" if str(c).startswith("(") and str(c).endswith(")") else c
+        for c in (d.get("components") or ["?", "?"])
+    ]
     return Mate(
         name=d["name"],
         type=d["type"],
@@ -348,7 +393,6 @@ _RESULT_ADAPTERS = {
     # Wave D (3) — shell (hollow out):
     "shell_part": _as_feature,            # returns a Feature dataclass
     # Wave D (4) — hole wizard (ISO tap / counterbore):
-    "hole_wizard": _as_feature,           # returns a Feature dataclass
     # Wave E (1) — feature patterns (linear / circular / mirror):
     "linear_pattern": _as_feature,        # returns a Feature dataclass
     "circular_pattern": _as_feature,      # returns a Feature dataclass
@@ -385,6 +429,65 @@ _RESULT_ADAPTERS = {
     "end_batch": _identity,
     "execute_batch": _identity,
 }
+
+# Ops the COM driver must run even when the add-in advertises them, alone or in a
+# batch. hole_wizard: the add-in drops one hole at the part origin and ignores
+# positions_mm. Port _select_hole_points to C# before routing it again.
+# The others are not ported to C# yet.
+_COM_ONLY_OPS = {
+    "hole_wizard", "create_spline", "loft_sketches", "sheet_metal_base", "sheet_metal_bend",
+    "move_faces", "delete_faces", "combine_bodies", "move_body",
+}
+# Arguments the C# side does not know. It would ignore them and build the wrong
+# shape without an error, so a call that uses one goes to the COM driver.
+_COM_ONLY_ARGS = {
+    "extrude_sketch": {"draft_deg", "start_offset_mm"},
+    "extrude_cut": {"draft_deg"},
+    "create_reference_plane": {"points_mm"},
+    "fillet": {"skip_refused"},
+    "chamfer": {"skip_refused"},
+}
+
+
+def _call_needs_com(name: str, kwargs: dict, args: tuple = ()) -> bool:
+    if args:  # the server passes some arguments by position
+        names = [n for n in inspect.signature(getattr(SolidWorksClient, name)).parameters if n != "self"]
+        kwargs = {**dict(zip(names, args)), **kwargs}
+    if name in _COM_ONLY_OPS or any(kwargs.get(k) for k in _COM_ONLY_ARGS.get(name, ())):
+        return True
+    if _args_need_com(name, kwargs):
+        return True
+    if name == "extrude_sketch":
+        return kwargs.get("end_condition") in ("mid_plane", "up_to_next")
+    if name in ("open_document", "save_as"):  # neutral files: import and export options live in COM
+        return not str(kwargs.get("path", "")).lower().endswith((".sldprt", ".sldasm", ".slddrw"))
+    return False
+
+
+def _selector_needs_com(args: dict) -> bool:
+    flt = (args.get("selector") or {}).get("filter") if isinstance(args.get("selector"), dict) else None
+    return isinstance(flt, dict) and "within_mm" in flt
+
+
+def _args_need_com(tool: str, args: dict) -> bool:
+    """"$N" references, origin axes by letter, a cut to both sides, minor arcs."""
+    if any(isinstance(x, str) and x[:1] == "$"
+           for v in args.values() for x in (v if isinstance(v, list) else [v])):
+        return True
+    return (str(args.get("axis_name", "")).lower() in ("x", "y", "z")
+            or args.get("end_condition") == "through_all_both"
+            or args.get("direction") == "minor")
+
+
+def _batch_needs_com(ops) -> bool:
+    return isinstance(ops, (list, tuple)) and any(
+        isinstance(op, dict) and (
+            _call_needs_com(op.get("tool"), op.get("args") or {})
+            or _selector_needs_com(op.get("args") or {})
+            or _args_need_com(op.get("tool"), op.get("args") or {})
+        ) for op in ops
+    )
+
 
 # Sketch-origin single source of truth. The COM driver keeps _sketch_origin on one
 # object, but once some sketch setters/readers route to the add-in and others stay
@@ -496,6 +599,12 @@ class PipeAddinSolidWorksClient:
             return _origin_aware
         if name in _RESULT_ADAPTERS and name in self._advertised:
             def _routed(*args, **kwargs):
+                if name == "execute_batch" and _batch_needs_com(
+                    args[0] if args else kwargs.get("ops")
+                ):
+                    return self._fallback.execute_batch(*args, **kwargs)
+                if _call_needs_com(name, kwargs, args):
+                    return getattr(self._fallback, name)(*args, **kwargs)
                 return self._route(name, args, kwargs)
 
             _routed.__name__ = name
@@ -509,7 +618,8 @@ class PipeAddinSolidWorksClient:
         (extrude_cut) is given the tracked origin first, because the create_sketch*
         that set it may have run on the add-in (whose state COM can't see); the
         add-in consumer (extrude_sketch) gets it injected by _route instead."""
-        routed = name in _RESULT_ADAPTERS and name in self._advertised
+        routed = (name in _RESULT_ADAPTERS and name in self._advertised
+                  and not _call_needs_com(name, kwargs, args))
         if name in _ORIGIN_CONSUMERS and not routed:
             try:
                 self._fallback._sketch_origin = self._origin
@@ -531,20 +641,47 @@ class PipeAddinSolidWorksClient:
         bound = sig.bind(*args, **kwargs)
         bound.apply_defaults()
         arguments = dict(bound.arguments)
+        for k in _COM_ONLY_ARGS.get(name, ()):  # at their defaults, or it had gone to COM
+            arguments.pop(k, None)
         if name in _ORIGIN_DIRECTION_CONSUMERS:
             # H2: feed the add-in the authoritative origin — its own _sketchOrigin
             # field can't see a face sketch created via the COM fallback (or a setter
             # that ran on the other backend). Older add-in builds ignore this extra
             # arg (backward-compatible).
             arguments["sketch_origin"] = self._origin
-        envelope = self._pipe.call(name, arguments)
+        try:
+            envelope = self._pipe.call(name, arguments)
+        except PipeUnreachableError as exc:
+            # The request never left this process (write-phase failure), so a
+            # COM fallback cannot double-apply. Drop the stale capability set —
+            # routing degrades to COM for the rest of the session and
+            # _maybe_rehandshake re-advertises when the pipe comes back
+            # (transparent-fallback design; an add-in unloaded mid-session must
+            # not brick every ported tool for the life of the process).
+            self._advertised = set()
+            self._handshake_error = str(exc)
+            if name in _ORIGIN_CONSUMERS:
+                try:
+                    self._fallback._sketch_origin = self._origin
+                except Exception:  # noqa: BLE001
+                    pass
+            return getattr(self._fallback, name)(*args, **kwargs)
         if not envelope.get("ok", False):
             self._raise(envelope.get("error"))
-        return _RESULT_ADAPTERS[name](envelope.get("result"))
+        result = envelope.get("result")
+        # An in-band failure (execute_batch's {ok: False, error: {...}}) gets the
+        # same error shape as the mock/COM backends (see _normalize_error).
+        if isinstance(result, dict):
+            if isinstance(result.get("error"), dict):
+                result["error"] = _normalize_error(result["error"])
+            for key in _LEGACY_BILINGUAL_RESULT_KEYS:
+                if key in result:
+                    result[key] = _english_half(result[key])
+        return _RESULT_ADAPTERS[name](result)
 
     def _raise(self, error) -> None:
-        err = error or {}
-        msg = _bilingual(err.get("es", "Error"), err.get("en", "Error"))
+        err = _normalize_error(error)
+        msg = err["message"]
         etype = err.get("type", "SolidWorksError")
         if etype == "SolidWorksConnectionError":
             raise SolidWorksConnectionError(msg)
@@ -554,8 +691,16 @@ class PipeAddinSolidWorksClient:
 
     @staticmethod
     def _format_error(error) -> str:
-        err = error or {}
-        return _bilingual(err.get("es", "Error"), err.get("en", "Error"))
+        return _normalize_error(error)["message"]
+
+    def routes_to_addin(self, name: str, ops=None) -> bool:
+        """Whether Protocol method `name` would go over the pipe right now (vs
+        the COM fallback) — e.g. server.execute_batch picks its pre-flight by it.
+        `ops`: the op list, when `name` is execute_batch."""
+        if _batch_needs_com(ops):
+            return False
+        self._maybe_rehandshake()
+        return name in _RESULT_ADAPTERS and name in self._advertised
 
     # --- diagnostics (consumed by verify_setup) ----------------------------
     def backend_status(self) -> dict:
@@ -567,6 +712,10 @@ class PipeAddinSolidWorksClient:
             "sw": self._sw_year,
             "advertised_tools": sorted(self._advertised),
             "routed_tools": sorted(self._advertised & set(_RESULT_ADAPTERS)),
+            # The routing GAP: tools this client could route but the loaded
+            # add-in DLL does not advertise (stale build) — they silently run
+            # on the slower out-of-process COM fallback.
+            "unrouted_tools": sorted(set(_RESULT_ADAPTERS) - self._advertised),
             "error": self._handshake_error,
             # Perf counters (Phase 0): method-name + timing + counts only,
             # in-memory; never customer geometry/file names (CLAUDE.md #5).

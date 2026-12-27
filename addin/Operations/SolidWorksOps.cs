@@ -153,6 +153,12 @@ namespace McpCad.Addin.Operations
             "modify_dimension",
             // Wave F (6) — component posing (drag-equivalent, branch-safe mating):
             "move_component",
+            // Performance / batching (Phase 2) — one main-thread drain, one
+            // rebuild. Advertising these flips addin_client's routing gate so
+            // batches run in-process instead of falling back to the COM driver.
+            "begin_batch",
+            "end_batch",
+            "execute_batch",
         };
 
         public object Execute(string tool, JObject a)
@@ -240,7 +246,6 @@ namespace McpCad.Addin.Operations
 
                 default:
                     throw SwOpError.BadInput(
-                        "El add-in no implementa la herramienta '" + tool + "' (aún).",
                         "Add-in does not implement tool '" + tool + "' (yet).");
             }
         }
@@ -304,11 +309,9 @@ namespace McpCad.Addin.Operations
                 }
                 if (bodyCount == 0)
                     throw SwOpError.Failed(
-                        "El ensamble activo no tiene componentes resueltos; no hay caja envolvente que medir.",
                         "Active assembly has no resolved components; nothing to bound.");
                 if (boxed == 0)
                     throw SwOpError.Failed(
-                        $"El ensamble tiene {bodyCount} componente(s) pero GetBox no devolvió una caja válida para ninguno.",
                         $"Assembly has {bodyCount} component(s) but GetBox returned no valid box for any of them.");
                 double[] aMinMm = { MmFromM(xMin), MmFromM(yMin), MmFromM(zMin) };
                 double[] aMaxMm = { MmFromM(xMax), MmFromM(yMax), MmFromM(zMax) };
@@ -329,7 +332,6 @@ namespace McpCad.Addin.Operations
                 catch (Exception e)
                 {
                     throw SwOpError.Failed(
-                        $"GetBodyBox falló para el cuerpo '{kv.Key}': {e.Message}.",
                         $"GetBodyBox failed for body '{kv.Key}': {e.Message}.");
                 }
                 double[] box = raw as double[];
@@ -341,11 +343,9 @@ namespace McpCad.Addin.Operations
 
             if (bodyCount == 0)
                 throw SwOpError.Failed(
-                    "La pieza activa no tiene cuerpos sólidos; no hay caja envolvente que medir.",
                     "Active part has no solid bodies; nothing to bound.");
             if (boxed == 0)
                 throw SwOpError.Failed(
-                    $"La pieza tiene {bodyCount} cuerpo(s) pero GetBodyBox no devolvió una caja válida para ninguno.",
                     $"Part has {bodyCount} body(ies) but GetBodyBox returned no valid box for any of them.");
 
             double[] minMm = { MmFromM(xMin), MmFromM(yMin), MmFromM(zMin) };
@@ -371,12 +371,10 @@ namespace McpCad.Addin.Operations
             object raw = ext.CreateMassProperty2();
             if (raw == null)
                 throw SwOpError.Failed(
-                    "CreateMassProperty2 devolvió null — el documento puede no tener cuerpos sólidos.",
                     "CreateMassProperty2 returned null — the document may have no solid bodies.");
             IMassProperty2 mp = raw as IMassProperty2;
             if (mp == null)
                 throw SwOpError.Failed(
-                    "No se pudo obtener IMassProperty2 del documento.",
                     "Could not obtain IMassProperty2 for the document.");
 
             double massKg = mp.Mass;
@@ -386,7 +384,7 @@ namespace McpCad.Addin.Operations
             double[] cogM = AsDoubles(mp.CenterOfMass, 3);
             double[] moiKgM2 = AsDoubles(mp.PrincipalMomentsOfInertia, 3);
 
-            return new Dictionary<string, object>
+            var result = new Dictionary<string, object>
             {
                 ["mass_g"] = massKg * 1000.0,
                 ["volume_mm3"] = volumeM3 * 1.0e9,
@@ -395,7 +393,18 @@ namespace McpCad.Addin.Operations
                 ["density_kg_per_m3"] = density,
                 ["principal_moments_g_mm2"] = new[] { moiKgM2[0] * 1.0e9, moiKgM2[1] * 1.0e9, moiKgM2[2] * 1.0e9 },
             };
+            // Cheap read-only check: a sketch in edit mode makes the read unreliable
+            // (same keys/text as solidworks.py::_MASS_SKETCH_OPEN).
+            if (TryActiveSketchName(model.SketchManager) != null)
+            {
+                result["sketch_open"] = true;
+                result["warning"] = MassSketchOpenWarning;
+            }
+            return result;
         }
+
+        private const string MassSketchOpenWarning =
+            "A sketch is open for editing: mass may be unreliable; exit it and re-read.";
 
         /// <summary>Name / modified flag / features (name,type,dimensions) / solid-body
         /// names of the active part. Mirrors WinComSolidWorksClient.get_active_part_info,
@@ -496,7 +505,7 @@ namespace McpCad.Addin.Operations
         {
             string featureName = (string)a["feature_name"];
             if (string.IsNullOrEmpty(featureName))
-                throw SwOpError.BadInput("feature_name requerido", "feature_name is required");
+                throw SwOpError.BadInput("feature_name is required");
             IModelDoc2 model = ActivePart();
 
             IFeature target = null;
@@ -856,7 +865,6 @@ namespace McpCad.Addin.Operations
             var names = all.ConvertAll(kv => kv.Key);
             if (!names.Contains(bodyName))
                 throw SwOpError.BadInput(
-                    $"Cuerpo desconocido '{bodyName}'. Disponibles: [{string.Join(", ", names)}]",
                     $"Unknown body '{bodyName}'. Available: [{string.Join(", ", names)}]");
             return all.FindAll(kv => kv.Key == bodyName);
         }
@@ -933,8 +941,6 @@ namespace McpCad.Addin.Operations
 
                 if (!ok)
                     throw SwOpError.Failed(
-                        $"No se pudo capturar la vista '{v}' (SaveAs PNG falló: {reason}). " +
-                        "Causa probable: SW abrió el diálogo de opciones de imagen, o la pieza no está visible.",
                         $"Could not capture view '{v}' (SaveAs PNG failed: {reason}). " +
                         "Likely: SW popped the image-export options dialog, or the part isn't visible.");
 
@@ -947,39 +953,20 @@ namespace McpCad.Addin.Operations
         // Documented chain: IModelDoc2.ModelViewManager -> CreateSectionViewData()
         // -> CreateSectionView(svData) -> RemoveSectionView() (help.solidworks.com,
         // IModelViewManager). UNVERIFIED until a live add-in rebuild + run.
-        private static readonly Dictionary<string, string[]> SectionPlaneNames = new Dictionary<string, string[]>
-        {
-            ["front"] = new[] { "Alzado", "Front Plane", "Front" },
-            ["top"] = new[] { "Planta", "Top Plane", "Top" },
-            ["right"] = new[] { "Vista lateral", "Right Plane", "Right" },
-        };
-
         private static (string, double, bool) ParseSection(JToken sec)
         {
             if (!(sec is JObject o)) return (null, 0.0, false);
             string plane = ((string)o["plane"] ?? "").Trim().ToLowerInvariant();
-            if (plane == "alzado") plane = "front";
-            else if (plane == "planta") plane = "top";
-            else if (plane == "vista lateral") plane = "right";
-            if (!SectionPlaneNames.ContainsKey(plane))
+            if (Array.IndexOf(DefaultPlanes, plane) < 0)
                 throw SwOpError.BadInput(
-                    $"section.plane debe ser front/top/right; recibí '{plane}'.",
                     $"section.plane must be front/top/right; got '{plane}'.");
             double off = o["offset_mm"]?.Value<double>() ?? 0.0;
             return (plane, off, true);
         }
 
-        private static SwOpError SectionUnavailable(string es, string en) =>
+        private static SwOpError SectionUnavailable(string reason) =>
             SwOpError.Failed(
-                es + ". Usa list_faces (radio + centroide) para verificar cortes internos.",
-                en + ". Use list_faces (radius + centroid) to verify internal cuts instead.");
-
-        private static bool SelectAnyPlane(ModelDocExtension ext, string[] names)
-        {
-            foreach (string nm in names)
-                if (ext.SelectByID2(nm, "PLANE", 0, 0, 0, false, 0, null, 0)) return true;
-            return false;
-        }
+                reason + ". Use list_faces (radius + centroid) to verify internal cuts instead.");
 
         private string EnableSectionView(IModelDoc2 model, string plane, double offsetMm)
         {
@@ -990,22 +977,24 @@ namespace McpCad.Addin.Operations
             // scalar-offset arg); offset 0 sections on the standard plane.
             if (Math.Abs(offsetMm) > 1e-9)
             {
-                if (!SelectAnyPlane(ext, SectionPlaneNames[plane]))
-                    throw SectionUnavailable($"no se pudo seleccionar el plano base {plane}",
-                                             $"could not select base plane {plane}");
+                if (SelectPlaneByAnyName(model, plane) == null)
+                    throw SectionUnavailable($"could not select base plane {plane}");
+                // InsertRefPlane takes the distance as a MAGNITUDE (SW silently
+                // abs()'s a signed value); the side is the OptionFlip constraint
+                // bit (0x100) ORed with Distance (8). Same sign-decomposition as
+                // the Python twin's create_reference_plane (2026-06 campaign fix).
                 IFeature rp = (IFeature)model.FeatureManager.InsertRefPlane(
-                    8, offsetMm * MetersPerMm, 0, 0, 0, 0);  // 8 = swRefPlaneReferenceConstraint_Distance
+                    8 | (offsetMm < 0 ? 256 : 0),
+                    Math.Abs(offsetMm) * MetersPerMm, 0, 0, 0, 0);
                 if (rp == null)
-                    throw SectionUnavailable("InsertRefPlane devolvió null", "InsertRefPlane returned null");
+                    throw SectionUnavailable("InsertRefPlane returned null");
                 tempPlane = rp.Name;
                 try { model.ClearSelection2(true); } catch { }
                 if (!ext.SelectByID2(tempPlane, "PLANE", 0, 0, 0, false, 0, null, 0))
-                    throw SectionUnavailable("no se pudo seleccionar el plano temporal",
-                                             "could not select temp plane");
+                    throw SectionUnavailable("could not select temp plane");
             }
-            else if (!SelectAnyPlane(ext, SectionPlaneNames[plane]))
-                throw SectionUnavailable($"no se pudo seleccionar el plano {plane}",
-                                         $"could not select plane {plane}");
+            else if (SelectPlaneByAnyName(model, plane) == null)
+                throw SectionUnavailable($"could not select plane {plane}");
             try
             {
                 IModelViewManager mvm = model.ModelViewManager;
@@ -1016,16 +1005,14 @@ namespace McpCad.Addin.Operations
                 if (!mvm.CreateSectionView((SectionViewData)svd))
                 {
                     if (tempPlane != null) DeleteTempPlane(model, tempPlane);
-                    throw SectionUnavailable("CreateSectionView no activó la sección",
-                                             "CreateSectionView did not enable a section");
+                    throw SectionUnavailable("CreateSectionView did not enable a section");
                 }
             }
             catch (SwOpError) { throw; }
             catch (Exception e)
             {
                 if (tempPlane != null) DeleteTempPlane(model, tempPlane);
-                throw SectionUnavailable("vista de sección no disponible: " + e.Message,
-                                         "section view unavailable: " + e.Message);
+                throw SectionUnavailable("section view unavailable: " + e.Message);
             }
             return tempPlane;
         }
@@ -1078,7 +1065,6 @@ namespace McpCad.Addin.Operations
                     var valid = new List<string>(ViewIdMap.Keys);
                     valid.Sort();
                     throw SwOpError.BadInput(
-                        $"Vista desconocida: '{v}'. Válidas: [{string.Join(", ", valid)}].",
                         $"Unknown view '{v}'; valid: [{string.Join(", ", valid)}].");
                 }
             return resolved;
@@ -1140,12 +1126,11 @@ namespace McpCad.Addin.Operations
                 catch (Exception)
                 {
                     throw SwOpError.Failed(
-                        "No se pudo crear el documento nuevo. Configura una plantilla por defecto en SW (Herramientas > Opciones > Ubicaciones de archivos).",
-                        "Could not create the new document — configure a default template in SW Options.");
+                        "Could not create the new document — configure a default template in SW (Tools > Options > File Locations).");
                 }
             }
             if (model == null)
-                throw SwOpError.Failed("SW no devolvió el documento nuevo.", "SW returned no document for the new file.");
+                throw SwOpError.Failed("SW returned no document for the new file.");
             return model;
         }
 
@@ -1153,7 +1138,7 @@ namespace McpCad.Addin.Operations
         {
             string path = a.Value<string>("path");
             if (string.IsNullOrWhiteSpace(path))
-                throw SwOpError.BadInput("path must be a non-empty string", "path must be a non-empty string");
+                throw SwOpError.BadInput("path must be a non-empty string");
 
             int swDocType;
             string typeStr;
@@ -1163,20 +1148,18 @@ namespace McpCad.Addin.Operations
             else if (lower.EndsWith(".slddrw")) { swDocType = (int)swDocumentTypes_e.swDocDRAWING; typeStr = "drawing"; }
             else
                 throw SwOpError.Failed(
-                    $"Extensión no soportada en '{path}'. Usa .SLDPRT, .SLDASM o .SLDDRW.",
-                    "Unsupported extension. Use .SLDPRT, .SLDASM, or .SLDDRW.");
+                    $"Unsupported extension in '{path}'. Use .SLDPRT, .SLDASM, or .SLDDRW.");
 
             if (!File.Exists(path))
-                throw SwOpError.Failed($"No existe el archivo '{path}'.", $"File not found: '{path}'.");
+                throw SwOpError.Failed($"File not found: '{path}'.");
 
             int errors = 0, warnings = 0;
             IModelDoc2 doc;
             try { doc = _sw.OpenDoc6(path, swDocType, 0, "", ref errors, ref warnings); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo abrir '{path}': {e.Message}", $"Could not open '{path}': {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not open '{path}': {e.Message}"); }
 
             if (doc == null)
                 throw SwOpError.Failed(
-                    $"SW devolvió None al abrir '{path}' (errors={errors}, warnings={warnings}).",
                     $"SW returned null when opening '{path}' (errors={errors}, warnings={warnings}).");
 
             // OpenDoc6 on an already-open file returns the existing doc WITHOUT
@@ -1215,18 +1198,16 @@ namespace McpCad.Addin.Operations
             try { path = model.GetPathName() ?? ""; } catch { }
             if (string.IsNullOrEmpty(path))
                 throw SwOpError.Failed(
-                    $"El documento activo '{title}' nunca se ha guardado. Usa Archivo > Guardar como en SW para asignar un nombre, luego reintenta.",
                     $"Active document '{title}' has never been saved. Use File > Save As in SW to set a filename, then retry.");
 
             int errors = 0, warnings = 0;
             bool ok;
             try { ok = model.Save3((int)swSaveAsOptions_e.swSaveAsOptions_Silent, ref errors, ref warnings); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo guardar el documento '{title}': {e.Message}", "Could not save the document."); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not save the document '{title}': {e.Message}"); }
 
             if (!ok && errors != 0)
                 throw SwOpError.Failed(
-                    $"No se pudo guardar el documento '{title}' (errors_bitmask={errors}).",
-                    $"Could not save the document (errors_bitmask={errors}).");
+                    $"Could not save the document '{title}' (errors_bitmask={errors}).");
 
             return new Dictionary<string, object>
             {
@@ -1238,23 +1219,62 @@ namespace McpCad.Addin.Operations
         {
             string path = a.Value<string>("path");
             if (string.IsNullOrWhiteSpace(path))
-                throw SwOpError.BadInput("path must be a non-empty string", "path must be a non-empty string");
+                throw SwOpError.BadInput("path must be a non-empty string");
 
             IModelDoc2 model = ActiveDocAny();
             string title = PartTitle(model);
+            // A missing output folder is created (mirrors WinCom/mock _ensure_parent_dir)
+            // so a fresh path doesn't cost a failed save + a retry. createdDirs = the
+            // folders THIS call made (outermost first): reported, and removed again
+            // if the save then fails.
+            string parent = null;
+            var createdDirs = new List<string>();
+            try
+            {
+                parent = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(parent))
+                {
+                    for (string d = Path.GetFullPath(parent); !string.IsNullOrEmpty(d) && !Directory.Exists(d); d = Path.GetDirectoryName(d))
+                        createdDirs.Insert(0, d);
+                    Directory.CreateDirectory(parent);
+                }
+            }
+            catch (Exception e)
+            {
+                RemoveCreatedDirs(createdDirs);
+                throw SwOpError.Failed($"Could not create the destination folder '{parent ?? path}': {e.Message}");
+            }
             bool ok;
             try { ok = model.SaveAs(path); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo guardar '{title}' en '{path}': {e.Message}", "Could not save to the requested path."); }
+            catch (Exception e)
+            {
+                RemoveCreatedDirs(createdDirs);
+                throw SwOpError.Failed($"Could not save '{title}' to '{path}': {e.Message}");
+            }
 
             if (!ok)
+            {
+                RemoveCreatedDirs(createdDirs);
                 throw SwOpError.Failed(
-                    $"No se pudo guardar '{title}' en '{path}'. Verifica: la extensión es correcta (.SLDPRT/.SLDASM/.SLDDRW), el directorio padre existe, y el archivo no está abierto en otro lugar.",
-                    "Could not save to the requested path. Check: extension matches the doc type, parent directory exists, file isn't open elsewhere.");
+                    $"Could not save '{title}' to '{path}'. Check: the extension matches the doc type (.SLDPRT/.SLDASM/.SLDDRW), the folder is writable, the file isn't open elsewhere.");
+            }
 
             return new Dictionary<string, object>
             {
                 ["name"] = title, ["path"] = path, ["saved"] = true, ["errors"] = 0, ["warnings"] = 0,
+                ["created_dirs"] = createdDirs,
             };
+        }
+
+        /// <summary>Undo SaveAsDoc's folder creation after a failed save: deepest
+        /// first, empty folders only (Directory.Delete non-recursive throws otherwise).</summary>
+        private static void RemoveCreatedDirs(List<string> createdDirs)
+        {
+            for (int i = createdDirs.Count - 1; i >= 0; i--)
+            {
+                try { Directory.Delete(createdDirs[i], false); }
+                catch (Exception) { }
+            }
         }
 
         private object CloseActiveDocument(JObject a)
@@ -1266,7 +1286,6 @@ namespace McpCad.Addin.Operations
 
             if (wasModified && !force)
                 throw SwOpError.Failed(
-                    $"El documento '{title}' tiene cambios sin guardar. Llama save_active_document primero o pasa force=True para descartar.",
                     $"Active document '{title}' has unsaved changes. Call save_active_document first or pass force=True to discard.");
 
             try
@@ -1274,7 +1293,7 @@ namespace McpCad.Addin.Operations
                 if (wasModified) _sw.QuitDoc(title);  // silent discard
                 else _sw.CloseDoc(title);
             }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo cerrar '{title}': {e.Message}", $"Could not close '{title}': {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not close '{title}': {e.Message}"); }
 
             return new Dictionary<string, object> { ["closed"] = true, ["name"] = title, ["was_modified"] = wasModified };
         }
@@ -1282,13 +1301,11 @@ namespace McpCad.Addin.Operations
         private object Undo()
         {
             IModelDoc2 model = ActiveDoc((int)swDocumentTypes_e.swDocPART, (int)swDocumentTypes_e.swDocASSEMBLY);
-            try { model.EditUndo2(1); }  // void in the typed interop; success == no throw
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo deshacer (EditUndo2): {e.Message}", "Undo failed (EditUndo2)."); }
-            // NOTE: `undone` is always true on success. EditUndo2 is void in the
-            // typed interop, so (unlike WinCom, which returns the real boolean) we
-            // cannot report false when nothing was undoable. Undo is advisory/coarse
-            // anyway (see UndoNote), so over-reporting a no-op is harmless.
-            return new Dictionary<string, object> { ["undone"] = true, ["note"] = UndoNote };
+            // EditUndo2 is void, so `undone` compares SW's change counter.
+            int before = model.GetUpdateStamp();
+            try { model.EditUndo2(1); }
+            catch (Exception e) { throw SwOpError.Failed($"Undo failed (EditUndo2): {e.Message}"); }
+            return new Dictionary<string, object> { ["undone"] = model.GetUpdateStamp() != before, ["note"] = UndoNote };
         }
 
         private object RollbackToFeature(JObject a)
@@ -1300,7 +1317,6 @@ namespace McpCad.Addin.Operations
             int index = names.IndexOf(featureName);
             if (index < 0)
                 throw SwOpError.Failed(
-                    $"No se encontró la operación '{featureName}'. Operaciones: [{string.Join(", ", names)}]",
                     $"Feature '{featureName}' not found. Features: [{string.Join(", ", names)}]");
 
             // Suspend the feature and everything after it (the rollback semantic).
@@ -1308,7 +1324,6 @@ namespace McpCad.Addin.Operations
 
             if (!FeatureIsSuppressed(feats[index]))
                 throw SwOpError.Failed(
-                    $"No se pudo suspender la operación '{featureName}': SetSuppression2 no la marcó como suprimida.",
                     $"Could not suspend feature '{featureName}': SetSuppression2 did not mark it suppressed.");
 
             int suspended = 0;
@@ -1337,7 +1352,6 @@ namespace McpCad.Addin.Operations
 
             if (remaining > 0)
                 throw SwOpError.Failed(
-                    $"No se pudieron restaurar {remaining} operación(es) suprimida(s) (SetSuppression2 unsuppress falló).",
                     $"Could not restore {remaining} suppressed feature(s) (SetSuppression2 unsuppress failed).");
 
             return new Dictionary<string, object> { ["rolled_back_to"] = null, ["restored_count"] = restored, ["ok"] = true };
@@ -1430,7 +1444,6 @@ namespace McpCad.Addin.Operations
             private readonly bool? _prevGfx;
             private readonly bool? _prevTree;
             public readonly List<string> Levers = new List<string>();
-            public readonly List<string> Restored = new List<string>();
 
             public BatchScope(ISldWorks sw, IModelDoc2 model)
             {
@@ -1467,19 +1480,19 @@ namespace McpCad.Addin.Operations
                 try
                 {
                     IFeatureManager fm = _model.FeatureManager;
-                    if (fm != null) { fm.EnableFeatureTree = _prevTree ?? true; Restored.Add("EnableFeatureTree"); }
+                    if (fm != null) { fm.EnableFeatureTree = _prevTree ?? true; }
                 }
                 catch { }
                 if (_view != null)
                 {
-                    try { _view.EnableGraphicsUpdate = _prevGfx ?? true; Restored.Add("EnableGraphicsUpdate"); } catch { }
+                    try { _view.EnableGraphicsUpdate = _prevGfx ?? true; } catch { }
                 }
                 bool rebuilt = false;
                 if (rebuild)
                 {
                     try { rebuilt = _model.EditRebuild3(); } catch { rebuilt = false; }
                 }
-                try { _sw.CommandInProgress = _prevCmd ?? false; Restored.Add("CommandInProgress"); } catch { }
+                try { _sw.CommandInProgress = _prevCmd ?? false; } catch { }
                 return rebuilt;
             }
         }
@@ -1495,14 +1508,13 @@ namespace McpCad.Addin.Operations
         /// the features the batch created (identity-based, never touches pre-batch
         /// work), and the failed step index + error are reported in-band (the pipe
         /// envelope is still ok=true; inspect the returned dict's "ok"). A half-built
-        /// part that LOOKS plausible is the worst outcome for a junior, so we never
+        /// part that LOOKS plausible is the worst outcome for the designer, so we never
         /// partial-commit.</summary>
         private object ExecuteBatch(JObject a)
         {
             JArray ops = a["ops"] as JArray;
             if (ops == null)
                 throw SwOpError.BadInput(
-                    "execute_batch requiere 'ops': una lista de {tool, args}.",
                     "execute_batch requires 'ops': a list of {tool, args}.");
             bool rebuild = a.Value<bool?>("rebuild") ?? true;
 
@@ -1510,7 +1522,8 @@ namespace McpCad.Addin.Operations
             // rollback can delete exactly what the batch created and never touch a
             // pre-existing feature. Identity-based, not count-based: counts and undo
             // steps don't map 1:1 to features (a leftover empty sketch skews both).
-            HashSet<string> preNames = SafeFeatureNames();
+            List<string> preList = SafeFeatureNameList();
+            HashSet<string> preNames = preList == null ? null : new HashSet<string>(preList);
 
             // Ref-counted open: nests safely inside an outer begin_batch (then the
             // outer end_batch owns the single rebuild) or stands alone (we own it).
@@ -1534,7 +1547,7 @@ namespace McpCad.Addin.Operations
                 if (string.IsNullOrEmpty(subTool))
                 {
                     failedIndex = i;
-                    failedErr = SwOpError.BadInput($"ops[{i}] no tiene 'tool'.", $"ops[{i}] is missing 'tool'.");
+                    failedErr = SwOpError.BadInput($"ops[{i}] is missing 'tool'.");
                     break;
                 }
                 // Nesting batch/begin/end inside a batch is not allowed (would fight
@@ -1543,7 +1556,6 @@ namespace McpCad.Addin.Operations
                 {
                     failedIndex = i; failedTool = subTool;
                     failedErr = SwOpError.BadInput(
-                        $"ops[{i}] '{subTool}' no se permite dentro de un batch.",
                         $"ops[{i}] '{subTool}' is not allowed inside a batch.");
                     break;
                 }
@@ -1572,7 +1584,6 @@ namespace McpCad.Addin.Operations
                 {
                     failedIndex = i; failedTool = subTool;
                     failedErr = SwOpError.Failed(
-                        $"Error en ops[{i}] '{subTool}': {ex.Message}",
                         $"Error in ops[{i}] '{subTool}': {ex.Message}");
                     break;
                 }
@@ -1583,14 +1594,18 @@ namespace McpCad.Addin.Operations
             bool rebuilt;
             int rollbackRemoved = 0;
             List<string> rollbackLeftover = new List<string>();
+            List<string> rollbackMissing = new List<string>();
             if (failedErr != null)
             {
                 // Close our scope FIRST so the FeatureManager tree is live again and
                 // the model is rebuilt — feature enumeration is stale while the tree
                 // is suppressed (EnableFeatureTree=false). THEN delete exactly the
-                // features the batch created (by name), back to the pre-batch state.
+                // features the batch created (by name), back to the pre-batch state,
+                // and judge the result from a fresh re-read, never the loop's say-so.
                 rebuilt = CloseBatch(true);
-                rolledBack = RollbackByDeletingNewFeatures(preNames, out rollbackRemoved, out rollbackLeftover);
+                rollbackRemoved = RollbackByDeletingNewFeatures(preNames);
+                rolledBack = JudgeRollback(preList, SafeFeatureNameList(),
+                                           out rollbackLeftover, out rollbackMissing);
             }
             else
             {
@@ -1601,7 +1616,23 @@ namespace McpCad.Addin.Operations
             }
 
             if (failedErr != null)
-                return new Dictionary<string, object>
+            {
+                // Same rollback shape as the Python backends (_batch_rollback_report):
+                // features_remaining uses the receipt measure (get_active_part_info),
+                // leftover_features only when the rollback is not verified complete,
+                // missing_features only when pre-batch features are gone.
+                // A failed extrude/cut's "sketch_state:" tail was read BEFORE the
+                // rollback, which then deleted that sketch: re-read the state now and
+                // say which read is which (solidworks.py::_stamp_sketch_after_rollback).
+                string errMsg = failedErr.Message;
+                bool haveSketchState = TrySketchStateAfterRollback(out bool skActive, out string skName);
+                if (haveSketchState)
+                {
+                    string after = $"active={(skActive ? "true" : "false")} name={skName ?? "none"}";
+                    if (errMsg != null && errMsg.Contains("sketch_state:"))
+                        errMsg += $" (read BEFORE the rollback; after it: {after})";
+                }
+                var failure = new Dictionary<string, object>
                 {
                     ["ok"] = false,
                     ["failed_index"] = failedIndex,
@@ -1609,15 +1640,26 @@ namespace McpCad.Addin.Operations
                     ["error"] = new Dictionary<string, object>
                     {
                         ["type"] = failedErr.Kind,
-                        ["es"] = failedErr.Es,
-                        ["en"] = failedErr.En,
+                        ["message"] = errMsg,
                     },
                     ["rolled_back"] = rolledBack,
                     ["rollback_removed"] = rollbackRemoved,
                     ["rollback_leftover"] = rollbackLeftover.ToArray(),
+                    ["features_remaining"] = ReceiptFeatureCount(),
                     ["applied_before_failure"] = results,
                     ["rebuilt"] = rebuilt,
                 };
+                if (!rolledBack) failure["leftover_features"] = rollbackLeftover.ToArray();
+                if (rollbackMissing.Count > 0) failure["missing_features"] = rollbackMissing.ToArray();
+                // Omitted (never guessed) when the live read failed.
+                if (haveSketchState)
+                    failure["sketch_state_after_rollback"] = new Dictionary<string, object>
+                    {
+                        ["active"] = skActive,
+                        ["name"] = skName,
+                    };
+                return failure;
+            }
 
             return new Dictionary<string, object>
             {
@@ -1628,35 +1670,70 @@ namespace McpCad.Addin.Operations
             };
         }
 
-        /// <summary>ALL feature names of the active doc (matches IterFeatures /
-        /// GetFeatures(false), incl. nested sketches), or null if unreadable. The
+        /// <summary>ALL feature names of the active doc in tree order (matches
+        /// IterFeatures / GetFeatures(false), incl. nested sketches; an unreadable
+        /// name is "?" so the count stays honest), or null if unreadable. The
         /// identity snapshot for all-or-nothing rollback — names are unique and
         /// stable, unlike counts; including nested names means rollback never
-        /// mistakes a pre-existing feature's sketch for batch-created work.</summary>
-        private HashSet<string> SafeFeatureNames()
+        /// mistakes a pre-existing feature's sketch for batch-created work. Same
+        /// list as WinCom._safe_feature_names.</summary>
+        private List<string> SafeFeatureNameList()
         {
             try
             {
                 IModelDoc2 m = _sw.ActiveDoc as IModelDoc2;
                 if (m == null) return null;
-                var set = new HashSet<string>();
+                var names = new List<string>();
                 foreach (IFeature f in IterFeatures(m))
                 {
                     if (f == null) continue;
-                    try { set.Add(f.Name); } catch { }
+                    try { names.Add(f.Name); } catch { names.Add("?"); }
                 }
-                return set;
+                // A part/assembly always lists Origin and the default planes, so an
+                // empty enumeration (GetFeatures returned null) is a failed read.
+                return names.Count == 0 ? null : names;
             }
             catch { return null; }
         }
 
+        /// <summary>Truthful rollback verdict from a fresh re-read — the same rule
+        /// as solidworks.py::_batch_rollback_report: rolled back only when both
+        /// reads succeeded, nothing the batch created lingers (leftover), nothing
+        /// that existed before is gone (missing) and the counts match. An
+        /// unreadable tree is never counted as clean.</summary>
+        private static bool JudgeRollback(List<string> pre, List<string> post,
+                                          out List<string> leftover, out List<string> missing)
+        {
+            leftover = new List<string>();
+            missing = new List<string>();
+            if (pre == null || post == null) return false;
+            var preSet = new HashSet<string>(pre);
+            var postSet = new HashSet<string>(post);
+            foreach (string n in post) if (!preSet.Contains(n)) leftover.Add(n);
+            foreach (string n in pre) if (!postSet.Contains(n)) missing.Add(n);
+            return leftover.Count == 0 && missing.Count == 0 && post.Count == pre.Count;
+        }
+
+        /// <summary>Feature count by the receipt measure (the get_active_part_info
+        /// features list the agent's feature_count receipts use), or -1 if unreadable.</summary>
+        private int ReceiptFeatureCount()
+        {
+            try
+            {
+                var info = ActivePartInfo() as Dictionary<string, object>;
+                return (info?["features"] as List<object>)?.Count ?? -1;
+            }
+            catch { return -1; }
+        }
+
         /// <summary>Feature names present now that were NOT in the pre-batch snapshot
         /// — i.e. exactly what the batch created (features + their sketches + any
-        /// orphaned leftover). Empty == fully rolled back.</summary>
+        /// orphaned leftover). Empty also when the tree is unreadable: this only
+        /// steers the delete loop; the verdict is JudgeRollback's.</summary>
         private List<string> ExtraFeatureNames(HashSet<string> preNames)
         {
             var extra = new List<string>();
-            HashSet<string> cur = SafeFeatureNames();
+            List<string> cur = SafeFeatureNameList();
             if (cur == null || preNames == null) return extra;
             foreach (string n in cur) if (!preNames.Contains(n)) extra.Add(n);
             return extra;
@@ -1667,14 +1744,13 @@ namespace McpCad.Addin.Operations
         /// (deleting a parent can re-surface a child sketch, so re-scan). This never
         /// selects a pre-existing feature, so — unlike an open-ended EditUndo2 loop —
         /// it cannot over-revert into prior work, and it removes leftover empty
-        /// sketches the undo stack won't clear. Returns true only when nothing the
-        /// batch created lingers; else the caller reports rolled_back=false plus the
-        /// leftover names so the agent re-reads state.</summary>
-        private bool RollbackByDeletingNewFeatures(HashSet<string> preNames, out int removed, out List<string> leftover)
+        /// sketches the undo stack won't clear. Returns how many features it
+        /// selected for deletion; the caller re-reads the tree (JudgeRollback) for
+        /// the verdict.</summary>
+        private int RollbackByDeletingNewFeatures(HashSet<string> preNames)
         {
-            removed = 0;
-            leftover = new List<string>();
-            if (preNames == null) return false;
+            int removed = 0;
+            if (preNames == null) return 0;
             try
             {
                 IModelDoc2 model = ActiveDocAny();
@@ -1694,19 +1770,21 @@ namespace McpCad.Addin.Operations
                     bool ok = false;
                     try
                     {
-                        ok = model.Extension.DeleteSelection2((int)(
-                            swDeleteSelectionOptions_e.swDelete_Absorbed |
-                            swDeleteSelectionOptions_e.swDelete_Children));
+                        // NOT swDelete_Absorbed: it also deletes the sketch a batch
+                        // feature consumed, and when that sketch predates the batch
+                        // the rollback destroyed pre-batch work. Batch-created
+                        // sketches are selected by name above, so they go anyway.
+                        ok = model.Extension.DeleteSelection2(
+                            (int)swDeleteSelectionOptions_e.swDelete_Children);
                     }
                     catch { ok = false; }
                     if (!ok) { try { model.EditDelete(); } catch { break; } }
                     removed += sel;
                 }
                 try { model.EditRebuild3(); } catch { }  // settle the reverted tree
-                leftover = ExtraFeatureNames(preNames);
-                return leftover.Count == 0;
             }
-            catch { return false; }
+            catch { }
+            return removed;
         }
 
         // ---- Wave B helpers --------------------------------------------------
@@ -1715,7 +1793,7 @@ namespace McpCad.Addin.Operations
         {
             IModelDoc2 model = _sw.ActiveDoc as IModelDoc2;
             if (model == null)
-                throw SwOpError.Failed("No hay documento activo en SolidWorks.", "No active document in SolidWorks.");
+                throw SwOpError.Failed("No active document in SolidWorks.");
             return model;
         }
 
@@ -1740,43 +1818,114 @@ namespace McpCad.Addin.Operations
 
         // Honest caveat returned by undo() (mirrors _UNDO_NOTE in solidworks.py).
         private const string UndoNote =
-            "Undo deshace el ÚLTIMO paso de SolidWorks, que puede no ser tu última herramienta MCP " +
-            "(una herramienta = varios pasos SW, o ninguno). No recupera un documento cerrado. " +
-            "[en: undo reverses the LAST SolidWorks step — not necessarily your last MCP tool call; " +
-            "it cannot recover a closed document.]";
+            "Undo reverses the LAST SolidWorks step, which may not be your last MCP tool call " +
+            "(one tool = several SW steps, or none). It cannot recover a closed document.";
 
         // ---- Wave C: sketch + base feature -----------------------------------
 
         private object CreateSketch(JObject a)
         {
             string planeName = a.Value<string>("plane_name") ?? "";
-            string resolved = ReferencePlanesEs.TryGetValue(planeName.ToLowerInvariant(), out string es) ? es : planeName;
             IModelDoc2 model = ActivePart();
             ISketchManager sm = model.SketchManager;
 
             // Exit any prior active sketch so the InsertSketch toggle ENTERS a new
             // one (back-to-back create_sketch otherwise toggles the same sketch off).
-            bool alreadyActive;
-            try { alreadyActive = sm.ActiveSketch != null; } catch { alreadyActive = false; }
-            if (alreadyActive)
-            {
-                try { sm.InsertSketch(true); }
-                catch (Exception e) { throw SwOpError.Failed($"No se pudo cerrar el croquis activo previo: {e.Message}.", "Could not exit the previously active sketch."); }
-            }
+            string closedPrior = ExitActiveSketch(sm);
 
             ModelDocExtension ext = model.Extension;
             try { model.ClearSelection2(true); } catch { }
-            bool ok = ext.SelectByID2(resolved, "PLANE", 0, 0, 0, false, 0, null, 0);
-            if (!ok)
+            string resolved = SelectPlaneByAnyName(model, planeName);
+            if (resolved == null)
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar el plano '{resolved}'. Usa 'front'/'top'/'right' o 'Alzado'/'Planta'/'Vista lateral', o el nombre exacto de un plano creado.",
-                    $"Could not select reference plane '{resolved}'. Use front/top/right, Alzado/Planta/Vista lateral, or a user-created plane's exact name.");
+                    $"Could not select reference plane '{planeName}'. Use front/top/right, the plane's name in your SolidWorks UI language, or a user-created plane's exact name.");
 
             try { sm.InsertSketch(true); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo iniciar el croquis: {e.Message}", "Could not start the sketch."); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not start the sketch: {e.Message}"); }
+            RequireSketchOpened(sm);
 
             _sketchOrigin = "plane";
-            return new Dictionary<string, object> { ["name"] = LastSketchName(model), ["plane"] = resolved };
+            var result = new Dictionary<string, object> { ["name"] = LastSketchName(model), ["plane"] = resolved, ["sketch_active"] = true };
+            if (closedPrior != null) result["closed_prior_sketch"] = closedPrior;
+            return result;
+        }
+
+        /// <summary>Name of the sketch in edit mode, or null when none is open (a live,
+        /// read-only check). "Sketch?" if open but unnamed. Mirrors
+        /// WinCom._active_sketch_name (ISketch -&gt; IFeature QI for the name).</summary>
+        private static string TryActiveSketchName(ISketchManager sm)
+        {
+            ISketch sk;
+            try { sk = sm.ActiveSketch; } catch { return null; }
+            if (sk == null) return null;
+            try
+            {
+                IFeature f = sk as IFeature;
+                if (f != null && !string.IsNullOrEmpty(f.Name)) return f.Name;
+            }
+            catch { }
+            return "Sketch?";
+        }
+
+        /// <summary>Live sketch edit state of the active doc for a batch failure, read
+        /// AFTER the rollback. False when it can't be read (no doc, COM error) — the
+        /// caller then omits the field. TryActiveSketchName maps an unreadable
+        /// ActiveSketch to "closed", so probe it first: unknown is never reported as
+        /// closed. Mirrors WinCom._sketch_state_or_none.</summary>
+        private bool TrySketchStateAfterRollback(out bool active, out string name)
+        {
+            active = false; name = null;
+            try
+            {
+                IModelDoc2 m = _sw.ActiveDoc as IModelDoc2;
+                ISketchManager sm = m?.SketchManager;
+                if (sm == null) return false;
+                _ = sm.ActiveSketch;  // the probe itself
+                name = TryActiveSketchName(sm);
+                active = name != null;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        /// <summary>Commit + exit an already-open sketch so the next InsertSketch toggle
+        /// ENTERS a new one instead of toggling the open one CLOSED. Returns the exited
+        /// sketch's name (reported as closed_prior_sketch), or null if none was open.</summary>
+        private static string ExitActiveSketch(ISketchManager sm)
+        {
+            string prior = TryActiveSketchName(sm);
+            if (prior == null) return null;
+            try { sm.InsertSketch(true); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not exit the previously active sketch: {e.Message}."); }
+            return prior;
+        }
+
+        /// <summary>After the entering toggle a sketch MUST be in edit mode — otherwise the
+        /// toggle closed one instead and a "success" would be a lie.</summary>
+        private static void RequireSketchOpened(ISketchManager sm)
+        {
+            if (TryActiveSketchName(sm) == null)
+                throw SwOpError.Failed(
+                    "Asked to start a sketch but none is in edit mode afterwards (the toggle may have closed one instead). Check the feature tree and retry.");
+        }
+
+        /// <summary>Truthful tail for a failed sketch-consuming feature, read LIVE
+        /// after the failure — same shape as solidworks.py::_sketch_state_note:
+        /// "sketch_state: active=&lt;true|false&gt; name=&lt;name|none&gt;".</summary>
+        private static void SketchStateNote(ISketchManager sm, string expected, out string note)
+        {
+            string name = TryActiveSketchName(sm);
+            bool active = name != null;
+            string state = $"sketch_state: active={(active ? "true" : "false")} name={name ?? "none"}";
+            if (active && (expected == null || name == expected || name == "Sketch?"))
+                note = $"{state}. Sketch '{name}' is open for editing.";
+            else if (active)
+                note = $"{state}. A different sketch is open (not '{expected}').";
+            else
+            {
+                string target = expected != null ? $"edit_sketch('{expected}')" : "edit_sketch";
+                note = $"{state}. The sketch is NOT open: reopen it with {target} before fixing the profile.";
+            }
         }
 
         private object CreateRectangle(JObject a)
@@ -1785,28 +1934,28 @@ namespace McpCad.Addin.Operations
             double x2 = a.Value<double>("x2_mm"), y2 = a.Value<double>("y2_mm");
             IModelDoc2 model = ActivePart();
             ISketchManager sm = model.SketchManager;
-            int before = ActiveSketchSegmentCount(model);
-            try { sm.CreateCornerRectangle(MFromMm(x1), MFromMm(y1), 0.0, MFromMm(x2), MFromMm(y2), 0.0); }
-            catch (Exception e) { throw SketchPrimitiveError("el rectángulo", "rectangle", e.Message); }
-            VerifySketchGrew(model, before, "create_rectangle");
-            return new Dictionary<string, object>
+            bool exactRetry = DrawSketchPrimitive(model, "create_rectangle", "rectangle",
+                () => sm.CreateCornerRectangle(MFromMm(x1), MFromMm(y1), 0.0, MFromMm(x2), MFromMm(y2), 0.0));
+            var result = new Dictionary<string, object>
             {
                 ["x1"] = x1, ["y1"] = y1, ["x2"] = x2, ["y2"] = y2,
                 ["width_mm"] = Math.Abs(x2 - x1), ["height_mm"] = Math.Abs(y2 - y1),
             };
+            if (exactRetry) result["exact_retry"] = true;
+            return result;
         }
 
         private object CreateCircle(JObject a)
         {
             double cx = a.Value<double>("cx_mm"), cy = a.Value<double>("cy_mm"), radius = a.Value<double>("radius_mm");
-            if (radius <= 0) throw SwOpError.BadInput($"radius_mm must be positive; got {radius}", $"radius_mm must be positive; got {radius}");
+            if (radius <= 0) throw SwOpError.BadInput($"radius_mm must be positive; got {radius}");
             IModelDoc2 model = ActivePart();
             ISketchManager sm = model.SketchManager;
-            int before = ActiveSketchSegmentCount(model);
-            try { sm.CreateCircleByRadius(MFromMm(cx), MFromMm(cy), 0.0, MFromMm(radius)); }
-            catch (Exception e) { throw SketchPrimitiveError("el círculo", "circle", e.Message); }
-            VerifySketchGrew(model, before, "create_circle");
-            return new Dictionary<string, object> { ["cx"] = cx, ["cy"] = cy, ["radius_mm"] = radius, ["diameter_mm"] = radius * 2.0 };
+            bool exactRetry = DrawSketchPrimitive(model, "create_circle", "circle",
+                () => sm.CreateCircleByRadius(MFromMm(cx), MFromMm(cy), 0.0, MFromMm(radius)));
+            var result = new Dictionary<string, object> { ["cx"] = cx, ["cy"] = cy, ["radius_mm"] = radius, ["diameter_mm"] = radius * 2.0 };
+            if (exactRetry) result["exact_retry"] = true;
+            return result;
         }
 
         private object ExtrudeSketch(JObject a)
@@ -1815,9 +1964,9 @@ namespace McpCad.Addin.Operations
             string endCondition = a.Value<string>("end_condition") ?? "blind";
             bool reverse = a.Value<bool?>("reverse_direction") ?? false;
             bool merge = a.Value<bool?>("merge") ?? true;
-            if (depth <= 0) throw SwOpError.BadInput($"depth_mm must be positive; got {depth}", $"depth_mm must be positive; got {depth}");
+            if (depth <= 0) throw SwOpError.BadInput($"depth_mm must be positive; got {depth}");
             if (endCondition != "blind" && endCondition != "through_all")
-                throw SwOpError.BadInput($"end_condition must be 'blind' or 'through_all'; got '{endCondition}'", $"end_condition must be 'blind' or 'through_all'; got '{endCondition}'");
+                throw SwOpError.BadInput($"end_condition must be 'blind' or 'through_all'; got '{endCondition}'");
             int endCondInt = endCondition == "blind" ? SwEndCondBlind : SwEndCondThroughAll;
 
             // Face-anchored sketches default to Dir=true (into body); reverse XORs it.
@@ -1829,14 +1978,20 @@ namespace McpCad.Addin.Operations
 
             IModelDoc2 model = ActivePart();
             ISketchManager sm = model.SketchManager;
-            string sketchNameBefore = LastSketchName(model);
+            string sketchNameBefore = TryActiveSketchName(sm) ?? LastSketchName(model);
 
             bool sketchWasExited = false;
             try { sm.InsertSketch(true); sketchWasExited = true; } catch { }
 
             // On any non-success path, re-open the sketch so the caller can fix the
-            // profile and retry (otherwise subsequent create_* calls silently no-op).
-            void ReenterSketch() { if (sketchWasExited) { try { sm.InsertSketch(true); } catch { } } }
+            // profile and retry (otherwise subsequent create_* calls silently no-op),
+            // then report the LIVE sketch_state — the re-open is verified, never assumed.
+            string stateNote = null;
+            void ReenterSketch()
+            {
+                if (sketchWasExited) { try { sm.InsertSketch(true); } catch { } }
+                SketchStateNote(sm, sketchNameBefore, out stateNote);
+            }
 
             IFeatureManager fm = model.FeatureManager;
             IFeature newFeat;
@@ -1866,21 +2021,19 @@ namespace McpCad.Addin.Operations
             {
                 ReenterSketch();
                 throw SwOpError.Failed(
-                    $"FeatureExtrusion3 falló: {e.Message}. Croquis '{sketchNameBefore}' reabierto para editar.",
-                    $"FeatureExtrusion3 failed: {e.Message}. Sketch '{sketchNameBefore}' re-opened for further edits.");
+                    $"Could not extrude the sketch: {e.Message}. {stateNote}");
             }
 
             if (newFeat == null)
             {
                 ReenterSketch();
                 throw SwOpError.Failed(
-                    $"FeatureExtrusion3 devolvió None. El croquis '{sketchNameBefore}' puede estar vacío, abierto o auto-intersectado; reabierto para editar.",
-                    $"FeatureExtrusion3 returned None. Sketch '{sketchNameBefore}' may be empty, open, or self-intersecting; re-opened for edits.");
+                    $"The extrude produced no geometry: the sketch may be empty, open, or self-intersecting — fix the profile (close gaps, remove duplicates) and retry. {stateNote}");
             }
 
             _sketchOrigin = null;  // sketch consumed
             string featName;
-            try { featName = newFeat.Name; } catch { featName = "Saliente-Extruir?"; }
+            try { featName = newFeat.Name; } catch { featName = "Boss-Extrude?"; }
             return new Dictionary<string, object>
             {
                 ["name"] = featName,
@@ -1895,15 +2048,15 @@ namespace McpCad.Addin.Operations
             double x2 = a.Value<double>("x2_mm"), y2 = a.Value<double>("y2_mm");
             IModelDoc2 model = ActivePart();
             ISketchManager sm = model.SketchManager;
-            int before = ActiveSketchSegmentCount(model);
-            try { sm.CreateLine(MFromMm(x1), MFromMm(y1), 0.0, MFromMm(x2), MFromMm(y2), 0.0); }
-            catch (Exception e) { throw SketchPrimitiveError("la línea", "line", e.Message); }
-            VerifySketchGrew(model, before, "create_line");
-            return new Dictionary<string, object>
+            bool exactRetry = DrawSketchPrimitive(model, "create_line", "line",
+                () => sm.CreateLine(MFromMm(x1), MFromMm(y1), 0.0, MFromMm(x2), MFromMm(y2), 0.0));
+            var result = new Dictionary<string, object>
             {
                 ["x1"] = x1, ["y1"] = y1, ["x2"] = x2, ["y2"] = y2,
                 ["length_mm"] = Math.Sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)),
             };
+            if (exactRetry) result["exact_retry"] = true;
+            return result;
         }
 
         private object CreateArc(JObject a)
@@ -1911,9 +2064,9 @@ namespace McpCad.Addin.Operations
             double cx = a.Value<double>("cx_mm"), cy = a.Value<double>("cy_mm"), radius = a.Value<double>("radius_mm");
             double startDeg = a.Value<double>("start_angle_deg"), endDeg = a.Value<double>("end_angle_deg");
             string direction = a.Value<string>("direction") ?? "ccw";
-            if (radius <= 0) throw SwOpError.BadInput($"radius_mm must be positive; got {radius}", $"radius_mm must be positive; got {radius}");
-            if (direction != "ccw" && direction != "cw") throw SwOpError.BadInput($"direction must be 'ccw' or 'cw'; got '{direction}'", $"direction must be 'ccw' or 'cw'; got '{direction}'");
-            if (startDeg == endDeg) throw SwOpError.BadInput("start_angle_deg and end_angle_deg must differ (use create_circle for a full circle)", "start_angle_deg and end_angle_deg must differ (use create_circle for a full circle)");
+            if (radius <= 0) throw SwOpError.BadInput($"radius_mm must be positive; got {radius}");
+            if (direction != "ccw" && direction != "cw") throw SwOpError.BadInput($"direction must be 'ccw' or 'cw'; got '{direction}'");
+            if (startDeg == endDeg) throw SwOpError.BadInput("start_angle_deg and end_angle_deg must differ (use create_circle for a full circle)");
 
             double sa = startDeg * Math.PI / 180.0, ea = endDeg * Math.PI / 180.0;
             double sx = Snap(cx + radius * Math.Cos(sa)), sy = Snap(cy + radius * Math.Sin(sa));
@@ -1922,19 +2075,19 @@ namespace McpCad.Addin.Operations
 
             IModelDoc2 model = ActivePart();
             ISketchManager sm = model.SketchManager;
-            int before = ActiveSketchSegmentCount(model);
-            try { sm.CreateArc(MFromMm(cx), MFromMm(cy), 0.0, MFromMm(sx), MFromMm(sy), 0.0, MFromMm(ex), MFromMm(ey), 0.0, swDir); }
-            catch (Exception e) { throw SketchPrimitiveError("el arco", "arc", e.Message); }
-            VerifySketchGrew(model, before, "create_arc");
+            bool exactRetry = DrawSketchPrimitive(model, "create_arc", "arc",
+                () => sm.CreateArc(MFromMm(cx), MFromMm(cy), 0.0, MFromMm(sx), MFromMm(sy), 0.0, MFromMm(ex), MFromMm(ey), 0.0, swDir));
 
             double sweep = ArcSweepDeg(startDeg, endDeg, direction);
-            return new Dictionary<string, object>
+            var result = new Dictionary<string, object>
             {
                 ["cx"] = cx, ["cy"] = cy, ["radius_mm"] = radius,
                 ["start_angle_deg"] = startDeg, ["end_angle_deg"] = endDeg, ["direction"] = direction,
                 ["start_xy_mm"] = new[] { sx, sy }, ["end_xy_mm"] = new[] { ex, ey },
                 ["sweep_deg"] = sweep, ["length_mm"] = radius * Math.Abs(sweep) * Math.PI / 180.0,
             };
+            if (exactRetry) result["exact_retry"] = true;
+            return result;
         }
 
         private object CreateSlot(JObject a)
@@ -1942,28 +2095,25 @@ namespace McpCad.Addin.Operations
             double x1 = a.Value<double>("x1_mm"), y1 = a.Value<double>("y1_mm");
             double x2 = a.Value<double>("x2_mm"), y2 = a.Value<double>("y2_mm");
             double width = a.Value<double>("width_mm");
-            if (width <= 0) throw SwOpError.BadInput($"width_mm must be positive; got {width}", $"width_mm must be positive; got {width}");
+            if (width <= 0) throw SwOpError.BadInput($"width_mm must be positive; got {width}");
             IModelDoc2 model = ActivePart();
             ISketchManager sm = model.SketchManager;
-            int before = ActiveSketchSegmentCount(model);
-            try
-            {
-                sm.CreateSketchSlot(
+            bool exactRetry = DrawSketchPrimitive(model, "create_slot", "slot",
+                () => sm.CreateSketchSlot(
                     SwSlotTypeStraight, SwSlotLengthTypeLength, MFromMm(width),
                     MFromMm(x1), MFromMm(y1), 0.0,
                     MFromMm(x2), MFromMm(y2), 0.0,
                     0.0, 0.0, 0.0,   // X3,Y3,Z3 — ignored for straight slots
                     0,               // CenterArcDirection — ignored
-                    false);          // AddDimension
-            }
-            catch (Exception e) { throw SketchPrimitiveError("la ranura", "slot", e.Message); }
-            VerifySketchGrew(model, before, "create_slot");
-            return new Dictionary<string, object>
+                    false));         // AddDimension
+            var result = new Dictionary<string, object>
             {
                 ["x1"] = x1, ["y1"] = y1, ["x2"] = x2, ["y2"] = y2,
                 ["width_mm"] = width,
                 ["length_mm"] = Math.Sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)),
             };
+            if (exactRetry) result["exact_retry"] = true;
+            return result;
         }
 
         private object EditSketch(JObject a)
@@ -1981,11 +2131,10 @@ namespace McpCad.Addin.Operations
             bool ok = ext.SelectByID2(sketchName, "SKETCH", 0, 0, 0, false, 0, null, 0);
             if (!ok)
                 throw SwOpError.Failed(
-                    $"No se encontró el croquis '{sketchName}' para editar. Usa el nombre exacto (p.ej. 'Croquis1').",
-                    $"Could not find sketch '{sketchName}' to edit. Use the exact name (e.g. 'Croquis1').");
+                    $"Could not find sketch '{sketchName}' to edit. Use the exact name (e.g. 'Sketch1').");
 
             try { sm.InsertSketch(true); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo reabrir el croquis '{sketchName}': {e.Message}", $"Could not reopen sketch '{sketchName}'."); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not reopen sketch '{sketchName}': {e.Message}"); }
 
             // Parity note: WinCom additionally compares the active sketch's NAME to
             // the requested one. ISketch exposes no Name member in this interop, so
@@ -1998,7 +2147,6 @@ namespace McpCad.Addin.Operations
             try { nowActive = sm.ActiveSketch != null; } catch { nowActive = false; }
             if (!nowActive)
                 throw SwOpError.Failed(
-                    $"Se solicitó editar '{sketchName}' pero no hay croquis activo tras reabrir.",
                     $"Requested edit of '{sketchName}' but no sketch is active after reopen.");
 
             _sketchOrigin = "plane";
@@ -2013,7 +2161,7 @@ namespace McpCad.Addin.Operations
             object previous = null;
             try { previous = sm.AddToDB; } catch { previous = null; }
             try { sm.AddToDB = enabled; }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo fijar el modo exacto (AddToDB={enabled}): {e.Message}.", $"Could not set exact sketch mode (AddToDB={enabled}): {e.Message}."); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not set exact sketch mode (AddToDB={enabled}): {e.Message}."); }
             return new Dictionary<string, object> { ["exact"] = enabled, ["previous"] = previous };
         }
 
@@ -2026,8 +2174,8 @@ namespace McpCad.Addin.Operations
         {
             string ref1 = a.Value<string>("reference_name");
             string ref2 = a.Value<string>("reference_2");
-            if (string.IsNullOrWhiteSpace(ref1)) throw SwOpError.BadInput("reference_name must be a non-empty string", "reference_name must be a non-empty string");
-            if (ref2 != null && ref2.Trim().Length == 0) throw SwOpError.BadInput("reference_2 must be a non-empty string when provided", "reference_2 must be a non-empty string when provided");
+            if (string.IsNullOrWhiteSpace(ref1)) throw SwOpError.BadInput("reference_name must be a non-empty string");
+            if (ref2 != null && ref2.Trim().Length == 0) throw SwOpError.BadInput("reference_2 must be a non-empty string when provided");
 
             IModelDoc2 model = ActivePart();
             ModelDocExtension ext = model.Extension;
@@ -2035,25 +2183,23 @@ namespace McpCad.Addin.Operations
 
             var before = new HashSet<string>(ListFeatureNames(model));
 
-            if (!SelectRef(ext, ref1, false))
+            if (!SelectRef(model, ref1, false))
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar '{ref1}'. Usa un plano por defecto (front/top/right o Alzado/Planta/Vista lateral) o el nombre de un plano/eje del árbol.",
-                    $"Could not select '{ref1}'. Pass a default-plane name or a refplane/refaxis feature name.");
-            if (ref2 != null && !SelectRef(ext, ref2, true))
-                throw SwOpError.Failed($"No se pudo seleccionar reference_2='{ref2}'. Mismas reglas de nombre.", $"Could not select reference_2='{ref2}'.");
+                    $"Could not select '{ref1}'. Pass a default-plane name (front/top/right) or a refplane/refaxis feature name from the tree.");
+            if (ref2 != null && !SelectRef(model, ref2, true))
+                throw SwOpError.Failed($"Could not select reference_2='{ref2}'. Same naming rules.");
 
             bool ok;
             try { ok = model.InsertAxis2(true); }  // AutoSize=true
-            catch (Exception e) { throw SwOpError.Failed($"InsertAxis2 falló: {e.Message}", $"InsertAxis2 failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"InsertAxis2 failed: {e.Message}"); }
             if (!ok)
                 throw SwOpError.Failed(
-                    "InsertAxis2 devolvió False. Para el método de 2 planos, los planos no deben ser paralelos.",
                     "InsertAxis2 returned False. For the 2-plane method the planes must not be parallel.");
 
             string axisName = null;
             foreach (string n in ListFeatureNames(model)) if (!before.Contains(n)) axisName = n;  // last new feature
             if (axisName == null)
-                throw SwOpError.Failed("InsertAxis2 devolvió True pero no apareció un eje nuevo en el árbol.", "InsertAxis2 returned True but no new feature appeared.");
+                throw SwOpError.Failed("InsertAxis2 returned True but no new feature appeared.");
 
             return new Dictionary<string, object>
             {
@@ -2068,8 +2214,8 @@ namespace McpCad.Addin.Operations
             double angleDeg = a.Value<double?>("angle_deg") ?? 360.0;
             bool reverse = a.Value<bool?>("reverse_direction") ?? false;
             bool merge = a.Value<bool?>("merge") ?? true;
-            if (string.IsNullOrWhiteSpace(axisName)) throw SwOpError.BadInput("axis_name must be a non-empty string", "axis_name must be a non-empty string");
-            if (!(angleDeg > 0 && angleDeg <= 360)) throw SwOpError.BadInput($"angle_deg must be in (0, 360]; got {angleDeg}", $"angle_deg must be in (0, 360]; got {angleDeg}");
+            if (string.IsNullOrWhiteSpace(axisName)) throw SwOpError.BadInput("axis_name must be a non-empty string");
+            if (!(angleDeg > 0 && angleDeg <= 360)) throw SwOpError.BadInput($"angle_deg must be in (0, 360]; got {angleDeg}");
 
             IModelDoc2 model = ActivePart();
             ISketchManager sm = model.SketchManager;
@@ -2078,8 +2224,7 @@ namespace McpCad.Addin.Operations
             ModelDocExtension ext = model.Extension;
             if (!ext.SelectByID2(axisName, "AXIS", 0, 0, 0, true, 4, null, 0))  // append, Mark=4
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar el eje '{axisName}' (SelectByID2 AXIS). Usa el nombre de create_reference_axis (p.ej. 'Eje1').",
-                    $"Could not select axis '{axisName}'. Use the name from create_reference_axis (e.g. 'Eje1').");
+                    $"Could not select axis '{axisName}' (SelectByID2 AXIS). Use the name from create_reference_axis (e.g. 'Axis1').");
 
             double angleRad = angleDeg * Math.PI / 180.0;
             IFeatureManager fm = model.FeatureManager;
@@ -2103,14 +2248,13 @@ namespace McpCad.Addin.Operations
                     true,           // UseFeatScope
                     true);          // UseAutoSelect
             }
-            catch (Exception e) { throw SwOpError.Failed($"FeatureRevolve2 falló: {e.Message}", $"FeatureRevolve2 failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"FeatureRevolve2 failed: {e.Message}"); }
             if (newFeat == null)
                 throw SwOpError.Failed(
-                    "FeatureRevolve2 devolvió None. Causas: el perfil cruza el eje, está abierto/auto-intersectado, o el eje no es coplanar con el croquis.",
                     "FeatureRevolve2 returned None. Causes: the profile crosses the axis, is open/self-intersecting, or the axis isn't coplanar with the sketch.");
 
             _sketchOrigin = null;
-            string featName; try { featName = newFeat.Name; } catch { featName = "Revolución?"; }
+            string featName; try { featName = newFeat.Name; } catch { featName = "Revolve?"; }
             return new Dictionary<string, object>
             {
                 ["name"] = featName, ["type"] = "boss_revolve",
@@ -2123,8 +2267,8 @@ namespace McpCad.Addin.Operations
             string axisName = a.Value<string>("axis_name");
             double angleDeg = a.Value<double?>("angle_deg") ?? 360.0;
             bool reverse = a.Value<bool?>("reverse_direction") ?? false;
-            if (string.IsNullOrWhiteSpace(axisName)) throw SwOpError.BadInput("axis_name must be a non-empty string", "axis_name must be a non-empty string");
-            if (!(angleDeg > 0 && angleDeg <= 360)) throw SwOpError.BadInput($"angle_deg must be in (0, 360]; got {angleDeg}", $"angle_deg must be in (0, 360]; got {angleDeg}");
+            if (string.IsNullOrWhiteSpace(axisName)) throw SwOpError.BadInput("axis_name must be a non-empty string");
+            if (!(angleDeg > 0 && angleDeg <= 360)) throw SwOpError.BadInput($"angle_deg must be in (0, 360]; got {angleDeg}");
 
             IModelDoc2 model = ActivePart();
             ISketchManager sm = model.SketchManager;
@@ -2133,7 +2277,6 @@ namespace McpCad.Addin.Operations
             ModelDocExtension ext = model.Extension;
             if (!ext.SelectByID2(axisName, "AXIS", 0, 0, 0, true, 4, null, 0))
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar el eje '{axisName}'. Usa el nombre de create_reference_axis.",
                     $"Could not select axis '{axisName}'. Use the name from create_reference_axis.");
 
             double angleRad = angleDeg * Math.PI / 180.0;
@@ -2147,14 +2290,13 @@ namespace McpCad.Addin.Operations
                 //                    AutoSelectComponents, PropagateFeatureToParts)
                 newFeat = fm.FeatureRevolveCut2(angleRad, reverse, 0.0, 0, 0, true, true, false, false, false);
             }
-            catch (Exception e) { throw SwOpError.Failed($"FeatureRevolveCut2 falló: {e.Message}", $"FeatureRevolveCut2 failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"FeatureRevolveCut2 failed: {e.Message}"); }
             if (newFeat == null)
                 throw SwOpError.Failed(
-                    "FeatureRevolveCut2 devolvió None. El perfil debe estar a un lado del eje y el corte debe intersecar material.",
                     "FeatureRevolveCut2 returned None. The profile must lie on one side of the axis and the cut must intersect material.");
 
             _sketchOrigin = null;
-            string featName; try { featName = newFeat.Name; } catch { featName = "Corte-Revolución?"; }
+            string featName; try { featName = newFeat.Name; } catch { featName = "Cut-Revolve?"; }
             return new Dictionary<string, object>
             {
                 ["name"] = featName, ["type"] = "cut_revolve",
@@ -2167,14 +2309,14 @@ namespace McpCad.Addin.Operations
         // mirrors WinCom._select_sketch_segments_nearest). In-process early binding
         // collapses the pywin32 DISPID/ISelectData workarounds to plain typed calls:
         // model.SelectionManager.CreateSelectData() + seg.Select4(append, data).
-        // None of these rebuild — rebuild EXITS the open sketch on SW 2026 ES; the
-        // next sketch-exit op (extrude_*) locks the constraints/dims in.
+        // None of these rebuild — rebuild EXITS the open sketch on SW 2026; the next sketch-exit op (extrude_*) locks the
+        // constraints/dims in.
 
         /// <summary>Add a driving dimension to the sketch entity under the given point.
         /// Mirrors WinCom.add_sketch_dimension: suppress the modal Input-Dimension
         /// dialog, select the nearest segment, AddDimension2, then override the value
         /// via Parameter(name).SetSystemValue3 (the auto value is discarded). Returns
-        /// the auto-assigned dim name (e.g. "D1@Croquis1"), found by diffing the
+        /// the auto-assigned dim name (e.g. "D1@Sketch1"), found by diffing the
         /// sketch's Dn-probe before/after.</summary>
         private object AddSketchDimension(JObject a)
         {
@@ -2184,7 +2326,7 @@ namespace McpCad.Addin.Operations
             double offX = a.Value<double?>("text_offset_x_mm") ?? 20.0;
             double offY = a.Value<double?>("text_offset_y_mm") ?? 10.0;
             double ez = a.Value<double?>("entity_z_mm") ?? 0.0;
-            if (value < 0) throw SwOpError.BadInput($"value_mm must be non-negative, got {value}", $"value_mm must be non-negative, got {value}");
+            if (value < 0) throw SwOpError.BadInput($"value_mm must be non-negative, got {value}");
 
             IModelDoc2 model = ActivePart();
             string sketchName = ActiveSketchName(model);
@@ -2205,15 +2347,13 @@ namespace McpCad.Addin.Operations
 
                 if (!SelectSketchSegmentsNearest(model, new[] { new[] { ex, ey, ez } }, 0))
                     throw SwOpError.Failed(
-                        $"No se pudo seleccionar el segmento de croquis en ({ex}, {ey}, {ez}) mm. Verifica que el punto cae sobre la entidad y que el croquis está abierto.",
                         $"Could not select sketch segment at ({ex}, {ey}, {ez}) mm. Verify the point lies on the entity and the sketch is open.");
 
                 object dispDim;
                 try { dispDim = model.AddDimension2(textXm, textYm, 0.0); }
-                catch (Exception e) { throw SwOpError.Failed($"AddDimension2 falló: {e.Message}", $"AddDimension2 failed: {e.Message}"); }
+                catch (Exception e) { throw SwOpError.Failed($"AddDimension2 failed: {e.Message}"); }
                 if (dispDim == null)
                     throw SwOpError.Failed(
-                        "AddDimension2 devolvió None — el croquis puede no estar en modo edición o el punto no cayó sobre una entidad.",
                         "AddDimension2 returned None — sketch may not be in edit mode or the point did not land on an entity.");
             }
             finally
@@ -2233,7 +2373,6 @@ namespace McpCad.Addin.Operations
                 dimName = after[after.Count - 1];
             if (dimName == null)
                 throw SwOpError.Failed(
-                    $"No se pudo recuperar el nombre de la nueva dimensión del croquis '{sketchName}'.",
                     $"Could not recover new sketch dimension name on '{sketchName}'.");
 
             // Override the auto-computed value so geometry equals value_mm exactly.
@@ -2242,10 +2381,9 @@ namespace McpCad.Addin.Operations
             {
                 int rc;
                 try { rc = dim.SetSystemValue3(MFromMm(value), SwThisConfiguration, null); }
-                catch (Exception e) { throw SwOpError.Failed($"SetSystemValue3 falló para '{dimName}': {e.Message}", $"SetSystemValue3 failed for '{dimName}': {e.Message}"); }
+                catch (Exception e) { throw SwOpError.Failed($"SetSystemValue3 failed for '{dimName}': {e.Message}"); }
                 if (rc != SwSetValueSuccessful)
                     throw SwOpError.Failed(
-                        $"No se pudo ajustar el valor de la dimensión '{dimName}' a {value} mm (código={rc}).",
                         $"Could not set new sketch dimension '{dimName}' to {value} mm (code={rc}).");
             }
             return dimName;
@@ -2260,7 +2398,7 @@ namespace McpCad.Addin.Operations
             double l2x = a.Value<double>("line2_x_mm"), l2y = a.Value<double>("line2_y_mm");
             double distance = a.Value<double>("distance_mm");
             double z = a.Value<double?>("z_mm") ?? 0.0;
-            if (distance <= 0) throw SwOpError.BadInput($"distance_mm must be positive, got {distance}", $"distance_mm must be positive, got {distance}");
+            if (distance <= 0) throw SwOpError.BadInput($"distance_mm must be positive, got {distance}");
 
             IModelDoc2 model = ActivePart();
             string sketchName = ActiveSketchName(model);
@@ -2269,20 +2407,17 @@ namespace McpCad.Addin.Operations
             try { model.ClearSelection2(true); } catch { }
             if (!SelectSketchSegmentsNearest(model, new[] { new[] { l1x, l1y, z }, new[] { l2x, l2y, z } }, 1))
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar las dos líneas de croquis en ({l1x}, {l1y}) y ({l2x}, {l2y}) mm. Verifica que ambos puntos caen sobre segmentos del croquis activo.",
-                    "Could not select both sketch lines. Verify both points lie on segments of the active sketch.");
+                    $"Could not select both sketch lines at ({l1x}, {l1y}) and ({l2x}, {l2y}) mm. Verify both points lie on segments of the active sketch.");
 
             ISketchSegment result;
             try { result = model.SketchManager.CreateChamfer(SwSketchChamferDistanceDistance, dM, dM); }
             catch (Exception e)
             {
                 throw SwOpError.Failed(
-                    $"ISketchManager.CreateChamfer falló: {e.Message}. Considera dibujar el chamfer manualmente como dos líneas acortadas más una conectora.",
-                    "ISketchManager.CreateChamfer failed. Consider drawing the chamfer manually as two shortened lines plus a connector.");
+                    $"ISketchManager.CreateChamfer failed: {e.Message}. Consider drawing the chamfer manually as two shortened lines plus a connector.");
             }
             if (result == null)
                 throw SwOpError.Failed(
-                    "CreateChamfer devolvió None — los segmentos seleccionados pueden no ser adyacentes o el chamfer pasa fuera de los puntos finales.",
                     "CreateChamfer returned None — selected segments may not be adjacent, or chamfer would extend beyond endpoints.");
 
             return new Dictionary<string, object>
@@ -2302,7 +2437,7 @@ namespace McpCad.Addin.Operations
             double l2x = a.Value<double>("line2_x_mm"), l2y = a.Value<double>("line2_y_mm");
             double radius = a.Value<double>("radius_mm");
             double z = a.Value<double?>("z_mm") ?? 0.0;
-            if (radius <= 0) throw SwOpError.BadInput($"radius_mm must be positive, got {radius}", $"radius_mm must be positive, got {radius}");
+            if (radius <= 0) throw SwOpError.BadInput($"radius_mm must be positive, got {radius}");
 
             IModelDoc2 model = ActivePart();
             string sketchName = ActiveSketchName(model);
@@ -2311,20 +2446,17 @@ namespace McpCad.Addin.Operations
             try { model.ClearSelection2(true); } catch { }
             if (!SelectSketchSegmentsNearest(model, new[] { new[] { l1x, l1y, z }, new[] { l2x, l2y, z } }, 1))
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar las dos líneas de croquis en ({l1x}, {l1y}) y ({l2x}, {l2y}) mm. Verifica que ambos puntos caen sobre segmentos del croquis activo.",
-                    "Could not select both sketch lines. Verify both points lie on segments of the active sketch.");
+                    $"Could not select both sketch lines at ({l1x}, {l1y}) and ({l2x}, {l2y}) mm. Verify both points lie on segments of the active sketch.");
 
             ISketchSegment result;
             try { result = model.SketchManager.CreateFillet(rM, SwFilletConstrainedCornersDefault); }
             catch (Exception e)
             {
                 throw SwOpError.Failed(
-                    $"ISketchManager.CreateFillet falló: {e.Message}. Considera dibujar el redondeo a mano con create_arc.",
-                    "ISketchManager.CreateFillet failed. Consider drawing the fillet manually with create_arc.");
+                    $"ISketchManager.CreateFillet failed: {e.Message}. Consider drawing the fillet manually with create_arc.");
             }
             if (result == null)
                 throw SwOpError.Failed(
-                    "CreateFillet devolvió None — los segmentos seleccionados pueden no ser adyacentes o el radio excede la longitud de las líneas.",
                     "CreateFillet returned None — selected segments may not be adjacent, or the radius exceeds the line lengths.");
 
             return new Dictionary<string, object>
@@ -2348,7 +2480,6 @@ namespace McpCad.Addin.Operations
                 var keys = new List<string>(SketchRelationMap.Keys); keys.Sort();
                 string allowed = string.Join(", ", keys);
                 throw SwOpError.BadInput(
-                    $"relation must be one of [{allowed}]; got '{relationRaw}'",
                     $"relation must be one of [{allowed}]; got '{relationRaw}'");
             }
             int expected = SketchRelationArity[rel];
@@ -2364,7 +2495,6 @@ namespace McpCad.Addin.Operations
             }
             if (pts.Count != expected)
                 throw SwOpError.BadInput(
-                    $"relation '{rel}' needs {expected} entity point(s); got {pts.Count}",
                     $"relation '{rel}' needs {expected} entity point(s); got {pts.Count}");
 
             IModelDoc2 model = ActivePart();
@@ -2373,12 +2503,11 @@ namespace McpCad.Addin.Operations
             try { model.ClearSelection2(true); } catch { }
             if (!SelectSketchSegmentsNearest(model, pts.ToArray(), 0))
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar los segmentos de croquis para la relación '{rel}'. Verifica que cada punto cae sobre una entidad y el croquis está abierto.",
                     $"Could not select sketch segments for relation '{rel}'. Verify each point lies on an entity and the sketch is open.");
 
             string constraint = SketchRelationMap[rel];
             try { model.SketchAddConstraints(constraint); }
-            catch (Exception e) { throw SwOpError.Failed($"SketchAddConstraints({constraint}) falló: {e.Message}.", $"SketchAddConstraints({constraint}) failed: {e.Message}."); }
+            catch (Exception e) { throw SwOpError.Failed($"SketchAddConstraints({constraint}) failed: {e.Message}."); }
 
             return new Dictionary<string, object>
             {
@@ -2419,7 +2548,7 @@ namespace McpCad.Addin.Operations
             ["coincident"] = 2, ["tangent"] = 2, ["equal"] = 2,
         };
 
-        /// <summary>Name of the currently OPEN (active) sketch, e.g. "Croquis1".
+        /// <summary>Name of the currently OPEN (active) sketch, e.g. "Sketch1".
         /// ISketch exposes no Name in this strongly-typed interop (pywin32 reached it
         /// only via IDispatch-&gt;IFeature), so try a QI to IFeature; fall back to the
         /// last ProfileFeature, which IS the active sketch in the create-&gt;constrain
@@ -2430,7 +2559,6 @@ namespace McpCad.Addin.Operations
             try { sk = model.SketchManager.ActiveSketch; } catch { sk = null; }
             if (sk == null)
                 throw SwOpError.Failed(
-                    "No hay croquis abierto. Llama a create_sketch o create_sketch_on_face antes de agregar dimensiones/relaciones.",
                     "No sketch is open. Call create_sketch or create_sketch_on_face before adding dimensions/relations.");
             try
             {
@@ -2443,9 +2571,8 @@ namespace McpCad.Addin.Operations
             }
             catch { }
             string last = LastSketchName(model);
-            if (!string.IsNullOrEmpty(last) && last != "Croquis?") return last;
+            if (!string.IsNullOrEmpty(last) && last != "Sketch?") return last;
             throw SwOpError.Failed(
-                "No se pudo obtener el nombre del croquis activo.",
                 "Could not read the active sketch's name.");
         }
 
@@ -2616,19 +2743,15 @@ namespace McpCad.Addin.Operations
             bool hasFace = centroid != null && centroid.Length > 0;
             if (hasPlane && hasFace)
                 throw SwOpError.BadInput(
-                    "Pasa offset_from O face_centroid_mm, no ambos. offset_from ancla a un plano por defecto; face_centroid_mm ancla a una cara.",
-                    "Pass either offset_from OR face_centroid_mm, not both.");
+                    "Pass either offset_from OR face_centroid_mm, not both. offset_from anchors to a default plane; face_centroid_mm anchors to a face.");
             if (!hasPlane && !hasFace)
                 throw SwOpError.BadInput(
-                    "Debes pasar offset_from (nombre de plano por defecto) o face_centroid_mm ([x,y,z] de list_faces).",
                     "Must pass offset_from (default plane name) or face_centroid_mm ([x,y,z] from list_faces).");
             if (offsetMm == 0.0)
                 throw SwOpError.BadInput(
-                    "offset_mm debe ser distinto de cero (offset cero produce un plano coincidente con el padre — redundante).",
                     "offset_mm must be nonzero (zero offset produces a plane coincident with the parent — redundant).");
             if (hasFace && centroid.Length != 3)
                 throw SwOpError.BadInput(
-                    $"face_centroid_mm debe ser [x, y, z] de 3 elementos; recibí {centroid.Length}.",
                     $"face_centroid_mm must be a 3-element [x, y, z]; got {centroid.Length}.");
 
             IModelDoc2 model = ActivePart();
@@ -2637,23 +2760,18 @@ namespace McpCad.Addin.Operations
             string parentLabel;
             if (hasPlane)
             {
-                // Plane names are stored PER-DOCUMENT, not per-install: an imported
-                // or English-template part on a Spanish install carries "Top Plane",
-                // not "Planta". Try the locale mapping first, then the raw name, then
-                // the cross-locale synonyms — first selectable name wins.
+                // Plane names are stored PER-DOCUMENT, not per-install.
                 parentLabel = SelectPlaneByAnyName(model, offsetFrom);
                 if (parentLabel == null)
                     throw SwOpError.Failed(
-                        $"No se pudo seleccionar el plano de referencia '{offsetFrom}' (se probaron sinónimos ES/EN y el nombre tal cual).",
-                        $"Could not select reference plane '{offsetFrom}' (tried ES/EN synonyms and the raw name).");
+                        $"Could not select reference plane '{offsetFrom}' (tried its place in the tree and the raw name).");
             }
             else
             {
                 FaceMatch m = FindFaceByCentroid(model, centroid);
-                parentLabel = $"Cara<{m.FaceIndex}>@{m.BodyName}";
+                parentLabel = $"Face<{m.FaceIndex}>@{m.BodyName}";
                 if (!SelectFaceMark0(model, m.Face))
                     throw SwOpError.Failed(
-                        $"IEntity.Select4 devolvió False para la cara en {Vec3(centroid)}. Reorienta la vista de SW e intenta de nuevo, o elige otra cara.",
                         $"IEntity.Select4 returned False for the face at {Vec3(centroid)}. Reorient the SW view and retry, or pick a different face.");
             }
 
@@ -2668,13 +2786,12 @@ namespace McpCad.Addin.Operations
             IFeatureManager fm = model.FeatureManager;
             IFeature newPlane;
             try { newPlane = fm.InsertRefPlane(constraint, offsetM, 0, 0.0, 0, 0.0) as IFeature; }
-            catch (Exception e) { throw SwOpError.Failed($"InsertRefPlane falló: {e.Message}", $"InsertRefPlane failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"InsertRefPlane failed: {e.Message}"); }
             if (newPlane == null)
                 throw SwOpError.Failed(
-                    "InsertRefPlane devolvió None. Causas comunes: la referencia padre no se seleccionó, el offset se mal-marshaló, o la cara no es plana.",
                     "InsertRefPlane returned None. Common causes: the parent reference wasn't selected, the offset was mangled, or the face is non-planar.");
 
-            string planeName; try { planeName = newPlane.Name; } catch { planeName = "Plano?"; }
+            string planeName; try { planeName = newPlane.Name; } catch { planeName = "Plane?"; }
             return new Dictionary<string, object>
             {
                 ["name"] = planeName,
@@ -2690,24 +2807,53 @@ namespace McpCad.Addin.Operations
         /// doesn't have to guess the on-face coordinate frame.</summary>
         private object CreateSketchOnFace(JObject a)
         {
-            double[] centroid = ReadVec(a["face_centroid_mm"]);
+            IModelDoc2 model = ActivePart();
+            ISketchManager sm = model.SketchManager;
+
+            // `selector` (same closed schema as the single-call server tool) is
+            // resolved HERE so an execute_batch op can target a face an earlier op
+            // just created — the server can't pre-resolve it (it doesn't exist yet).
+            Dictionary<string, object> selReport = null;
+            double[] centroid;
+            JObject selector = a["selector"] as JObject;
+            if (selector != null)
+            {
+                JToken given = a["face_centroid_mm"];
+                if (given != null && given.Type != JTokenType.Null)
+                    throw SwOpError.BadInput(
+                        "Do not combine `selector` with face_centroid_mm; use one.");
+                List<Dictionary<string, object>> hits = ResolveFaceSelector(selector);
+                if (hits.Count == 0)
+                    throw SwOpError.Failed(
+                        "The face selector matched no faces. Check geom/normal_axis/axis/area, or use list_faces to inspect.");
+                if (hits.Count != 1)
+                    throw SwOpError.Failed(
+                        $"The selector matched {hits.Count} faces; a sketch needs EXACTLY one. Add pick:'first' or refine the filter (normal_axis/axis/area).");
+                centroid = hits[0]["centroid_mm"] as double[];
+                selReport = new Dictionary<string, object> { ["n"] = 1, ["sample_points_mm"] = new List<object> { centroid } };
+            }
+            else centroid = ReadVec(a["face_centroid_mm"]);
             if (centroid == null || centroid.Length != 3)
                 throw SwOpError.BadInput(
-                    $"face_centroid_mm debe ser [x, y, z] de 3 elementos; recibí {(centroid == null ? "null" : centroid.Length.ToString())}.",
                     $"face_centroid_mm must be a 3-element [x, y, z]; got {(centroid == null ? "null" : centroid.Length.ToString())}.");
 
-            IModelDoc2 model = ActivePart();
+            // Validate the face BEFORE touching sketch state (a bad centroid must not
+            // close the user's open sketch as a side effect).
             FaceMatch m = FindFaceByCentroid(model, centroid);
+            // An already-open sketch would make the InsertSketch toggle below CLOSE it
+            // and report success — exit it first (mirrors CreateSketch), then re-find
+            // the face: exiting can rebuild and stale the IFace2 pointer.
+            string closedPrior = ExitActiveSketch(sm);
+            if (closedPrior != null) m = FindFaceByCentroid(model, centroid);
 
             try { model.ClearSelection2(true); } catch { }
             if (!SelectFaceMark0(model, m.Face))
                 throw SwOpError.Failed(
-                    $"IEntity.Select4 devolvió False para la cara en {Vec3(centroid)} (cuerpo={m.BodyName}, índice={m.FaceIndex}). La cara puede estar oculta o la vista necesita reorientarse.",
                     $"IEntity.Select4 returned False for the face at {Vec3(centroid)} (body={m.BodyName}, index={m.FaceIndex}). The face may be hidden or the view needs reorienting.");
 
-            ISketchManager sm = model.SketchManager;
             try { sm.InsertSketch(true); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo iniciar el croquis sobre la cara: {e.Message}", $"Could not start the sketch on the face: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not start the sketch on the face: {e.Message}"); }
+            RequireSketchOpened(sm);
 
             _sketchOrigin = "face";
 
@@ -2724,13 +2870,138 @@ namespace McpCad.Addin.Operations
             }
             catch { }
 
-            return new Dictionary<string, object>
+            var result = new Dictionary<string, object>
             {
                 ["name"] = LastSketchName(model),
                 ["face_centroid_mm"] = new[] { centroid[0], centroid[1], centroid[2] },
                 ["body_name"] = m.BodyName,
                 ["sketch_axis_mapping"] = MakeSketchAxisMapping(normal, centroid),
+                ["sketch_active"] = true,
             };
+            if (closedPrior != null) result["closed_prior_sketch"] = closedPrior;
+            if (selReport != null) result["selector_matched"] = selReport;
+            return result;
+        }
+
+        private static readonly string[] _FaceSelTopKeys = { "type", "filter", "sort", "pick", "scope" };
+        private static readonly string[] _FaceSelFilterKeys = {
+            "geom", "axis", "min_mm", "max_mm", "at_mm", "tol_mm", "normal_axis", "min_area_mm2", "max_area_mm2", "body",
+        };
+
+        /// <summary>Resolve a declarative FACE selector over ListFaces output — the
+        /// in-add-in twin of solidworks.py::resolve_face_selector (same closed schema:
+        /// filter geom/body/normal_axis/axis+at|min|max/area, sort x|y|z|area, pick).
+        /// Selects among existing faces, never creates geometry (CLAUDE.md #2).</summary>
+        private List<Dictionary<string, object>> ResolveFaceSelector(JObject sel)
+        {
+            foreach (JProperty p in sel.Properties())
+                if (Array.IndexOf(_FaceSelTopKeys, p.Name) < 0)
+                    throw SwOpError.BadInput($"selector: unknown key '{p.Name}'.");
+            if ((sel.Value<string>("type") ?? "face") != "face")
+                throw SwOpError.BadInput("selector.type must be 'face' for face selection.");
+
+            var faces = new List<Dictionary<string, object>>();
+            foreach (object o in (List<object>)ListFaces(new JObject()))
+                if (o is Dictionary<string, object> d) faces.Add(d);
+
+            string scope = sel.Value<string>("scope");
+            if (scope != null && scope.StartsWith("body:"))
+            {
+                string bn = scope.Substring(5);
+                faces = faces.FindAll(f => (string)f["body_name"] == bn);
+            }
+            else if (scope != null && scope != "all")
+                throw SwOpError.BadInput(
+                    $"selector.scope invalid for faces: '{scope}' (use 'all' or 'body:<name>').");
+
+            JObject flt = sel["filter"] as JObject ?? new JObject();
+            foreach (JProperty p in flt.Properties())
+                if (Array.IndexOf(_FaceSelFilterKeys, p.Name) < 0)
+                    throw SwOpError.BadInput($"selector.filter: unknown key '{p.Name}'.");
+            string geom = (flt.Value<string>("geom") ?? "any").ToLowerInvariant();
+            if (geom != "any" && geom != "planar" && geom != "cylindrical" && geom != "conical" && geom != "spherical" && geom != "other")
+                throw SwOpError.BadInput("selector.filter.geom invalid.");
+            string fbody = flt.Value<string>("body");
+            int axisIdx = AxisIndexOrThrow(flt.Value<string>("axis"), "selector.filter.axis", allowRadius: false);
+            double? atMm = flt.Value<double?>("at_mm");
+            double tolMm = flt.Value<double?>("tol_mm") ?? 0.5;
+            double? minMm = flt.Value<double?>("min_mm");
+            double? maxMm = flt.Value<double?>("max_mm");
+            bool positional = atMm.HasValue || minMm.HasValue || maxMm.HasValue;
+            if (positional && axisIdx < 0)
+                throw SwOpError.BadInput(
+                    "selector.filter has position key(s) but no 'axis'.");
+            int naIdx = -1; double naSign = 0.0;
+            string na = flt.Value<string>("normal_axis");
+            if (na != null)
+            {
+                switch (na.ToLowerInvariant())
+                {
+                    case "+x": naIdx = 0; naSign = 1.0; break;
+                    case "-x": naIdx = 0; naSign = -1.0; break;
+                    case "+y": naIdx = 1; naSign = 1.0; break;
+                    case "-y": naIdx = 1; naSign = -1.0; break;
+                    case "+z": naIdx = 2; naSign = 1.0; break;
+                    case "-z": naIdx = 2; naSign = -1.0; break;
+                    default:
+                        throw SwOpError.BadInput("selector.filter.normal_axis must be +x/-x/+y/-y/+z/-z.");
+                }
+            }
+            double? minArea = flt.Value<double?>("min_area_mm2");
+            double? maxArea = flt.Value<double?>("max_area_mm2");
+
+            var matched = new List<Dictionary<string, object>>();
+            foreach (var f in faces)
+            {
+                if (geom != "any" && (string)f["type"] != geom) continue;
+                if (fbody != null && (string)f["body_name"] != fbody) continue;
+                if (positional)
+                {
+                    double[] c = f["centroid_mm"] as double[];
+                    if (c == null || c.Length <= axisIdx) continue;
+                    double v = c[axisIdx];
+                    if (atMm.HasValue && Math.Abs(v - atMm.Value) > tolMm) continue;
+                    if (minMm.HasValue && v < minMm.Value) continue;
+                    if (maxMm.HasValue && v > maxMm.Value) continue;
+                }
+                if (naIdx >= 0)
+                {
+                    double[] n = f["normal"] as double[];
+                    if (n == null || n.Length <= naIdx || n[naIdx] * naSign < 0.9) continue;
+                }
+                if (minArea.HasValue || maxArea.HasValue)
+                {
+                    object ao = f["area_mm2"];
+                    if (ao == null) continue;
+                    double area = Convert.ToDouble(ao);
+                    if (minArea.HasValue && area < minArea.Value) continue;
+                    if (maxArea.HasValue && area > maxArea.Value) continue;
+                }
+                matched.Add(f);
+            }
+
+            JObject sort = sel["sort"] as JObject;
+            if (sort != null)
+            {
+                string sdir = (sort.Value<string>("dir") ?? "asc").ToLowerInvariant();
+                if (sdir != "asc" && sdir != "desc")
+                    throw SwOpError.BadInput("selector.sort.dir must be asc/desc.");
+                string saxis = (sort.Value<string>("axis") ?? "z").ToLowerInvariant();
+                Func<Dictionary<string, object>, double> key;
+                if (saxis == "area")
+                    key = f => f["area_mm2"] != null ? Convert.ToDouble(f["area_mm2"]) : double.NegativeInfinity;
+                else
+                {
+                    int si = AxisIndexOrThrow(saxis, "selector.sort.axis", allowRadius: false);
+                    key = f => { double[] c = f["centroid_mm"] as double[]; return (c != null && c.Length > si) ? c[si] : double.NegativeInfinity; };
+                }
+                // Stable sort (List.Sort is not) so ties keep list_faces order, like Python's sorted().
+                var ordered = sdir == "desc"
+                    ? System.Linq.Enumerable.OrderByDescending(matched, key)
+                    : System.Linq.Enumerable.OrderBy(matched, key);
+                matched = System.Linq.Enumerable.ToList(ordered);
+            }
+            return PickItems(matched, sel["pick"]);
         }
 
         // ---- Wave C (5) helpers ----------------------------------------------
@@ -2776,11 +3047,9 @@ namespace McpCad.Addin.Operations
             }
             if (matches.Count == 0)
                 throw SwOpError.Failed(
-                    $"No se encontró ninguna cara a menos de {toleranceMm} mm del centroide {Vec3(centroidMm)}. Vuelve a llamar list_faces() para descubrir los centroides actuales.",
                     $"No face found within {toleranceMm} mm of centroid {Vec3(centroidMm)}. Re-run list_faces() to discover the current face centroids.");
             if (matches.Count > 1)
                 throw SwOpError.Failed(
-                    $"El centroide {Vec3(centroidMm)} coincidió con varias caras dentro de {toleranceMm} mm: {string.Join(", ", details)}. Ajusta la coordenada con más precisión.",
                     $"Centroid {Vec3(centroidMm)} matched multiple faces within {toleranceMm} mm: {string.Join(", ", details)}. Tighten the coordinate.");
             return matches[0];
         }
@@ -2902,42 +3171,34 @@ namespace McpCad.Addin.Operations
             // ---- validation (mirror _validate_extrude_cut_args) ----
             if (!CutEndConditionToT1.ContainsKey(endCondition))
                 throw SwOpError.BadInput(
-                    $"end_condition debe ser uno de [{ValidCutConditions()}]; recibí '{endCondition}'.",
                     $"end_condition must be one of [{ValidCutConditions()}]; got '{endCondition}'.");
             if (CutEndConditionsRequiringDepth.Contains(endCondition) && depthMm <= 0)
                 throw SwOpError.BadInput(
-                    $"depth_mm debe ser positivo para end_condition='{endCondition}'; recibí {depthMm}.",
                     $"depth_mm must be positive for end_condition='{endCondition}'; got {depthMm}.");
             if (CutReferenceEndConditions.Contains(endCondition))
             {
                 if (string.IsNullOrEmpty(referenceName))
                     throw SwOpError.BadInput(
-                        $"reference_name es obligatorio para end_condition='{endCondition}'.",
                         $"reference_name is required for end_condition='{endCondition}'.");
             }
             else if (referenceName != null)
                 throw SwOpError.BadInput(
-                    $"reference_name no se usa con end_condition='{endCondition}'; pasa null.",
                     $"reference_name is not used by end_condition='{endCondition}'; pass null.");
             if (startCondition != "sketch_plane" && startCondition != "offset")
                 throw SwOpError.BadInput(
-                    $"start_condition debe ser 'sketch_plane' u 'offset'; recibí '{startCondition}'.",
                     $"start_condition must be 'sketch_plane' or 'offset'; got '{startCondition}'.");
             if (startCondition == "offset" && startOffsetMm <= 0)
                 throw SwOpError.BadInput(
-                    $"start_offset_mm debe ser positivo para start_condition='offset'; recibí {startOffsetMm}.",
                     $"start_offset_mm must be positive for start_condition='offset'; got {startOffsetMm}.");
             if (targetBodies != null)
             {
                 if (targetBodies.Count == 0)
                     throw SwOpError.BadInput(
-                        "target_bodies debe ser una lista no vacía, o null para el auto-select de SolidWorks.",
                         "target_bodies must be a non-empty list, or None for SolidWorks' default auto-select.");
                 var missing = new List<string>();
                 foreach (string b in targetBodies) if (!availableBodies.Contains(b)) missing.Add(b);
                 if (missing.Count > 0)
                     throw SwOpError.BadInput(
-                        $"target_bodies referencia cuerpos desconocidos: {string.Join(", ", missing)}. Disponibles: {string.Join(", ", availableBodies)}.",
                         $"target_bodies references unknown bodies: {string.Join(", ", missing)}. Available: {string.Join(", ", availableBodies)}.");
             }
 
@@ -2957,14 +3218,20 @@ namespace McpCad.Addin.Operations
             if (string.IsNullOrEmpty(sketchName))
             {
                 string last = LastSketchName(model);
-                if (!string.IsNullOrEmpty(last) && last != "Croquis?") sketchName = last;
+                if (!string.IsNullOrEmpty(last) && last != "Sketch?") sketchName = last;
             }
 
             // Exit the sketch (toggle). Do NOT ClearSelection — the just-exited
             // sketch stays at Mark=0 as the cut profile FeatureCut4 reads.
             bool sketchWasExited = false;
             try { sm.InsertSketch(true); sketchWasExited = true; } catch { }
-            void ReEnter() { if (sketchWasExited) { try { sm.InsertSketch(true); } catch { } } }
+            // Re-enter on failure, then read the LIVE sketch_state (never assume it).
+            string stateNote = null;
+            void ReEnter()
+            {
+                if (sketchWasExited) { try { sm.InsertSketch(true); } catch { } }
+                SketchStateNote(sm, sketchName, out stateNote);
+            }
 
             // Pre-select reference geometry (Mark=32) for reference end conditions.
             if (CutReferenceEndConditions.Contains(endCondition))
@@ -2989,9 +3256,11 @@ namespace McpCad.Addin.Operations
                         okRef = SelectRefPlaneWithMark(model, referenceName, SwMarkRefGeometry);
                 }
                 if (!okRef)
+                {
+                    SketchStateNote(sm, sketchName, out string refNote);
                     throw SwOpError.Failed(
-                        $"No se pudo seleccionar la referencia '{referenceName}' para end_condition='{endCondition}'. Los nombres son sensibles a idioma y orden de modelado; cópialos textualmente de get_active_part_info.",
-                        $"Could not select reference '{referenceName}' for end_condition='{endCondition}'. Names are locale- and modeling-order-sensitive; copy verbatim from get_active_part_info.");
+                        $"Could not select reference '{referenceName}' for end_condition='{endCondition}'. Names are locale- and modeling-order-sensitive; copy verbatim from get_active_part_info. {refNote}");
+                }
             }
 
             // Pre-select target bodies (Mark=8) when restricted Feature Scope requested.
@@ -3001,9 +3270,11 @@ namespace McpCad.Addin.Operations
                 foreach (string bodyName in targetBodies)
                 {
                     if (!SelectBodyWithMark(model, bodyName, SwMarkFeatureScopeBody))
+                    {
+                        SketchStateNote(sm, sketchName, out string tbNote);
                         throw SwOpError.Failed(
-                            $"No se pudo seleccionar el cuerpo sólido '{bodyName}' para Feature Scope (target_bodies).",
-                            $"Could not select solid body '{bodyName}' for Feature Scope (target_bodies).");
+                            $"Could not select solid body '{bodyName}' for Feature Scope (target_bodies). {tbNote}");
+                    }
                 }
                 useAutoSelect = false;
             }
@@ -3053,19 +3324,17 @@ namespace McpCad.Addin.Operations
             {
                 ReEnter();
                 throw SwOpError.Failed(
-                    $"No se pudo realizar el corte por extrusión: {e.Message}. Croquis '{sketchName}' re-abierto para edición.",
-                    $"Could not perform the cut-extrude: {e.Message}. Sketch '{sketchName}' re-opened for editing.");
+                    $"Could not perform the cut-extrude operation: {e.Message}. {stateNote}");
             }
             if (newFeat == null)
             {
                 ReEnter();
                 throw SwOpError.Failed(
-                    $"El corte por extrusión no produjo geometría. Causas probables: (1) dirección incorrecta — reintenta con reverse_direction=true; (2) croquis vacío/abierto/auto-intersecante o con varios contornos; (3) el perfil no interseca material en la trayectoria. Croquis '{sketchName}' re-abierto para edición.",
-                    $"The cut-extrude produced no geometry (wrong direction? empty/ambiguous profile? no material in the cut path?). Sketch '{sketchName}' re-opened for editing.");
+                    $"The cut-extrude produced no geometry. Likely causes: (1) wrong direction — retry with reverse_direction=true; (2) the sketch is empty, open, self-intersecting, or has several contours; (3) the profile does not intersect material in the cut path. {stateNote}");
             }
 
             _sketchOrigin = null;  // sketch consumed
-            string featName; try { featName = newFeat.Name; } catch { featName = "Cortar-Extruir?"; }
+            string featName; try { featName = newFeat.Name; } catch { featName = "Cut-Extrude?"; }
             return new Dictionary<string, object>
             {
                 ["name"] = featName,
@@ -3091,8 +3360,7 @@ namespace McpCad.Addin.Operations
         {
             if (endCondition == "up_to_body") return "SOLIDBODY";
             string head = (referenceName ?? "").Split('@')[0].Trim().ToLowerInvariant();
-            bool plane = head.StartsWith("plane") || head.StartsWith("plano")
-                || head == "alzado" || head == "planta" || head == "vista lateral"
+            bool plane = head.StartsWith("plane")
                 || head == "front plane" || head == "top plane" || head == "right plane";
             return plane ? "PLANE" : "FACE";
         }
@@ -3116,11 +3384,11 @@ namespace McpCad.Addin.Operations
         /// pywin32 GetSpecificFeature2 InvokeTypes dance is a plain typed call here).</summary>
         private bool SelectRefPlaneWithMark(IModelDoc2 model, string planeName, int mark)
         {
-            string resolved = ReferencePlanesEs.TryGetValue((planeName ?? "").ToLowerInvariant(), out string es) ? es : planeName;
+            List<string> names = PlaneCandidates(model, planeName);
             IFeature target = null;
             foreach (IFeature f in IterFeatures(model))
             {
-                try { if (f.Name == resolved) { target = f; break; } } catch { }
+                try { if (names.Contains(f.Name)) { target = f; break; } } catch { }
             }
             if (target == null) return false;
             object specific;
@@ -3165,19 +3433,11 @@ namespace McpCad.Addin.Operations
 
         /// <summary>Select a reference (plane alias resolved; fall back to raw name as
         /// PLANE then AXIS) carrying the given append flag at Mark=0.</summary>
-        private static bool SelectRef(ModelDocExtension ext, string name, bool append)
+        private static bool SelectRef(IModelDoc2 model, string name, bool append)
         {
-            // Try cross-locale synonyms first (plane names are stored per-document,
-            // so "front" must also match "Front Plane" on English-template parts),
-            // then the raw name as a PLANE, then as an AXIS.
-            string key = (name ?? "").Trim().ToLowerInvariant();
-            if (key == "alzado" || key == "front plane") key = "front";
-            else if (key == "planta" || key == "top plane") key = "top";
-            else if (key == "vista lateral" || key == "right plane") key = "right";
-            if (PlaneSynonyms.TryGetValue(key, out string[] syn))
-                foreach (string nm in syn)
-                    if (ext.SelectByID2(nm, "PLANE", 0, 0, 0, append, 0, null, 0)) return true;
-            if (ext.SelectByID2(name, "PLANE", 0, 0, 0, append, 0, null, 0)) return true;
+            ModelDocExtension ext = model.Extension;
+            foreach (string nm in PlaneCandidates(model, name))
+                if (ext.SelectByID2(nm, "PLANE", 0, 0, 0, append, 0, null, 0)) return true;
             return ext.SelectByID2(name, "AXIS", 0, 0, 0, append, 0, null, 0);
         }
 
@@ -3196,7 +3456,7 @@ namespace McpCad.Addin.Operations
         private const int SwFilletOptionsDefault = 195;
         private const int SwFilletOptionsNoTangentProp = 194;
         private const int SwFilletTypeSimple = 0;   // swFeatureFilletType_e simple constant-radius
-        private const double EdgeMatchTolMm = 0.01; // tight enough for autoparts, loose enough for float drift
+        private const double EdgeMatchTolMm = 0.01; // tight enough for machined parts, loose enough for float drift
 
         private struct CircleAddr { public double[] CenterMm; public double RadiusMm; }
         private struct EdgeIndexAddr { public string BodyName; public int Index; }
@@ -3218,13 +3478,20 @@ namespace McpCad.Addin.Operations
 
             // Geometry signature for "new since the previous op" diffing (scope:new /
             // last_feature). Rounded to microns so the same edge maps to the same key.
+            // InvariantCulture + ';' separator: the SW UI thread inherits the OS
+            // locale, and a comma DECIMAL separator would collide with a comma
+            // FIELD separator and alias distinct edges (e.g. 1.5,2,3 vs 1,5.2,3).
             public string Sig()
             {
+                var inv = System.Globalization.CultureInfo.InvariantCulture;
                 double[] p = RepPoint;
                 string pk = p != null && p.Length >= 3
-                    ? $"{Math.Round(p[0], 3)},{Math.Round(p[1], 3)},{Math.Round(p[2], 3)}"
+                    ? Math.Round(p[0], 3).ToString("R", inv) + ";"
+                      + Math.Round(p[1], 3).ToString("R", inv) + ";"
+                      + Math.Round(p[2], 3).ToString("R", inv)
                     : "?";
-                return $"{Type}|{pk}|{(IsCircle ? Math.Round(RadiusMm, 3) : 0.0)}";
+                return Type + "|" + pk + "|"
+                    + (IsCircle ? Math.Round(RadiusMm, 3) : 0.0).ToString("R", inv);
             }
         }
 
@@ -3240,9 +3507,9 @@ namespace McpCad.Addin.Operations
             double angleDeg = a.Value<double?>("angle_deg") ?? 45.0;
             bool flip = a.Value<bool?>("flip") ?? false;
             if (distanceMm <= 0)
-                throw SwOpError.BadInput($"distance_mm debe ser positivo; se recibió {distanceMm}.", $"distance_mm must be positive; got {distanceMm}.");
+                throw SwOpError.BadInput($"distance_mm must be positive; got {distanceMm}.");
             if (!(angleDeg > 0 && angleDeg < 90))
-                throw SwOpError.BadInput($"angle_deg debe estar en (0, 90); se recibió {angleDeg}.", $"angle_deg must be in (0, 90); got {angleDeg}.");
+                throw SwOpError.BadInput($"angle_deg must be in (0, 90); got {angleDeg}.");
 
             IModelDoc2 model = ActivePart();
             List<EdgeRec> selRecs;
@@ -3252,18 +3519,16 @@ namespace McpCad.Addin.Operations
             foreach (IEdge edge in edges)
                 if (!SelectEdgeWithMark(model, edge, 1))
                     throw SwOpError.Failed(
-                        "No se pudo seleccionar una arista en Mark=1 para el chaflán (IEntity.Select4 devolvió False).",
                         "Failed to select an edge at Mark=1 for chamfer (IEntity.Select4 returned False).");
 
             var before = new HashSet<string>(ListFeatureNames(model));
             try { model.FeatureChamfer(distanceMm * MetersPerMm, angleDeg * Math.PI / 180.0, flip); }
-            catch (Exception e) { throw SwOpError.Failed($"FeatureChamfer falló: {e.Message}", $"FeatureChamfer failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"FeatureChamfer failed: {e.Message}"); }
 
             string featName = null;
             foreach (string n in ListFeatureNames(model)) if (!before.Contains(n)) featName = n;  // last new feature
             if (featName == null)
                 throw SwOpError.Failed(
-                    "FeatureChamfer no produjo una feature nueva. Causas probables: (1) las aristas no se reconocieron en Mark=1; (2) las dimensiones del chaflán exceden la longitud de las aristas adyacentes (SW lo rechaza silenciosamente).",
                     "FeatureChamfer produced no new feature. Likely causes: (1) the selected edges weren't recognized at Mark=1; (2) the chamfer dimensions exceed adjacent edge lengths (SW silently rejects).");
 
             var chamferOut = new Dictionary<string, object>
@@ -3287,7 +3552,7 @@ namespace McpCad.Addin.Operations
             double radiusMm = a.Value<double?>("radius_mm") ?? 0.0;
             bool tangentProp = a.Value<bool?>("tangent_propagation") ?? true;
             if (radiusMm <= 0)
-                throw SwOpError.BadInput($"radius_mm debe ser positivo; se recibió {radiusMm}.", $"radius_mm must be positive; got {radiusMm}.");
+                throw SwOpError.BadInput($"radius_mm must be positive; got {radiusMm}.");
 
             IModelDoc2 model = ActivePart();
             List<EdgeRec> selRecs;
@@ -3297,7 +3562,6 @@ namespace McpCad.Addin.Operations
             foreach (IEdge edge in edges)
                 if (!SelectEdgeWithMark(model, edge, 1))
                     throw SwOpError.Failed(
-                        "No se pudo seleccionar una arista en Mark=1 para el redondeo (IEntity.Select4 devolvió False).",
                         "Failed to select an edge at Mark=1 for fillet (IEntity.Select4 returned False).");
 
             double radiusM = radiusMm * MetersPerMm;
@@ -3311,16 +3575,15 @@ namespace McpCad.Addin.Operations
                     SwFilletTypeSimple, 0, 0,            // Ftyp=Simple, OverflowType, ConicRhoType
                     null, null, null, null, null, null, null);  // 7 array args — null for constant radius
             }
-            catch (Exception e) { throw SwOpError.Failed($"FeatureFillet3 falló: {e.Message}", $"FeatureFillet3 failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"FeatureFillet3 failed: {e.Message}"); }
 
             IFeature feat = featRaw as IFeature;
             if (feat == null)
                 throw SwOpError.Failed(
-                    "FeatureFillet3 devolvió None. Causas probables: (1) las aristas no se reconocieron en Mark=1; (2) el radio excede la longitud de las aristas adyacentes (SW lo rechaza); (3) dos aristas son tangencialmente discontinuas y tangent_propagation=True no puede unirlas.",
                     "FeatureFillet3 returned None. Likely causes: (1) the selected edges weren't recognized at Mark=1; (2) the fillet radius exceeds adjacent edge lengths (SW silently rejects); (3) two selected edges are tangent-discontinuous and tangent_propagation=True can't bridge them.");
 
             string name = SafeName(feat);
-            if (string.IsNullOrEmpty(name)) name = "Redondeo?";
+            if (string.IsNullOrEmpty(name)) name = "Fillet?";
             var filletOut = new Dictionary<string, object>
             {
                 ["name"] = name,
@@ -3350,11 +3613,9 @@ namespace McpCad.Addin.Operations
 
             if (hasIdx && (hasMid || hasCirc))
                 throw SwOpError.BadInput(
-                    "edge_indices (la ruta frágil por índice, no durable) no se puede combinar con edge_midpoints_mm ni edge_circles. Usa las rutas por contenido juntas, o edge_indices sola.",
                     "edge_indices (the fragile, non-durable index path) cannot be combined with edge_midpoints_mm or edge_circles. Use the content-based paths together, or edge_indices alone.");
             if (!hasMid && !hasCirc && !hasIdx)
                 throw SwOpError.BadInput(
-                    "Debes pasar al menos una de: edge_midpoints_mm (aristas rectas), edge_circles (aristas circulares) o edge_indices (cualquier arista, respaldo frágil).",
                     "Must pass at least one of edge_midpoints_mm (line edges), edge_circles (circular edges), or edge_indices (any edge, fragile fallback).");
 
             var mids = new List<double[]>();
@@ -3364,7 +3625,6 @@ namespace McpCad.Addin.Operations
                     JArray p = mpArr[i] as JArray;
                     if (p == null || p.Count != 3)
                         throw SwOpError.BadInput(
-                            $"edge_midpoints_mm[{i}] debe ser una lista [x, y, z] de 3 elementos.",
                             $"edge_midpoints_mm[{i}] must be a 3-element [x, y, z] list.");
                     mids.Add(new[] { (double)p[0], (double)p[1], (double)p[2] });
                 }
@@ -3377,17 +3637,14 @@ namespace McpCad.Addin.Operations
                     JObject ec = ecArr[i] as JObject;
                     if (ec == null || ec["center_mm"] == null || ec["radius_mm"] == null)
                         throw SwOpError.BadInput(
-                            $"edge_circles[{i}] debe ser un dict con 'center_mm' y 'radius_mm'.",
                             $"edge_circles[{i}] must be a dict with 'center_mm' and 'radius_mm'.");
                     JArray ctr = ec["center_mm"] as JArray;
                     if (ctr == null || ctr.Count != 3)
                         throw SwOpError.BadInput(
-                            $"edge_circles[{i}]['center_mm'] debe ser una lista [x, y, z] de 3 elementos.",
                             $"edge_circles[{i}]['center_mm'] must be a 3-element [x, y, z] list.");
                     double rr = (double)ec["radius_mm"];
                     if (rr <= 0)
                         throw SwOpError.BadInput(
-                            $"edge_circles[{i}]['radius_mm'] debe ser un número positivo; se recibió {rr}.",
                             $"edge_circles[{i}]['radius_mm'] must be a positive number; got {rr}.");
                     circs.Add(new CircleAddr { CenterMm = new[] { (double)ctr[0], (double)ctr[1], (double)ctr[2] }, RadiusMm = rr });
                 }
@@ -3400,16 +3657,13 @@ namespace McpCad.Addin.Operations
                     JObject ix = ixArr[i] as JObject;
                     if (ix == null || ix["body_name"] == null || ix["index"] == null)
                         throw SwOpError.BadInput(
-                            $"edge_indices[{i}] debe ser un dict con 'body_name' e 'index'.",
                             $"edge_indices[{i}] must be a dict with 'body_name' and 'index'.");
                     string bn = (string)ix["body_name"];
                     if (string.IsNullOrEmpty(bn))
                         throw SwOpError.BadInput(
-                            $"edge_indices[{i}]['body_name'] debe ser una cadena no vacía.",
                             $"edge_indices[{i}]['body_name'] must be a non-empty string.");
                     if (ix["index"].Type != JTokenType.Integer || (int)ix["index"] < 0)
                         throw SwOpError.BadInput(
-                            $"edge_indices[{i}]['index'] debe ser un entero no negativo.",
                             $"edge_indices[{i}]['index'] must be a non-negative int.");
                     idxs.Add(new EdgeIndexAddr { BodyName = bn, Index = (int)ix["index"] });
                 }
@@ -3550,18 +3804,18 @@ namespace McpCad.Addin.Operations
             matchedRecs = new List<EdgeRec>();
             foreach (JProperty p in sel.Properties())
                 if (Array.IndexOf(_SelTopKeys, p.Name) < 0)
-                    throw SwOpError.BadInput($"selector: clave desconocida '{p.Name}'.", $"selector: unknown key '{p.Name}'.");
+                    throw SwOpError.BadInput($"selector: unknown key '{p.Name}'.");
             if ((sel.Value<string>("type") ?? "edge") != "edge")
-                throw SwOpError.BadInput("selector.type debe ser 'edge'.", "selector.type must be 'edge'.");
+                throw SwOpError.BadInput("selector.type must be 'edge'.");
 
             JObject flt = sel["filter"] as JObject ?? new JObject();
             foreach (JProperty p in flt.Properties())
                 if (Array.IndexOf(_SelFilterKeys, p.Name) < 0)
-                    throw SwOpError.BadInput($"selector.filter: clave desconocida '{p.Name}'.", $"selector.filter: unknown key '{p.Name}'.");
+                    throw SwOpError.BadInput($"selector.filter: unknown key '{p.Name}'.");
 
             string geom = (flt.Value<string>("geom") ?? "any").ToLowerInvariant();
             if (geom != "any" && geom != "circle" && geom != "line" && geom != "arc" && geom != "other")
-                throw SwOpError.BadInput("selector.filter.geom inválido.", "selector.filter.geom invalid.");
+                throw SwOpError.BadInput("selector.filter.geom invalid.");
             string fbody = flt.Value<string>("body");
             double? radius = flt.Value<double?>("radius_mm");
             double radiusTol = flt.Value<double?>("radius_tol_mm") ?? 0.1;
@@ -3578,7 +3832,6 @@ namespace McpCad.Addin.Operations
             {
                 if (_scopeBaselineSigs == null)
                     throw SwOpError.BadInput(
-                        "scope 'new'/'last_feature' solo aplica dentro de execute_batch, tras una operación previa que cree geometría.",
                         "scope 'new'/'last_feature' only applies inside execute_batch, after a prior geometry-creating op.");
                 HashSet<string> baseline = _scopeBaselineSigs;
                 snap = snap.FindAll(r => !baseline.Contains(r.Sig()));
@@ -3590,7 +3843,7 @@ namespace McpCad.Addin.Operations
             }
             else if (scope != null && scope != "all")
             {
-                throw SwOpError.BadInput($"selector.scope inválido: '{scope}'.", $"selector.scope invalid: '{scope}'.");
+                throw SwOpError.BadInput($"selector.scope invalid: '{scope}'.");
             }
             if (fbody != null) snap = snap.FindAll(r => r.Body == fbody);
 
@@ -3620,7 +3873,7 @@ namespace McpCad.Addin.Operations
             {
                 string sdir = (sort.Value<string>("dir") ?? "asc").ToLowerInvariant();
                 if (sdir != "asc" && sdir != "desc")
-                    throw SwOpError.BadInput("selector.sort.dir debe ser asc/desc.", "selector.sort.dir must be asc/desc.");
+                    throw SwOpError.BadInput("selector.sort.dir must be asc/desc.");
                 string saxis = (sort.Value<string>("axis") ?? "z").ToLowerInvariant();
                 Func<EdgeRec, double> key;
                 if (saxis == "radius")
@@ -3648,14 +3901,17 @@ namespace McpCad.Addin.Operations
                 case "y": return 1;
                 case "z": return 2;
                 default:
-                    throw SwOpError.BadInput($"{where} debe ser x/y/z{(allowRadius ? "/radius" : "")}.",
-                        $"{where} must be x/y/z{(allowRadius ? "/radius" : "")}.");
+                    throw SwOpError.BadInput($"{where} must be x/y/z{(allowRadius ? "/radius" : "")}.");
             }
         }
 
-        private static List<EdgeRec> PickEdges(List<EdgeRec> matched, JToken pick)
+        private static List<EdgeRec> PickEdges(List<EdgeRec> matched, JToken pick) => PickItems(matched, pick);
+
+        /// <summary>selector.pick over any filtered+sorted list (edges or faces):
+        /// "all" | "first" | "last" | int | [int] — mirrors the Python resolvers.</summary>
+        private static List<T> PickItems<T>(List<T> matched, JToken pick)
         {
-            var outp = new List<EdgeRec>();
+            var outp = new List<T>();
             if (pick == null || (pick.Type == JTokenType.String && ((string)pick).ToLowerInvariant() == "all"))
                 return matched;
             if (pick.Type == JTokenType.String)
@@ -3663,7 +3919,7 @@ namespace McpCad.Addin.Operations
                 string pk = ((string)pick).ToLowerInvariant();
                 if (pk == "first") { if (matched.Count > 0) outp.Add(matched[0]); return outp; }
                 if (pk == "last") { if (matched.Count > 0) outp.Add(matched[matched.Count - 1]); return outp; }
-                throw SwOpError.BadInput("selector.pick inválido.", "selector.pick invalid.");
+                throw SwOpError.BadInput("selector.pick invalid.");
             }
             if (pick.Type == JTokenType.Integer)
             {
@@ -3676,13 +3932,13 @@ namespace McpCad.Addin.Operations
                 foreach (JToken t in (JArray)pick)
                 {
                     if (t.Type != JTokenType.Integer)
-                        throw SwOpError.BadInput("selector.pick lista debe ser enteros.", "selector.pick list must be integers.");
+                        throw SwOpError.BadInput("selector.pick list must be integers.");
                     int idx = (int)t; if (idx < 0) idx += matched.Count;
                     if (idx >= 0 && idx < matched.Count) outp.Add(matched[idx]);
                 }
                 return outp;
             }
-            throw SwOpError.BadInput("selector.pick inválido.", "selector.pick invalid.");
+            throw SwOpError.BadInput("selector.pick invalid.");
         }
 
         /// <summary>Resolve the edges a fillet/chamfer should act on: a `selector`
@@ -3698,7 +3954,6 @@ namespace McpCad.Addin.Operations
                 List<IEdge> edges = ResolveSelector(model, selector, out selRecs);
                 if (edges.Count == 0)
                     throw SwOpError.Failed(
-                        "El selector no coincidió con ninguna arista. Revisa geom/eje/radio/scope o usa list_edges para inspeccionar.",
                         "The selector matched no edges. Check geom/axis/radius/scope, or use list_edges to inspect.");
                 return edges;
             }
@@ -3732,11 +3987,9 @@ namespace McpCad.Addin.Operations
             string coord = $"[{mp[0]}, {mp[1]}, {mp[2]}]";
             if (n == 0)
                 throw SwOpError.Failed(
-                    $"No se encontró ninguna arista a {EdgeMatchTolMm} mm del punto medio {coord}. Vuelve a correr list_edges() (la geometría pudo cambiar).",
                     $"No edge found within {EdgeMatchTolMm} mm of midpoint {coord}. Re-run list_edges() (geometry may have changed).");
             if (n > 1)
                 throw SwOpError.Failed(
-                    $"El punto medio {coord} coincidió con varias aristas dentro de {EdgeMatchTolMm} mm: {details}. Afina la coordenada.",
                     $"Midpoint {coord} matched multiple edges within {EdgeMatchTolMm} mm: {details}. Tighten the coordinate.");
             return hit.Edge;
         }
@@ -3761,11 +4014,9 @@ namespace McpCad.Addin.Operations
             string coord = $"[{ec.CenterMm[0]}, {ec.CenterMm[1]}, {ec.CenterMm[2]}]";
             if (n == 0)
                 throw SwOpError.Failed(
-                    $"No se encontró ninguna arista circular a {EdgeMatchTolMm} mm del centro {coord} / radio {ec.RadiusMm}. Vuelve a correr list_edges().",
                     $"No circular edge within {EdgeMatchTolMm} mm of center {coord} / radius {ec.RadiusMm}. Re-run list_edges().");
             if (n > 1)
                 throw SwOpError.Failed(
-                    $"El centro {coord} / radio {ec.RadiusMm} coincidió con varias aristas circulares dentro de {EdgeMatchTolMm} mm: {details}. Afina la coordenada/radio.",
                     $"Center {coord} / radius {ec.RadiusMm} matched multiple circular edges within {EdgeMatchTolMm} mm: {details}. Tighten the coordinate/radius.");
             return hit.Edge;
         }
@@ -3784,11 +4035,9 @@ namespace McpCad.Addin.Operations
             }
             if (!bodies.Contains(ix.BodyName))
                 throw SwOpError.Failed(
-                    $"edge_indices referencia un cuerpo desconocido '{ix.BodyName}'. Cuerpos disponibles: [{string.Join(", ", bodies)}]. Vuelve a correr list_edges().",
                     $"edge_indices references unknown body '{ix.BodyName}'. Available bodies: [{string.Join(", ", bodies)}]. Re-run list_edges().");
             if (hit == null)
                 throw SwOpError.Failed(
-                    $"edge_indices: el cuerpo '{ix.BodyName}' tiene {count} arista(s) (índices válidos 0..{count - 1}); se recibió index={ix.Index}. Vuelve a correr list_edges().",
                     $"edge_indices: body '{ix.BodyName}' has {count} edge(s) (valid indices 0..{count - 1}); got index={ix.Index}. Re-run list_edges().");
             return hit.Edge;
         }
@@ -3832,15 +4081,14 @@ namespace McpCad.Addin.Operations
                     false, false, 0, false, false, 0, 0, false, 0.0, 0.0, 0, 0,
                     merge, true, true, 0.0, false, false, 0.0, 0);
             }
-            catch (Exception e) { throw SwOpError.Failed($"InsertProtrusionSwept4 falló: {e.Message}", $"InsertProtrusionSwept4 failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"InsertProtrusionSwept4 failed: {e.Message}"); }
 
             if (feat == null)
                 throw SwOpError.Failed(
-                    $"InsertProtrusionSwept4 devolvió None para perfil='{profile}', trayecto='{path}'. Causas probables: (1) el perfil no es un contorno cerrado; (2) el trayecto se cruza a sí mismo; (3) el plano del perfil no es (casi) tangente al inicio del trayecto.",
                     $"InsertProtrusionSwept4 returned None for profile='{profile}', path='{path}'. Likely causes: (1) the profile isn't a closed contour; (2) the path self-intersects; (3) the profile plane isn't (near-)tangent to the path start.");
 
             string name = SafeName(feat);
-            if (string.IsNullOrEmpty(name)) name = "Barrido?";
+            if (string.IsNullOrEmpty(name)) name = "Sweep?";
             return new Dictionary<string, object>
             {
                 ["name"] = name,
@@ -3870,15 +4118,14 @@ namespace McpCad.Addin.Operations
                     false, false, 0, false, false, 0, 0, false, 0.0, 0.0, 0, 0,
                     true, true, 0.0, false, false, false, false, false, 0.0, 0);
             }
-            catch (Exception e) { throw SwOpError.Failed($"InsertCutSwept5 falló: {e.Message}", $"InsertCutSwept5 failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"InsertCutSwept5 failed: {e.Message}"); }
 
             if (feat == null)
                 throw SwOpError.Failed(
-                    "InsertCutSwept5 devolvió None. Causas probables: (1) el perfil no es cerrado; (2) el trayecto es inválido; (3) el volumen barrido no interseca material sólido existente.",
                     "InsertCutSwept5 returned None. Likely causes: (1) the profile isn't closed; (2) the path is invalid; (3) the swept volume doesn't intersect existing solid material.");
 
             string name = SafeName(feat);
-            if (string.IsNullOrEmpty(name)) name = "CortarBarrido?";
+            if (string.IsNullOrEmpty(name)) name = "Cut-Sweep?";
             return new Dictionary<string, object>
             {
                 ["name"] = name,
@@ -3894,11 +4141,11 @@ namespace McpCad.Addin.Operations
         private static void ValidateSweepNames(string profileName, string pathName)
         {
             if (string.IsNullOrWhiteSpace(profileName))
-                throw SwOpError.BadInput("profile_sketch_name debe ser una cadena no vacía.", "profile_sketch_name must be a non-empty string.");
+                throw SwOpError.BadInput("profile_sketch_name must be a non-empty string.");
             if (string.IsNullOrWhiteSpace(pathName))
-                throw SwOpError.BadInput("path_sketch_name debe ser una cadena no vacía.", "path_sketch_name must be a non-empty string.");
+                throw SwOpError.BadInput("path_sketch_name must be a non-empty string.");
             if (profileName == pathName)
-                throw SwOpError.BadInput("profile_sketch_name y path_sketch_name deben ser distintos.", "profile_sketch_name and path_sketch_name must differ.");
+                throw SwOpError.BadInput("profile_sketch_name and path_sketch_name must differ.");
         }
 
         /// <summary>Clear the selection, then select the profile sketch at Mark=1
@@ -3911,11 +4158,9 @@ namespace McpCad.Addin.Operations
             try { model.ClearSelection2(true); } catch { }
             if (!ext.SelectByID2(profileName, "SKETCH", 0, 0, 0, false, 1, null, 0))
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar el croquis de perfil '{profileName}' (SelectByID2 SKETCH). Verifica que exista en el árbol (nombre sensible a mayúsculas).",
                     $"Could not select profile sketch '{profileName}' via SelectByID2(SKETCH). Verify it exists in the feature tree (case-sensitive name match).");
             if (!ext.SelectByID2(pathName, "SKETCH", 0, 0, 0, true, 4, null, 0))
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar el croquis de trayecto '{pathName}' (SelectByID2 SKETCH). Verifica que exista.",
                     $"Could not select path sketch '{pathName}' via SelectByID2(SKETCH). Verify it exists.");
         }
 
@@ -3933,7 +4178,7 @@ namespace McpCad.Addin.Operations
             double thicknessMm = a.Value<double?>("thickness_mm") ?? 0.0;
             bool outward = a.Value<bool?>("outward") ?? false;
             if (thicknessMm <= 0)
-                throw SwOpError.BadInput($"thickness_mm debe ser positivo; se recibió {thicknessMm}.", $"thickness_mm must be positive; got {thicknessMm}.");
+                throw SwOpError.BadInput($"thickness_mm must be positive; got {thicknessMm}.");
 
             // Parse + validate the (optional) faces-to-remove centroids up-front.
             var centroids = new List<double[]>();
@@ -3944,7 +4189,6 @@ namespace McpCad.Addin.Operations
                     JArray p = fcArr[i] as JArray;
                     if (p == null || p.Count != 3)
                         throw SwOpError.BadInput(
-                            $"face_centroids_mm[{i}] debe ser una lista [x, y, z] de 3 elementos.",
                             $"Each entry in face_centroids_mm must be a 3-element [x, y, z] list; entry {i} is not.");
                     centroids.Add(new[] { (double)p[0], (double)p[1], (double)p[2] });
                 }
@@ -3961,18 +4205,16 @@ namespace McpCad.Addin.Operations
             foreach (IFace2 face in faces)
                 if (!SelectFaceAtMark(model, face, 1, true))
                     throw SwOpError.Failed(
-                        "IFace2.Select4 devolvió False para una cara a remover (puede estar oculta o ser inválida).",
                         "IFace2.Select4 returned False for a face to remove (it may be hidden or invalid).");
 
             var before = new HashSet<string>(ListFeatureNames(model));
             try { model.InsertFeatureShell(thicknessMm * MetersPerMm, outward); }
-            catch (Exception e) { throw SwOpError.Failed($"InsertFeatureShell falló: {e.Message}", $"InsertFeatureShell failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"InsertFeatureShell failed: {e.Message}"); }
 
             string featName = null;
             foreach (string n in ListFeatureNames(model)) if (!before.Contains(n)) featName = n;
             if (featName == null)
                 throw SwOpError.Failed(
-                    $"InsertFeatureShell no produjo una feature nueva. Causas probables: (1) el espesor {thicknessMm} mm excede la capacidad de pared del cuerpo (la pared se auto-intersectaría); (2) el cuerpo no tiene un volumen cerrado que vaciar; (3) las caras listadas no son válidas para remover.",
                     $"InsertFeatureShell produced no new feature. Likely causes: (1) thickness {thicknessMm} mm exceeds the body's minimum wall capacity (the shell wall would intersect itself); (2) the body has no closed volume to shell; (3) the listed faces aren't valid for face removal.");
 
             return new Dictionary<string, object>
@@ -4002,31 +4244,45 @@ namespace McpCad.Addin.Operations
         // ---- Wave D (4): hole wizard (ISO tap / counterbore) -----------------
 
         // swWzdGeneralHoleTypes_e / swWzdHoleStandardFastenerTypes_e / swWzdHoleStandards_e
-        // (mirror solidworks.py): TAP works with FTI 147, COUNTERBORE with FTI 139, ISO=8.
-        private const int SwWzdCounterbore = 0;
-        private const int SwWzdTap = 4;
-        private const int SwFtiIsoTappedHole = 147;
-        private const int SwFtiIsoSocketHeadCap = 139;
+        // hole_type -> { GenericHoleType, FastenerTypeIndex }; mirrors _HOLE_TYPE_TO_SW. ISO=8.
         private const int SwStandardIso = 8;
-
-        private static readonly string[] HoleSizesTap = { "M5", "M6", "M8", "M10", "M12" };
-        private static readonly string[] HoleSizesCounterbore = { "M5", "M6", "M8", "M10" };
-
-        // ISO bore-diameter lookup ("<hole_type>|<size>" -> mm), the D1 the feature
-        // reports (mirrors _ISO_HOLE_BORE_MM): tap drills (ISO 2306) + counterbore
-        // through-bore = clearance (ISO 273 medium fit).
-        private static readonly Dictionary<string, double> IsoHoleBoreMm = new Dictionary<string, double>
+        private static readonly Dictionary<string, int[]> HoleTypeToSw = new Dictionary<string, int[]>
         {
-            ["tap|M5"] = 4.2, ["tap|M6"] = 5.0, ["tap|M8"] = 6.8, ["tap|M10"] = 8.5, ["tap|M12"] = 10.2,
-            ["counterbore|M5"] = 5.5, ["counterbore|M6"] = 6.6, ["counterbore|M8"] = 9.0, ["counterbore|M10"] = 11.0,
+            ["tap"] = new[] { 4, 147 },
+            ["counterbore"] = new[] { 0, 139 },
+            ["counterbore_pan"] = new[] { 0, 138 },
+            ["countersink"] = new[] { 1, 141 },
         };
 
-        /// <summary>Drill one ISO Metric tap or counterbore at a face centroid. Mirrors
+        // Mirrors _HOLE_WIZARD_SIZES.
+        private static readonly string[] HoleSizesTap = { "M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10", "M12" };
+        private static readonly string[] HoleSizesHead = { "M2", "M2.5", "M3", "M4", "M5", "M6", "M8", "M10" };
+
+        // ISO bore diameters in mm, the D1 the feature reports: tap drills (ISO 2306),
+        // and the clearance hole (ISO 273 medium fit) under every screw head.
+        private static readonly Dictionary<string, double> IsoTapDrillMm = new Dictionary<string, double>
+        {
+            ["M2"] = 1.6, ["M2.5"] = 2.05, ["M3"] = 2.5, ["M4"] = 3.3, ["M5"] = 4.2, ["M6"] = 5.0, ["M8"] = 6.8, ["M10"] = 8.5, ["M12"] = 10.2,
+        };
+        private static readonly Dictionary<string, double> IsoClearanceMm = new Dictionary<string, double>
+        {
+            ["M2"] = 2.4, ["M2.5"] = 2.9, ["M3"] = 3.4, ["M4"] = 4.5, ["M5"] = 5.5, ["M6"] = 6.6, ["M8"] = 9.0, ["M10"] = 11.0,
+        };
+
+        // Screw-head recess depth in mm, in HoleSizesHead order (mirrors _HEAD_RECESS_DEPTH_MM).
+        private static readonly Dictionary<string, double[]> HeadRecessDepthMm = new Dictionary<string, double[]>
+        {
+            ["counterbore"] = new[] { 2.4, 2.9, 3.4, 4.4, 5.4, 6.4, 8.6, 10.6 },
+            ["counterbore_pan"] = new[] { 1.6, 2.1, 2.4, 3.1, 3.7, 4.6, 6.0, 7.5 },
+            ["countersink"] = new[] { 1.0, 1.3, 1.45, 2.45, 2.45, 3.0, 4.15, 4.5 },
+        };
+
+        /// <summary>Drill one ISO Metric tap, counterbore or countersink at a face centroid. Mirrors
         /// WinComSolidWorksClient.hole_wizard, including BOTH defensive bbox guards:
         /// a pre-call check that the face sits at a body bbox extreme along its
         /// dominant (normal) axis (rejects a stale mid-step-face centroid), and a
-        /// post-call shrink check that undoes + raises if HoleWizard5 corrupted the
-        /// part (the "tap on an end-step consumes the whole step" failure). The typed
+        /// post-call shrink check that undoes + raises if the hole is wider than the
+        /// step it lands on. The typed
         /// interop exposes HoleWizard5 directly with Int16 EndType — passing a short
         /// avoids the VT_I2 mismarshal the COM late-binding path hit (no DISPID).
         /// NOTE: needs the SOLIDWORKS Toolbox add-in loaded; without it HoleWizard5
@@ -4040,27 +4296,34 @@ namespace McpCad.Addin.Operations
             double depthMm = a.Value<double?>("depth_mm") ?? 0.0;
             string threadClass = a.Value<string>("thread_class") ?? "6H";
 
+            // Not ported: this drops ONE hole at the part origin. The Python client keeps
+            // hole_wizard on COM (_COM_ONLY_OPS); refuse positions rather than ignore them.
+            if (a["positions_mm"] != null && a["positions_mm"].Type != JTokenType.Null)
+                throw SwOpError.BadInput("positions_mm is not supported by the add-in's hole_wizard yet.");
+
             // --- validation (mirror the WinCom ValueError guards) ---
-            if (holeType != "tap" && holeType != "counterbore")
+            if (holeType == null || !HoleTypeToSw.ContainsKey(holeType))
                 throw SwOpError.BadInput(
-                    $"hole_type debe ser 'tap' o 'counterbore'; se recibió '{holeType}'. Usa add_bolt_circle para barrenos pasados de holgura (clearance no está soportado en v1).",
-                    $"hole_type must be 'tap' or 'counterbore'; got '{holeType}'. Use add_bolt_circle for clearance through-holes (clearance is not supported in v1).");
-            string[] validSizes = holeType == "tap" ? HoleSizesTap : HoleSizesCounterbore;
+                    $"hole_type must be one of [{string.Join(", ", HoleTypeToSw.Keys)}]; got '{holeType}'. Use add_bolt_circle for clearance through-holes (clearance is not supported in v1).");
+            string[] validSizes = holeType == "tap" ? HoleSizesTap : HoleSizesHead;
             if (Array.IndexOf(validSizes, size) < 0)
                 throw SwOpError.BadInput(
-                    $"size '{size}' no soportado para hole_type='{holeType}'; permitidos: [{string.Join(", ", validSizes)}].",
                     $"size '{size}' not supported for hole_type='{holeType}'; allowed: [{string.Join(", ", validSizes)}].");
             if (endCondition != "blind" && endCondition != "through_all")
                 throw SwOpError.BadInput(
-                    $"end_condition debe ser 'blind' o 'through_all'; se recibió '{endCondition}'.",
                     $"end_condition must be 'blind' or 'through_all'; got '{endCondition}'.");
             if (endCondition == "blind" && depthMm <= 0)
                 throw SwOpError.BadInput(
-                    "depth_mm debe ser positivo cuando end_condition='blind'.",
                     "depth_mm must be positive when end_condition='blind'.");
+            if (endCondition == "blind" && HeadRecessDepthMm.TryGetValue(holeType, out double[] recesses))
+            {
+                double recess = recesses[Array.IndexOf(validSizes, size)];
+                if (depthMm <= recess)
+                    throw SwOpError.BadInput(
+                        $"depth_mm={depthMm} is not deeper than the {size} {holeType} recess ({recess} mm). depth_mm is the TOTAL depth, recess included: go deeper, or use end_condition='through_all'.");
+            }
             if (faceCentroid == null || faceCentroid.Length != 3)
                 throw SwOpError.BadInput(
-                    $"face_centroid_mm debe ser una lista [x, y, z] de 3 elementos.",
                     $"face_centroid_mm must be a 3-element [x, y, z] list.");
 
             IModelDoc2 model = ActivePart();
@@ -4091,7 +4354,6 @@ namespace McpCad.Addin.Operations
                     {
                         string axis = new[] { "X", "Y", "Z" }[domAxis];
                         throw SwOpError.Failed(
-                            $"face_centroid_mm={Vec3(faceCentroid)} parece ser una cara intermedia (transición de escalón / cuñero), no una cara final. La cara está en {axis}={MmFromM(faceExtremeM):F3}mm pero el cuerpo va de {MmFromM(bodyMinM):F3} a {MmFromM(bodyMaxM):F3}mm. Re-ejecuta list_faces() tras el último cambio topológico.",
                             $"face_centroid_mm={Vec3(faceCentroid)} appears to be an intermediate step face (step-transition or keyway), not a primary end face. The face sits at {axis}={MmFromM(faceExtremeM):F3}mm but the body extends from {MmFromM(bodyMinM):F3} to {MmFromM(bodyMaxM):F3}mm. Re-fetch list_faces() after the most recent topology change.");
                     }
                 }
@@ -4105,14 +4367,22 @@ namespace McpCad.Addin.Operations
             try { model.ClearSelection2(true); } catch { }
             if (!SelectFaceAtMark(model, face, 0, false))
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar la cara en {Vec3(faceCentroid)} (puede estar oculta o fuera de la vista).",
                     $"Could not select face at {Vec3(faceCentroid)}. The face may be hidden or outside the current view.");
 
-            int genericHoleType = holeType == "tap" ? SwWzdTap : SwWzdCounterbore;
-            int fti = holeType == "tap" ? SwFtiIsoTappedHole : SwFtiIsoSocketHeadCap;
+            int genericHoleType = HoleTypeToSw[holeType][0];
+            int fti = HoleTypeToSw[holeType][1];
+            double boreMm = (holeType == "tap" ? IsoTapDrillMm : IsoClearanceMm)[size];
             short endTypeInt = (short)(endCondition == "blind" ? SwEndCondBlind : SwEndCondThroughAll);
             string threadClassStr = holeType == "tap" ? threadClass : "";
-            double depthM = endCondition == "blind" ? depthMm * MetersPerMm : 0.0;
+            // -1 = "use the standard's value". 0.0 is taken literally: a tap is cut at
+            // 25.4 mm. Mirrors _hole_wizard5_args in solidworks.py.
+            const double unset = -1.0;
+            bool blind = endCondition == "blind";
+            double depthM = blind ? depthMm * MetersPerMm : unset;
+            double diameterM = boreMm * MetersPerMm;
+            double nominalMm = double.Parse(size.Substring(1), System.Globalization.CultureInfo.InvariantCulture);
+            double threadDepthM = holeType == "tap" && blind ? Math.Min(2.0 * nominalMm, depthMm) * MetersPerMm : unset;
+            double threadType = holeType == "tap" ? 1.0 : unset;  // swCosmeticThreadWithCallout
 
             IFeatureManager fm = model.FeatureManager;
             IFeature feat;
@@ -4120,15 +4390,14 @@ namespace McpCad.Addin.Operations
             {
                 feat = fm.HoleWizard5(
                     genericHoleType, SwStandardIso, fti, size,
-                    endTypeInt, 0.0, depthM, 0.0,
-                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,  // Value1-12
+                    endTypeInt, diameterM, depthM, unset,
+                    threadDepthM, unset, unset, unset, unset, unset, threadType, unset, unset, unset, unset, unset,  // Value1-12
                     threadClassStr, false, true, true, false, false, false);
             }
-            catch (Exception e) { throw SwOpError.Failed($"HoleWizard5 falló: {e.Message}", $"HoleWizard5 failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"HoleWizard5 failed: {e.Message}"); }
 
             if (feat == null)
                 throw SwOpError.Failed(
-                    $"HoleWizard5 devolvió None para '{holeType}' size='{size}'. Causas probables: (1) el complemento SOLIDWORKS Toolbox no está cargado (actívalo en Herramientas > Complementos); (2) la base Toolbox no tiene una entrada ISO para '{size}' de este tipo; (3) la selección de cara no se propagó a HoleWizard5.",
                     $"HoleWizard5 returned None for '{holeType}' size='{size}'. Likely causes: (1) the SOLIDWORKS Toolbox add-in isn't loaded (enable via Tools > Add-Ins); (2) the Toolbox database has no ISO entry for '{size}' of this type; (3) the face selection didn't propagate to HoleWizard5.");
 
             // --- post-call shrink guard: undo + raise on corruption (the end-step-
@@ -4150,20 +4419,18 @@ namespace McpCad.Addin.Operations
                 {
                     try { Undo(); } catch { }
                     throw SwOpError.Failed(
-                        $"HoleWizard5 dejó la pieza corrupta — el bbox se redujo más de lo esperado en: {string.Join("; ", offending)}. Causa típica: el llamado en una cara final de una flecha multi-escalón consume el último escalón entero. Se ejecutó undo; la pieza vuelve al estado anterior. Workaround: usa add_drill_pattern o extrude_cut sobre una cara intermedia.",
-                        $"HoleWizard5 left the part corrupted — bbox shrank more than expected on: {string.Join("; ", offending)}. Typical cause: calling on the end face of a multi-step shaft consumes the entire last step regardless of depth_mm. Ran undo to roll back; the part is restored. Workaround: prefer add_drill_pattern or extrude_cut on an intermediate face.");
+                        $"HoleWizard5 left the part corrupted — bbox shrank more than expected on: {string.Join("; ", offending)}. Typical cause: the hole (or its counterbore) is wider than the shaft step it lands on. Ran undo to roll back; the part is restored. Use a smaller size or a larger face.");
                 }
             }
 
             string name = SafeName(feat);
-            if (string.IsNullOrEmpty(name)) name = holeType == "tap" ? "Taladro?" : "Refrentado?";
-            IsoHoleBoreMm.TryGetValue($"{holeType}|{size}", out double d1);
+            if (string.IsNullOrEmpty(name)) name = holeType == "tap" ? "Tapped Hole?" : "Counterbore?";
             double d2 = endCondition == "blind" ? depthMm : 0.0;
             return new Dictionary<string, object>
             {
                 ["name"] = name,
                 ["type"] = "hole_wizard",
-                ["dimensions"] = new Dictionary<string, object> { ["D1"] = d1, ["D2"] = d2 },
+                ["dimensions"] = new Dictionary<string, object> { ["D1"] = boreMm, ["D2"] = d2 },
             };
         }
 
@@ -4196,22 +4463,21 @@ namespace McpCad.Addin.Operations
             IModelDoc2 model = ActivePart();
             List<string> featureNames = ValidatePatternFeatureNames(a, ListFeatureNames(model));
             if (string.IsNullOrWhiteSpace(directionRef))
-                throw SwOpError.BadInput("direction_reference debe ser una cadena no vacía.", "direction_reference must be a non-empty string.");
+                throw SwOpError.BadInput("direction_reference must be a non-empty string.");
             if (spacingMm <= 0)
-                throw SwOpError.BadInput($"spacing_mm debe ser positivo; se recibió {spacingMm}.", $"spacing_mm must be positive; got {spacingMm}.");
+                throw SwOpError.BadInput($"spacing_mm must be positive; got {spacingMm}.");
             if (count < 2)
-                throw SwOpError.BadInput($"count debe ser al menos 2; se recibió {count}.", $"count must be at least 2; got {count}.");
+                throw SwOpError.BadInput($"count must be at least 2; got {count}.");
 
             ModelDocExtension ext = model.Extension;
             try { model.ClearSelection2(true); } catch { }
-            SelectPatternFeatures(ext, featureNames, "lineal");
-            // Direction: an axis (e.g. 'Eje1') or a default/user plane.
+            SelectPatternFeatures(ext, featureNames, "linear");
+            // Direction: an axis (e.g. 'Axis1') or a default/user plane.
             bool dirOk = ext.SelectByID2(directionRef, "AXIS", 0, 0, 0, true, 1, null, 0)
                          || SelectRefPlaneWithMark(model, directionRef, 1);
             if (!dirOk)
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar la referencia de dirección '{directionRef}'. Pasa el nombre de un eje (create_reference_axis, p.ej. 'Eje1') o de un plano (front/top/right o Alzado/Planta/Vista lateral).",
-                    $"Could not select direction reference '{directionRef}'. Pass a reference-axis name (create_reference_axis, e.g. 'Eje1') or a default/user plane name.");
+                    $"Could not select direction reference '{directionRef}'. Pass a reference-axis name (create_reference_axis, e.g. 'Axis1') or a default/user plane name.");
 
             IFeatureManager fm = model.FeatureManager;
             var before = new HashSet<string>(ListFeatureNames(model));
@@ -4220,7 +4486,7 @@ namespace McpCad.Addin.Operations
             {
                 ILinearPatternFeatureData fd = fm.CreateDefinition(SwFmLPattern) as ILinearPatternFeatureData;
                 if (fd == null)
-                    throw SwOpError.Failed("CreateDefinition(swFmLPattern) devolvió null.", "CreateDefinition(swFmLPattern) returned null.");
+                    throw SwOpError.Failed("CreateDefinition(swFmLPattern) returned null.");
                 fd.D1Spacing = spacingMm * MetersPerMm;
                 fd.D1TotalInstances = count;
                 fd.D1ReverseDirection = reverse;
@@ -4228,12 +4494,11 @@ namespace McpCad.Addin.Operations
                 feat = fm.CreateFeature(fd) as IFeature;
             }
             catch (SwOpError) { throw; }
-            catch (Exception e) { throw SwOpError.Failed($"LinearPattern create falló: {e.Message}", $"LinearPattern create failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"LinearPattern create failed: {e.Message}"); }
 
             string name = ResolveCreatedFeatureName(model, feat, before);
             if (name == null)
                 throw SwOpError.Failed(
-                    $"CreateFeature (patrón lineal) no produjo feature. Causas probables: (1) la dirección '{directionRef}' no se seleccionó en Mark=1; (2) las features a patronar se perdieron de la selección.",
                     $"CreateFeature for linear pattern produced no feature. Likely causes: (1) direction '{directionRef}' wasn't selected at Mark=1; (2) the features-to-pattern dropped from the selection.");
 
             return new Dictionary<string, object>
@@ -4259,19 +4524,18 @@ namespace McpCad.Addin.Operations
             IModelDoc2 model = ActivePart();
             List<string> featureNames = ValidatePatternFeatureNames(a, ListFeatureNames(model));
             if (string.IsNullOrWhiteSpace(axisName))
-                throw SwOpError.BadInput("axis_name debe ser una cadena no vacía.", "axis_name must be a non-empty string.");
+                throw SwOpError.BadInput("axis_name must be a non-empty string.");
             if (count < 2)
-                throw SwOpError.BadInput($"count debe ser al menos 2; se recibió {count}.", $"count must be at least 2; got {count}.");
+                throw SwOpError.BadInput($"count must be at least 2; got {count}.");
             if (totalAngleDeg <= 0 || totalAngleDeg > 360)
-                throw SwOpError.BadInput($"total_angle_deg debe ser > 0 y <= 360; se recibió {totalAngleDeg}.", $"total_angle_deg must be > 0 and <= 360; got {totalAngleDeg}.");
+                throw SwOpError.BadInput($"total_angle_deg must be > 0 and <= 360; got {totalAngleDeg}.");
 
             ModelDocExtension ext = model.Extension;
             try { model.ClearSelection2(true); } catch { }
             SelectPatternFeatures(ext, featureNames, "circular");
             if (!ext.SelectByID2(axisName, "AXIS", 0, 0, 0, true, 1, null, 0))
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar el eje '{axisName}' (SelectByID2 AXIS). Usa el nombre de create_reference_axis (p.ej. 'Eje1').",
-                    $"Could not select axis '{axisName}' via SelectByID2(AXIS). Use the name from create_reference_axis (e.g. 'Eje1').");
+                    $"Could not select axis '{axisName}' via SelectByID2(AXIS). Use the name from create_reference_axis (e.g. 'Axis1').");
 
             IFeatureManager fm = model.FeatureManager;
             var before = new HashSet<string>(ListFeatureNames(model));
@@ -4280,7 +4544,7 @@ namespace McpCad.Addin.Operations
             {
                 ICircularPatternFeatureData fd = fm.CreateDefinition(SwFmCirPattern) as ICircularPatternFeatureData;
                 if (fd == null)
-                    throw SwOpError.Failed("CreateDefinition(swFmCirPattern) devolvió null.", "CreateDefinition(swFmCirPattern) returned null.");
+                    throw SwOpError.Failed("CreateDefinition(swFmCirPattern) returned null.");
                 fd.Direction2 = false;
                 fd.EqualSpacing = equalSpacing;
                 fd.GeometryPattern = true;
@@ -4291,12 +4555,11 @@ namespace McpCad.Addin.Operations
                 feat = fm.CreateFeature(fd) as IFeature;
             }
             catch (SwOpError) { throw; }
-            catch (Exception e) { throw SwOpError.Failed($"CircularPattern create falló: {e.Message}", $"CircularPattern create failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"CircularPattern create failed: {e.Message}"); }
 
             string name = ResolveCreatedFeatureName(model, feat, before);
             if (name == null)
                 throw SwOpError.Failed(
-                    $"CreateFeature (patrón circular) no produjo feature. Causas probables: (1) el eje '{axisName}' no es válido o no se seleccionó en Mark=1; (2) las features a patronar se perdieron; (3) la(s) feature(s) intersecan el eje.",
                     $"CreateFeature for circular pattern produced no feature. Likely causes: (1) axis '{axisName}' isn't valid or wasn't selected at Mark=1; (2) the features-to-pattern dropped from the selection; (3) the source feature(s) intersect the axis.");
 
             return new Dictionary<string, object>
@@ -4320,31 +4583,28 @@ namespace McpCad.Addin.Operations
             IModelDoc2 model = ActivePart();
             List<string> featureNames = ValidatePatternFeatureNames(a, ListFeatureNames(model));
             if (string.IsNullOrWhiteSpace(mirrorPlane))
-                throw SwOpError.BadInput("mirror_plane debe ser una cadena no vacía.", "mirror_plane must be a non-empty string.");
+                throw SwOpError.BadInput("mirror_plane must be a non-empty string.");
 
             try { model.ClearSelection2(true); } catch { }
             foreach (string featName in featureNames)
                 if (!SelectFeatureByName(model, featName, 1))
                     throw SwOpError.Failed(
-                        $"No se pudo seleccionar la feature '{featName}' para la simetría (IFeature.Select2 devolvió False).",
                         $"Could not select feature '{featName}' for mirror (IFeature.Select2 returned False).");
 
             if (!SelectRefPlaneWithMark(model, mirrorPlane, 2) && !SelectFaceWithMark(model, mirrorPlane, 2))
                 throw SwOpError.Failed(
-                    $"No se pudo seleccionar el plano de simetría '{mirrorPlane}'. Pasa un plano por defecto (front/top/right o Alzado/Planta/Vista lateral), un plano de referencia (p.ej. 'Plano1') o una cara plana.",
-                    $"Could not select mirror plane '{mirrorPlane}'. Pass a default plane (front/top/right or Alzado/Planta/Vista lateral), a reference plane (e.g. 'Plano1'), or a planar face.");
+                    $"Could not select mirror plane '{mirrorPlane}'. Pass a default plane (front/top/right, or as your SolidWorks UI shows it), a reference plane (e.g. 'Plane1'), or a planar face.");
 
             IFeatureManager fm = model.FeatureManager;
             IFeature feat;
             try { feat = fm.InsertMirrorFeature(false, false, false, false); }  // BMirrorBody, BGeometryPattern, BMerge, BKnit — matches WinCom
-            catch (Exception e) { throw SwOpError.Failed($"InsertMirrorFeature falló: {e.Message}", $"InsertMirrorFeature failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"InsertMirrorFeature failed: {e.Message}"); }
             if (feat == null)
                 throw SwOpError.Failed(
-                    "InsertMirrorFeature devolvió None. Causas probables: (1) las feature(s) y el plano no quedaron en la selección con sus marcas (features Mark=1, plano Mark=2); (2) el plano de simetría coincide con la feature origen.",
                     "InsertMirrorFeature returned None. Likely causes: (1) the feature(s) and mirror plane didn't both end up selected with their marks (features Mark=1, plane Mark=2); (2) the mirror plane is coincident with the source feature.");
 
             string name = SafeName(feat);
-            if (string.IsNullOrEmpty(name)) name = "Simetría?";
+            if (string.IsNullOrEmpty(name)) name = "Mirror?";
             return new Dictionary<string, object>
             {
                 ["name"] = name,
@@ -4361,16 +4621,15 @@ namespace McpCad.Addin.Operations
         {
             JArray arr = a["feature_names"] as JArray;
             if (arr == null)
-                throw SwOpError.BadInput("feature_names debe ser una lista.", "feature_names must be a list.");
+                throw SwOpError.BadInput("feature_names must be a list.");
             if (arr.Count == 0)
-                throw SwOpError.BadInput("feature_names debe ser una lista no vacía.", "feature_names must be a non-empty list.");
+                throw SwOpError.BadInput("feature_names must be a non-empty list.");
             var names = new List<string>();
             foreach (JToken t in arr) names.Add((string)t);
             var missing = new List<string>();
             foreach (string n in names) if (!available.Contains(n)) missing.Add(n);
             if (missing.Count > 0)
                 throw SwOpError.BadInput(
-                    $"feature_names referencia features desconocidas: [{string.Join(", ", missing)}]. Disponibles: [{string.Join(", ", available)}].",
                     $"feature_names references unknown features: [{string.Join(", ", missing)}]. Available: [{string.Join(", ", available)}].");
             return names;
         }
@@ -4383,7 +4642,6 @@ namespace McpCad.Addin.Operations
             foreach (string featName in featureNames)
                 if (!ext.SelectByID2(featName, "BODYFEATURE", 0, 0, 0, true, 4, null, 0))
                     throw SwOpError.Failed(
-                        $"No se pudo seleccionar la feature '{featName}' para el patrón {kind} (SelectByID2 BODYFEATURE).",
                         $"Could not select feature '{featName}' for the {kind} pattern via SelectByID2(BODYFEATURE).");
         }
 
@@ -4427,19 +4685,18 @@ namespace McpCad.Addin.Operations
             string parent = a.Value<string>("parent") ?? "";
             string description = a.Value<string>("description") ?? "";
             if (string.IsNullOrEmpty(name))
-                throw SwOpError.BadInput("El nombre de la configuración no puede estar vacío.", "Configuration name must not be empty.");
+                throw SwOpError.BadInput("Configuration name must not be empty.");
 
             IModelDoc2 model = ActiveDoc((int)swDocumentTypes_e.swDocPART, (int)swDocumentTypes_e.swDocASSEMBLY);
             IConfigurationManager cfgMgr = model.ConfigurationManager as IConfigurationManager;
             if (cfgMgr == null)
-                throw SwOpError.Failed("No se pudo acceder al ConfigurationManager del documento.", "Could not access the document's ConfigurationManager.");
+                throw SwOpError.Failed("Could not access the document's ConfigurationManager.");
             Configuration created = cfgMgr.AddConfiguration2(name, "", "", 0, parent, description, false);
             if (created == null)
             {
                 // Could already exist — treat that as success (idempotent), else fail.
                 if (ConfigurationNames(model).Contains(name)) return name;
                 throw SwOpError.Failed(
-                    $"No se pudo crear la configuración '{name}'; causa desconocida.",
                     $"Could not create configuration '{name}'; cause unknown.");
             }
             return name;
@@ -4455,12 +4712,11 @@ namespace McpCad.Addin.Operations
             IModelDoc2 model = ActiveDoc((int)swDocumentTypes_e.swDocPART, (int)swDocumentTypes_e.swDocASSEMBLY);
             string previous = ActiveConfigName(model);
             if (!ConfigurationNames(model).Contains(name))
-                throw SwOpError.BadInput($"La configuración '{name}' no existe.", $"Configuration '{name}' does not exist.");
+                throw SwOpError.BadInput($"Configuration '{name}' does not exist.");
             try { model.ShowConfiguration2(name); } catch { /* return value unreliable; verify by read-back */ }
             string actual = ActiveConfigName(model);
             if (actual != name)
                 throw SwOpError.Failed(
-                    $"La configuración '{name}' no quedó activa (sigue '{actual}').",
                     $"Configuration '{name}' did not become active (still '{actual}').");
             return previous;
         }
@@ -4473,24 +4729,21 @@ namespace McpCad.Addin.Operations
         {
             string name = a.Value<string>("name");
             if (string.IsNullOrEmpty(name))
-                throw SwOpError.BadInput("El nombre de la configuración no puede estar vacío.", "Configuration name must not be empty.");
+                throw SwOpError.BadInput("Configuration name must not be empty.");
             IModelDoc2 model = ActiveDoc((int)swDocumentTypes_e.swDocPART, (int)swDocumentTypes_e.swDocASSEMBLY);
             List<string> existing = ConfigurationNames(model);
             if (!existing.Contains(name))
                 throw SwOpError.BadInput(
-                    $"La configuración '{name}' no existe. Disponibles: [{string.Join(", ", existing)}].",
                     $"Configuration '{name}' does not exist. Available: [{string.Join(", ", existing)}].");
             if (name == ActiveConfigName(model))
                 throw SwOpError.Failed(
-                    $"No se puede borrar la configuración activa '{name}'. Activa otra primero (activate_configuration).",
                     $"Cannot delete the active configuration '{name}'. Activate a different one first via activate_configuration.");
             if (existing.Count <= 1)
-                throw SwOpError.Failed("No se puede borrar la única configuración del documento.", "Cannot delete the only configuration in the document.");
+                throw SwOpError.Failed("Cannot delete the only configuration in the document.");
             bool ok;
-            try { ok = model.DeleteConfiguration2(name); } catch (Exception e) { throw SwOpError.Failed($"DeleteConfiguration2 falló para '{name}': {e.Message}", $"DeleteConfiguration2 failed for '{name}': {e.Message}"); }
+            try { ok = model.DeleteConfiguration2(name); } catch (Exception e) { throw SwOpError.Failed($"DeleteConfiguration2 failed for '{name}': {e.Message}"); }
             if (ConfigurationNames(model).Contains(name))
                 throw SwOpError.Failed(
-                    $"La configuración '{name}' no se borró (DeleteConfiguration2 devolvió {ok} pero sigue presente).",
                     $"Configuration '{name}' was not deleted (DeleteConfiguration2 returned {ok} but it is still present).");
             return name;
         }
@@ -4498,39 +4751,36 @@ namespace McpCad.Addin.Operations
         /// <summary>Assign a material to the active part via IPartDoc.SetMaterialPropertyName2,
         /// then read back IPartDoc.MaterialIdName to confirm. Mirrors WinComSolidWorksClient.
         /// set_material. ConfigName="" = this config; Database="" = SW system DB. Locale
-        /// note: Spanish installs translate names (e.g. "Acero AISI 1045"), so a verbatim
-        /// English name can fail the read-back check.</summary>
+        /// note: installs in another language translate names, so a verbatim English name can fail the read-back
+        /// check.</summary>
         private object SetMaterial(JObject a)
         {
             string name = a.Value<string>("name");
             string dbPath = a.Value<string>("database_path");  // null when omitted
             if (string.IsNullOrWhiteSpace(name))
-                throw SwOpError.BadInput("name debe ser una cadena no vacía.", "name must be a non-empty string.");
+                throw SwOpError.BadInput("name must be a non-empty string.");
             if (dbPath != null)
             {
                 if (!System.IO.File.Exists(dbPath))
                     throw SwOpError.Failed(
-                        $"No se encontró el archivo de base de materiales: '{dbPath}'. Pasa una ruta absoluta a un .sldmat, u omite el argumento para usar la base del sistema.",
                         $"Material database file not found: '{dbPath}'. Pass an absolute path to a .sldmat file, or omit the argument to use SolidWorks' system materials database.");
                 if (!dbPath.ToLowerInvariant().EndsWith(".sldmat"))
                     throw SwOpError.Failed(
-                        $"La base de materiales debe ser un archivo .sldmat; se recibió '{dbPath}'.",
                         $"Material database must be a .sldmat file; got '{dbPath}'.");
             }
 
             IModelDoc2 model = ActivePart();
             IPartDoc part = model as IPartDoc;
             if (part == null)
-                throw SwOpError.Failed("El documento activo no es una pieza.", "The active document is not a part.");
+                throw SwOpError.Failed("The active document is not a part.");
             string resolvedDb = dbPath ?? "";
             string previous = ReadMaterialName(part);
             try { part.SetMaterialPropertyName2("", resolvedDb, name); }
-            catch (Exception e) { throw SwOpError.Failed($"SetMaterialPropertyName2 falló: {e.Message}", $"SetMaterialPropertyName2 failed: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"SetMaterialPropertyName2 failed: {e.Message}"); }
             string applied = ReadMaterialName(part);
             if (applied != name)
                 throw SwOpError.Failed(
-                    $"SolidWorks no aplicó el material '{name}' de la base '{resolvedDb}' — actualmente '{applied}'. Instalaciones traducidas pueden usar otro nombre (p.ej. 'Acero AISI 1045' en vez de 'AISI 1045 Steel').",
-                    $"SolidWorks did not apply material '{name}' from database '{resolvedDb}' — currently '{applied}'. Locale-translated installs may use a different name (e.g. 'Acero AISI 1045' instead of 'AISI 1045 Steel').");
+                    $"SolidWorks did not apply material '{name}' from database '{resolvedDb}' — currently '{applied}'. Locale-translated installs may use a different name: call list_materials for the exact one.");
             return new Dictionary<string, object>
             {
                 ["name"] = name,
@@ -4599,17 +4849,16 @@ namespace McpCad.Addin.Operations
             string units = a.Value<string>("units") ?? "mm";
             ValidateGlobalVariableName(name);
             if (Array.IndexOf(GlobalVarUnits, units) < 0)
-                throw SwOpError.BadInput($"units debe ser una de [{string.Join(", ", GlobalVarUnits)}]; se recibió '{units}'.", $"units must be one of [{string.Join(", ", GlobalVarUnits)}]; got '{units}'.");
+                throw SwOpError.BadInput($"units must be one of [{string.Join(", ", GlobalVarUnits)}]; got '{units}'.");
             string equation = FormatEquationString(name, value, units);
 
             IModelDoc2 model = ActiveDoc((int)swDocumentTypes_e.swDocPART, (int)swDocumentTypes_e.swDocASSEMBLY);
             IEquationMgr eqMgr = GetEquationManager(model);
             int newIndex;
             try { newIndex = eqMgr.Add2(-1, equation, true); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo agregar la variable global '{name}' (ecuación {equation}): {e.Message}", $"Could not add global variable '{name}' (equation {equation}): {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not add global variable '{name}' (equation {equation}): {e.Message}"); }
             if (newIndex < 0)
                 throw SwOpError.Failed(
-                    $"IEquationMgr.Add2 devolvió {newIndex} para {equation}. Verifica que el nombre no exista ya y que la ecuación esté bien formada.",
                     $"IEquationMgr.Add2 returned {newIndex} for {equation}. Check that the name is not already used and the equation is well-formed.");
             try { model.EditRebuild3(); } catch { }
 
@@ -4631,21 +4880,19 @@ namespace McpCad.Addin.Operations
             IEquationMgr eqMgr = GetEquationManager(model);
             if (!FindGlobalVariable(eqMgr, name, out int index, out string priorUnits))
                 throw SwOpError.BadInput(
-                    $"La variable global '{name}' no existe. Llama add_global_variable primero.",
                     $"Global variable '{name}' not found. Call add_global_variable first.");
             string effectiveUnits = units ?? (priorUnits ?? "mm");
             if (Array.IndexOf(GlobalVarUnits, effectiveUnits) < 0)
-                throw SwOpError.BadInput($"units debe ser una de [{string.Join(", ", GlobalVarUnits)}]; se recibió '{effectiveUnits}'.", $"units must be one of [{string.Join(", ", GlobalVarUnits)}]; got '{effectiveUnits}'.");
+                throw SwOpError.BadInput($"units must be one of [{string.Join(", ", GlobalVarUnits)}]; got '{effectiveUnits}'.");
             string newEquation = FormatEquationString(name, newValue, effectiveUnits);
 
             try { eqMgr.Delete(index); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo eliminar la ecuación previa para '{name}': {e.Message}", $"Could not delete previous equation for '{name}': {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not delete previous equation for '{name}': {e.Message}"); }
             int newIndex;
             try { newIndex = eqMgr.Add2(index, newEquation, true); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo reinsertar la variable global '{name}' con ecuación {newEquation}: {e.Message}", $"Could not re-insert global variable '{name}' with equation {newEquation}: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not re-insert global variable '{name}' with equation {newEquation}: {e.Message}"); }
             if (newIndex < 0)
                 throw SwOpError.Failed(
-                    $"IEquationMgr.Add2 devolvió {newIndex} para la ecuación actualizada {newEquation}.",
                     $"IEquationMgr.Add2 returned {newIndex} for {newEquation}.");
             try { model.EditRebuild3(); } catch { }
 
@@ -4669,18 +4916,17 @@ namespace McpCad.Addin.Operations
         private static void ValidateGlobalVariableName(string name)
         {
             if (string.IsNullOrEmpty(name))
-                throw SwOpError.BadInput("El nombre de la variable global debe ser una cadena no vacía.", "Global variable name must be a non-empty string.");
+                throw SwOpError.BadInput("Global variable name must be a non-empty string.");
             foreach (char c in name)
                 if ("\"'=,@".IndexOf(c) >= 0)
                     throw SwOpError.BadInput(
-                        $"El nombre de variable global '{name}' contiene caracteres prohibidos; SW no permite comillas, =, coma ni @.",
                         $"Global variable name '{name}' contains forbidden characters; SW equation names cannot include quotes, =, comma, or @.");
         }
 
         /// <summary>Format the SW equation string for one global variable (mirrors
         /// _format_equation_string): integer values lose the trailing .0, and the value
         /// is always written with an INVARIANT '.' decimal (SW's parser rejects the
-        /// es-MX comma). "raw" omits the unit suffix.</summary>
+        /// comma decimal of an OS locale such as es-MX). "raw" omits the unit suffix.</summary>
         private static string FormatEquationString(string name, double value, string units)
         {
             string vStr;
@@ -4696,9 +4942,9 @@ namespace McpCad.Addin.Operations
         {
             IEquationMgr eqMgr;
             try { eqMgr = model.GetEquationMgr(); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo obtener IEquationMgr del documento activo: {e.Message}", $"Could not access IEquationMgr on the active document: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not access IEquationMgr on the active document: {e.Message}"); }
             if (eqMgr == null)
-                throw SwOpError.Failed("model.GetEquationMgr devolvió None.", "model.GetEquationMgr returned null.");
+                throw SwOpError.Failed("model.GetEquationMgr returned null.");
             return eqMgr;
         }
 
@@ -4761,12 +5007,12 @@ namespace McpCad.Addin.Operations
             double zMm = a.Value<double?>("z_mm") ?? 0.0;
             string configName = a.Value<string>("config_name") ?? "";
             if (string.IsNullOrEmpty(filePath))
-                throw SwOpError.BadInput("file_path no puede estar vacío.", "file_path must not be empty.");
+                throw SwOpError.BadInput("file_path must not be empty.");
 
             IModelDoc2 model = ActiveDoc((int)swDocumentTypes_e.swDocASSEMBLY);
             IAssemblyDoc asm = model as IAssemblyDoc;
             if (asm == null)
-                throw SwOpError.Failed("El documento activo no es un ensamble.", "The active document is not an assembly.");
+                throw SwOpError.Failed("The active document is not an assembly.");
             try { model.ClearSelection2(true); } catch { }
             double xM = xMm * MetersPerMm, yM = yMm * MetersPerMm, zM = zMm * MetersPerMm;
 
@@ -4780,7 +5026,6 @@ namespace McpCad.Addin.Operations
             }
             if (comp == null)
                 throw SwOpError.Failed(
-                    $"No se pudo insertar el componente '{filePath}' — el archivo puede no existir o el documento activo no es un ensamble.",
                     $"Could not insert component '{filePath}' — the file may be missing or the active document is not an assembly.");
 
             string name;
@@ -4801,7 +5046,23 @@ namespace McpCad.Addin.Operations
             }
             catch { }
 
-            return new Dictionary<string, object> { ["name"] = name, ["path"] = filePath, ["suppressed"] = false };
+            return new Dictionary<string, object>
+            {
+                ["name"] = name,
+                ["path"] = filePath,
+                ["suppressed"] = false,
+                // SW auto-fixes the first inserted component; the Python side's
+                // verify_assembly_report floating gate keys on this.
+                ["fixed"] = IsFixedSafe(comp),
+            };
+        }
+
+        /// <summary>IComponent2.IsFixed with a guarded read — false when the
+        /// handle is null/unreadable. Mirrors the Python _component_is_fixed.</summary>
+        private static bool IsFixedSafe(IComponent2 comp)
+        {
+            try { return comp != null && comp.IsFixed(); }
+            catch { return false; }
         }
 
         /// <summary>Set a component's pose (assembly-frame origin in mm + optional 3x3
@@ -4813,32 +5074,28 @@ namespace McpCad.Addin.Operations
         {
             string name = a.Value<string>("component_name");
             if (string.IsNullOrEmpty(name))
-                throw SwOpError.BadInput("component_name no puede estar vacío.", "component_name must not be empty.");
+                throw SwOpError.BadInput("component_name must not be empty.");
             JArray origin = a["origin_mm"] as JArray;
             if (origin == null || origin.Count != 3)
-                throw SwOpError.BadInput("origin_mm debe ser [x, y, z] en mm.", "origin_mm must be [x, y, z] in mm.");
+                throw SwOpError.BadInput("origin_mm must be [x, y, z] in mm.");
             JArray rot = a["rotation_rows"] as JArray;  // optional; 9 row-major entries
             if (rot != null && rot.Count != 9)
                 throw SwOpError.BadInput(
-                    "rotation_rows debe tener 9 valores (filas de la matriz 3x3) o ser null.",
                     "rotation_rows must have 9 values (3x3 matrix rows) or be null.");
 
             IModelDoc2 model = ActiveDoc((int)swDocumentTypes_e.swDocASSEMBLY);
             IComponent2 comp = FindComponent(model, name);
             if (comp == null)
                 throw SwOpError.Failed(
-                    $"Componente '{name}' no encontrado en el ensamble activo.",
                     $"Component '{name}' not found in the active assembly.");
 
             MathTransform xf = comp.Transform2;
             if (xf == null)
                 throw SwOpError.Failed(
-                    $"No se pudo leer Transform2 de '{name}'.",
                     $"Could not read Transform2 of '{name}'.");
             double[] data = xf.ArrayData as double[];
             if (data == null || data.Length < 16)
                 throw SwOpError.Failed(
-                    $"Transform2.ArrayData ilegible para '{name}'.",
                     $"Unreadable Transform2.ArrayData for '{name}'.");
 
             if (rot != null)
@@ -4920,6 +5177,7 @@ namespace McpCad.Addin.Operations
                     ["path"] = path,
                     ["suppressed"] = stateInt == 0,
                     ["state"] = state,
+                    ["fixed"] = IsFixedSafe(comp),
                     ["origin_mm"] = originMm,
                     ["rotation_rows"] = rotationRows,
                 });
@@ -4968,7 +5226,7 @@ namespace McpCad.Addin.Operations
                                 IComponent2 comp = ent == null ? null : ent.ReferenceComponent as IComponent2;
                                 // ReferenceComponent is null for assembly-level
                                 // references (top-level planes/axes/origin).
-                                string cn = comp == null ? "(ensamble)" : comp.Name2;
+                                string cn = comp == null ? "(assembly)" : comp.Name2;
                                 if (cn != null && !names.Contains(cn)) names.Add(cn);
                             }
                             catch { }
@@ -5068,23 +5326,22 @@ namespace McpCad.Addin.Operations
                                    string align, double? distanceMm, double? angleRad)
         {
             if (align != "ALIGNED" && align != "ANTIALIGNED")
-                throw SwOpError.BadInput($"align debe ser 'ALIGNED' o 'ANTIALIGNED'; se recibió '{align}'.", $"align must be 'ALIGNED' or 'ANTIALIGNED'; got '{align}'.");
+                throw SwOpError.BadInput($"align must be 'ALIGNED' or 'ANTIALIGNED'; got '{align}'.");
             if (string.IsNullOrEmpty(entity1) || string.IsNullOrEmpty(entity2))
-                throw SwOpError.BadInput("entity1_id y entity2_id deben ser cadenas no vacías.", "entity1_id and entity2_id must be non-empty strings.");
+                throw SwOpError.BadInput("entity1_id and entity2_id must be non-empty strings.");
             int alignInt = align == "ALIGNED" ? SwMateAlignAligned : SwMateAlignAntialigned;
 
             IModelDoc2 model = ActiveDoc((int)swDocumentTypes_e.swDocASSEMBLY);
             IAssemblyDoc asm = model as IAssemblyDoc;
             if (asm == null)
-                throw SwOpError.Failed("El documento activo no es un ensamble.", "The active document is not an assembly.");
+                throw SwOpError.Failed("The active document is not an assembly.");
             ModelDocExtension ext = model.Extension;
             try { model.ClearSelection2(true); } catch { }
-            bool ok1 = ext.SelectByID2(entity1, EntityTypeHint(entity1), 0, 0, 0, false, 1, null, 0);
-            bool ok2 = ext.SelectByID2(entity2, EntityTypeHint(entity2), 0, 0, 0, true, 1, null, 0);
+            bool ok1 = SelectEntity(ext, entity1, false);
+            bool ok2 = SelectEntity(ext, entity2, true);
             if (!ok1 || !ok2)
                 throw SwOpError.Failed(
-                    $"SelectByID2 falló para '{entity1}' o '{entity2}'. Los nombres son sensibles al idioma; usa p.ej. 'Alzado@Pieza-N@Ensamblaje' para el plano frontal en SW en español.",
-                    $"SelectByID2 failed for '{entity1}' or '{entity2}'. Names are locale-sensitive; e.g. 'Alzado@Part-N@Assembly' for the Front plane in Spanish-locale SW.");
+                    $"SelectByID2 failed for '{entity1}' or '{entity2}'. Names follow the SolidWorks UI language: copy them from get_active_assembly_info, e.g. 'Front Plane@Part-1@Assembly'.");
 
             double distM = distanceMm.HasValue ? distanceMm.Value * MetersPerMm : 0.0;
             double angleR = angleRad ?? 0.0;
@@ -5095,10 +5352,9 @@ namespace McpCad.Addin.Operations
                 mateObj = asm.AddMate3(mateTypeInt, alignInt, false, distM, distM, distM, 1.0, 1.0,
                                        angleR, angleR, angleR, false, out errStatus);
             }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo crear el mate {label}: {e.Message}", $"Could not create the {label} mate: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not create the {label} mate: {e.Message}"); }
             if (mateObj == null)
                 throw SwOpError.Failed(
-                    $"No se pudo crear el mate (errorStatus={errStatus}). Las dos entidades ('{entity1}', '{entity2}') pueden no ser geométricamente válidas para un mate {label}.",
                     $"Could not create mate (errorStatus={errStatus}). The two selected entities ('{entity1}', '{entity2}') may not be geometrically valid for a {label} mate.");
 
             // AddMate3's IMate2.Name is unreliable here; the new mate is the last Mate feature.
@@ -5119,19 +5375,28 @@ namespace McpCad.Addin.Operations
             };
         }
 
+        /// <summary>Select a mate entity by name: the type its name suggests first, then
+        /// the others, as the name may be in any language. Mirrors _select_entity.</summary>
+        private static bool SelectEntity(ModelDocExtension ext, string name, bool append)
+        {
+            string hint = EntityTypeHint(name);
+            if (ext.SelectByID2(name, hint, 0, 0, 0, append, 1, null, 0)) return true;
+            foreach (string type in new[] { "FACE", "EDGE", "PLANE", "AXIS", "VERTEX" })
+                if (type != hint && ext.SelectByID2(name, type, 0, 0, 0, append, 1, null, 0)) return true;
+            return false;
+        }
+
         /// <summary>Infer the SelectByID2 Type string from an entity name's head token
-        /// (mirrors _entity_type_hint): FACE/EDGE/VERTEX/PLANE/AXIS, default FACE.
-        /// Recognizes Spanish + English default-plane names.</summary>
+        /// (mirrors _entity_type_hint): FACE/EDGE/VERTEX/PLANE/AXIS, default FACE.</summary>
         private static string EntityTypeHint(string entityName)
         {
             string head = (entityName ?? "").Split('@')[0].ToLowerInvariant();
-            if (head.StartsWith("face") || head.StartsWith("cara")) return "FACE";
-            if (head.StartsWith("edge") || head.StartsWith("arista")) return "EDGE";
-            if (head.StartsWith("vertex") || head.StartsWith("vertice") || head.StartsWith("vértice")) return "VERTEX";
-            if (head.StartsWith("plane") || head.StartsWith("plano")
-                || head == "alzado" || head == "planta" || head == "vista lateral"
+            if (head.StartsWith("face")) return "FACE";
+            if (head.StartsWith("edge")) return "EDGE";
+            if (head.StartsWith("vertex")) return "VERTEX";
+            if (head.StartsWith("plane")
                 || head == "front plane" || head == "top plane" || head == "right plane") return "PLANE";
-            if (head.StartsWith("axis") || head.StartsWith("eje")) return "AXIS";
+            if (head.StartsWith("axis")) return "AXIS";
             return "FACE";
         }
 
@@ -5179,23 +5444,23 @@ namespace McpCad.Addin.Operations
                                        double distanceMm, string align)
         {
             if (!FacePosition(face1Pos, out _, out _) || !FacePosition(face2Pos, out _, out _))
-                throw SwOpError.BadInput("face_position debe ser uno de [top, bottom, left, right, front, back].", "face_position must be one of [top, bottom, left, right, front, back].");
+                throw SwOpError.BadInput("face_position must be one of [top, bottom, left, right, front, back].");
             if (mateType != "coincident" && mateType != "distance")
-                throw SwOpError.BadInput($"mate_type debe ser 'coincident' o 'distance'; se recibió '{mateType}'.", $"mate_type must be 'coincident' or 'distance'; got '{mateType}'.");
+                throw SwOpError.BadInput($"mate_type must be 'coincident' or 'distance'; got '{mateType}'.");
             if (align != "ALIGNED" && align != "ANTIALIGNED")
-                throw SwOpError.BadInput($"align debe ser 'ALIGNED' o 'ANTIALIGNED'; se recibió '{align}'.", $"align must be 'ALIGNED' or 'ANTIALIGNED'; got '{align}'.");
+                throw SwOpError.BadInput($"align must be 'ALIGNED' or 'ANTIALIGNED'; got '{align}'.");
 
             IComponent2 c1 = FindComponent(model, comp1Name);
-            if (c1 == null) throw SwOpError.BadInput($"Componente '{comp1Name}' no encontrado.", $"Component '{comp1Name}' not found.");
+            if (c1 == null) throw SwOpError.BadInput($"Component '{comp1Name}' not found.");
             IComponent2 c2 = FindComponent(model, comp2Name);
-            if (c2 == null) throw SwOpError.BadInput($"Componente '{comp2Name}' no encontrado.", $"Component '{comp2Name}' not found.");
+            if (c2 == null) throw SwOpError.BadInput($"Component '{comp2Name}' not found.");
 
             IFace2 f1 = FaceAtPosition(c1, face1Pos);
             IFace2 f2 = FaceAtPosition(c2, face2Pos);
             if (f1 == null)
-                throw SwOpError.Failed($"No se encontró la cara '{face1Pos}' en '{comp1Name}'. La geometría puede no estar alineada a ejes o no tener 6 caras tipo caja.", $"Could not find the '{face1Pos}' face on '{comp1Name}'. Geometry may not be axis-aligned or have 6 box-style faces.");
+                throw SwOpError.Failed($"Could not find the '{face1Pos}' face on '{comp1Name}'. Geometry may not be axis-aligned or have 6 box-style faces.");
             if (f2 == null)
-                throw SwOpError.Failed($"No se encontró la cara '{face2Pos}' en '{comp2Name}'.", $"Could not find the '{face2Pos}' face on '{comp2Name}'.");
+                throw SwOpError.Failed($"Could not find the '{face2Pos}' face on '{comp2Name}'.");
 
             IAssemblyDoc asm = model as IAssemblyDoc;
             try { model.ClearSelection2(true); } catch { }
@@ -5203,7 +5468,7 @@ namespace McpCad.Addin.Operations
             bool ok1 = e1 != null && e1.Select4(false, null);
             bool ok2 = e2 != null && e2.Select4(true, null);
             if (!ok1 || !ok2)
-                throw SwOpError.Failed($"Falló la selección de caras para {comp1Name}/{face1Pos} o {comp2Name}/{face2Pos}.", $"Face selection failed for {comp1Name}/{face1Pos} or {comp2Name}/{face2Pos}.");
+                throw SwOpError.Failed($"Face selection failed for {comp1Name}/{face1Pos} or {comp2Name}/{face2Pos}.");
 
             int mateTypeInt = mateType == "coincident" ? SwMateCoincident : SwMateDistance;
             int alignInt = align == "ALIGNED" ? SwMateAlignAligned : SwMateAlignAntialigned;
@@ -5211,10 +5476,9 @@ namespace McpCad.Addin.Operations
             Mate2 mateObj;
             int errStatus = 0;
             try { mateObj = asm.AddMate3(mateTypeInt, alignInt, false, distM, distM, distM, 1.0, 1.0, 0.0, 0.0, 0.0, false, out errStatus); }
-            catch (Exception ex) { throw SwOpError.Failed($"No se pudo crear el mate: {ex.Message}", $"Could not create the mate: {ex.Message}"); }
+            catch (Exception ex) { throw SwOpError.Failed($"Could not create the mate: {ex.Message}"); }
             if (mateObj == null)
                 throw SwOpError.Failed(
-                    $"No se pudo crear el mate (errorStatus={errStatus}). El par de caras {face1Pos}-{face2Pos} puede no ser geométricamente válido para este tipo de mate.",
                     $"Could not create mate (errorStatus={errStatus}). The {face1Pos}-{face2Pos} face pair may not be geometrically valid for this mate type.");
 
             string mateName = mateType;
@@ -5256,10 +5520,9 @@ namespace McpCad.Addin.Operations
             string c2 = a.Value<string>("component2_name");
             string f2 = a.Value<string>("face2_position");
             if (!FacePosition(f1, out string axis1, out _) || !FacePosition(f2, out _, out _))
-                throw SwOpError.BadInput("face_position debe ser uno de [top, bottom, left, right, front, back].", "face_position must be one of [top, bottom, left, right, front, back].");
+                throw SwOpError.BadInput("face_position must be one of [top, bottom, left, right, front, back].");
             if (OppositeFaceOf(f1) != f2)
                 throw SwOpError.BadInput(
-                    $"Para apilar, las caras deben ser extremos opuestos del mismo eje (p.ej. 'top'+'bottom'). Se recibió {f1}+{f2}.",
                     $"For stacking, faces must be opposite ends of the same axis (e.g. 'top'+'bottom'). Got {f1}+{f2}.");
 
             IModelDoc2 model = ActiveDoc((int)swDocumentTypes_e.swDocASSEMBLY);
@@ -5360,15 +5623,15 @@ namespace McpCad.Addin.Operations
         private static string ResolveComponentState(bool? suppressed, string state)
         {
             if (state != null && suppressed != null)
-                throw SwOpError.BadInput($"Pasa `state` o `suppressed`, no ambos. state={state}, suppressed={suppressed}.", $"Pass either `state` or `suppressed`, not both. state={state}, suppressed={suppressed}.");
+                throw SwOpError.BadInput($"Pass either `state` or `suppressed`, not both. state={state}, suppressed={suppressed}.");
             if (state != null)
             {
                 if (Array.IndexOf(ValidComponentStates, state) < 0)
-                    throw SwOpError.BadInput($"state debe ser uno de [{string.Join(", ", ValidComponentStates)}]; se recibió '{state}'.", $"state must be one of [{string.Join(", ", ValidComponentStates)}]; got '{state}'.");
+                    throw SwOpError.BadInput($"state must be one of [{string.Join(", ", ValidComponentStates)}]; got '{state}'.");
                 return state;
             }
             if (suppressed == null)
-                throw SwOpError.BadInput("Debes especificar `state` o `suppressed`.", "Must specify either `state` or `suppressed`.");
+                throw SwOpError.BadInput("Must specify either `state` or `suppressed`.");
             return suppressed.Value ? "suppressed" : "resolved";
         }
 
@@ -5413,9 +5676,9 @@ namespace McpCad.Addin.Operations
             List<string> configNames = StringList(a["config_names"]);
 
             if (componentNames == null || componentNames.Count == 0)
-                throw SwOpError.BadInput("component_names no puede estar vacío.", "component_names must not be empty.");
+                throw SwOpError.BadInput("component_names must not be empty.");
             if (Array.IndexOf(ValidComponentStates, state) < 0)
-                throw SwOpError.BadInput($"state debe ser uno de [{string.Join(", ", ValidComponentStates)}]; se recibió '{state}'.", $"state must be one of [{string.Join(", ", ValidComponentStates)}]; got '{state}'.");
+                throw SwOpError.BadInput($"state must be one of [{string.Join(", ", ValidComponentStates)}]; got '{state}'.");
             ValidateConfigScope(configScope, configNames);
 
             IModelDoc2 model = ActiveDoc((int)swDocumentTypes_e.swDocASSEMBLY);
@@ -5426,7 +5689,7 @@ namespace McpCad.Addin.Operations
             var missing = new List<string>();
             foreach (string nm in componentNames) if (!existing.Contains(nm)) missing.Add(nm);
             if (missing.Count > 0)
-                throw SwOpError.BadInput($"Componentes no encontrados en el ensamble activo: [{string.Join(", ", missing)}].", $"Components not found in the active assembly: [{string.Join(", ", missing)}].");
+                throw SwOpError.BadInput($"Components not found in the active assembly: [{string.Join(", ", missing)}].");
 
             ApplyComponentSuppression(model, componentNames, ComponentStateToInt(state),
                                       configScope, configNames, raiseIfMissing: false);
@@ -5442,9 +5705,9 @@ namespace McpCad.Addin.Operations
         private static void ValidateConfigScope(string configScope, List<string> configNames)
         {
             if (configScope != "this" && configScope != "all" && configScope != "specific")
-                throw SwOpError.BadInput($"config_scope debe ser 'this', 'all' o 'specific'; se recibió '{configScope}'.", $"config_scope must be 'this', 'all', or 'specific'; got '{configScope}'.");
+                throw SwOpError.BadInput($"config_scope must be 'this', 'all', or 'specific'; got '{configScope}'.");
             if (configScope == "specific" && (configNames == null || configNames.Count == 0))
-                throw SwOpError.BadInput("config_scope='specific' requiere una lista config_names no vacía.", "config_scope='specific' requires a non-empty config_names list.");
+                throw SwOpError.BadInput("config_scope='specific' requires a non-empty config_names list.");
         }
 
         /// <summary>Apply a component-suppression state across the resolved configs.
@@ -5463,7 +5726,7 @@ namespace McpCad.Addin.Operations
                 var unknown = new List<string>();
                 foreach (string n in configNames) if (!available.Contains(n)) unknown.Add(n);
                 if (unknown.Count > 0)
-                    throw SwOpError.BadInput($"Configuración(es) desconocida(s): [{string.Join(", ", unknown)}]. Disponibles: [{string.Join(", ", available)}].", $"Unknown configuration(s): [{string.Join(", ", unknown)}]. Available: [{string.Join(", ", available)}].");
+                    throw SwOpError.BadInput($"Unknown configuration(s): [{string.Join(", ", unknown)}]. Available: [{string.Join(", ", available)}].");
                 configsToSet = configNames;
             }
 
@@ -5483,11 +5746,11 @@ namespace McpCad.Addin.Operations
                         if (comp == null)
                         {
                             if (raiseIfMissing)
-                                throw SwOpError.BadInput($"Componente '{name}' no encontrado en la configuración '{cfg}'.", $"Component '{name}' not found in configuration '{cfg}'.");
+                                throw SwOpError.BadInput($"Component '{name}' not found in configuration '{cfg}'.");
                             continue;
                         }
                         try { comp.SetSuppression(stateInt); }
-                        catch (Exception e) { throw SwOpError.Failed($"No se pudo cambiar la supresión del componente '{name}' en la configuración '{cfg}': {e.Message}", $"Could not change component suppression for '{name}' in configuration '{cfg}': {e.Message}"); }
+                        catch (Exception e) { throw SwOpError.Failed($"Could not change component suppression for '{name}' in configuration '{cfg}': {e.Message}"); }
                     }
                 }
             }
@@ -5510,6 +5773,9 @@ namespace McpCad.Addin.Operations
                 ["path"] = path,
                 ["suppressed"] = state == "suppressed",
                 ["state"] = state,
+                // Same guarded read insert_component emits; the Python adapter
+                // was defaulting fixed=False on suppression responses.
+                ["fixed"] = IsFixedSafe(comp),
             };
         }
 
@@ -5546,11 +5812,11 @@ namespace McpCad.Addin.Operations
                 }
             }
             if (target == null)
-                throw SwOpError.BadInput($"Mate '{mateName}' no encontrado en el ensamble activo.", $"Mate '{mateName}' not found in the active assembly.");
+                throw SwOpError.BadInput($"Mate '{mateName}' not found in the active assembly.");
 
             int action = suppressed ? 0 : 1;  // swFeatureSuppressionAction_e: 0 suppress, 1 unsuppress
             try { target.SetSuppression(action); }
-            catch (Exception e) { throw SwOpError.Failed($"No se pudo cambiar la supresión del mate '{mateName}': {e.Message}", $"Could not change the mate's suppression: {e.Message}"); }
+            catch (Exception e) { throw SwOpError.Failed($"Could not change the suppression of mate '{mateName}': {e.Message}"); }
 
             bool actual;
             try { actual = target.IsSuppressed(); } catch { actual = suppressed; }
@@ -5588,7 +5854,7 @@ namespace McpCad.Addin.Operations
                 dim = model.Parameter($"{dimensionName}@{featureName}@{title}") as IDimension;
             }
             if (dim == null)
-                throw SwOpError.BadInput($"No se encontró la dimensión '{dimensionName}' en la feature '{featureName}'.", $"Dimension '{dimensionName}' not found in feature '{featureName}'.");
+                throw SwOpError.BadInput($"Dimension '{dimensionName}' not found in feature '{featureName}'.");
 
             // Angle dims (revolve sweep, draft, chamfer angle, angle mates) are
             // stored in radians, not meters — mirror WinComSolidWorksClient's
@@ -5606,10 +5872,9 @@ namespace McpCad.Addin.Operations
             int result = dim.SetSystemValue3(valueNative, 1 /*swInConfigurationOpts_e.swThisConfiguration*/, null);
             if (result != 0)
                 throw SwOpError.Failed(
-                    $"No se pudo modificar la dimensión '{pathShort}' (código={result}). Puede ser de solo lectura o estar controlada por una ecuación.",
                     $"Could not modify the dimension '{pathShort}' (code={result}). It may be read-only or driven by an equation.");
             if (!model.EditRebuild3())
-                throw SwOpError.Failed($"El rebuild falló tras modificar '{pathShort}'.", $"Rebuild failed after modifying '{pathShort}'.");
+                throw SwOpError.Failed($"Rebuild failed after modifying '{pathShort}'.");
 
             foreach (IFeature f in IterFeatures(model))
             {
@@ -5620,19 +5885,18 @@ namespace McpCad.Addin.Operations
                     if (fd != null) return fd;
                 }
             }
-            throw SwOpError.Failed($"La feature '{featureName}' desapareció tras el rebuild.", $"Feature '{featureName}' disappeared after the rebuild.");
+            throw SwOpError.Failed($"Feature '{featureName}' disappeared after the rebuild.");
         }
 
         // ---- Wave C helpers --------------------------------------------------
 
         private static double MFromMm(double mm) => mm * MetersPerMm;
 
-        /// <summary>Bilingual "could not create &lt;X&gt;; confirm a sketch is active"
-        /// error shared by the sketch primitives.</summary>
-        private static SwOpError SketchPrimitiveError(string es, string en, string detail) =>
+        /// <summary>"Could not create &lt;X&gt;; confirm a sketch is active" error
+        /// shared by the sketch primitives.</summary>
+        private static SwOpError SketchPrimitiveError(string what, string detail) =>
             SwOpError.Failed(
-                $"No se pudo crear {es}: {detail}. Confirma que haya un croquis activo (llama create_sketch primero).",
-                $"Could not create {en}: {detail}. Confirm a sketch is active (call create_sketch first).");
+                $"Could not create {what}: {detail}. Confirm a sketch is active (call create_sketch first).");
 
         private static double Snap(double v) => Math.Abs(v) < 1e-9 ? 0.0 : v;
 
@@ -5661,6 +5925,35 @@ namespace McpCad.Addin.Operations
             catch { return -1; }
         }
 
+        /// <summary>Draw one sketch primitive and verify it landed. With sketch
+        /// inference on, SolidWorks can silently drop a small entity near the sketch
+        /// origin (reproduced live: a leftover sketch holding far geometry on the same
+        /// face). Exact mode (AddToDB) skips inference, so if the first draw adds no
+        /// segment, retry ONCE in exact mode and restore the previous mode. Returns
+        /// true when the exact-mode retry was needed.</summary>
+        private bool DrawSketchPrimitive(IModelDoc2 model, string opName, string what, Action draw)
+        {
+            ISketchManager sm = model.SketchManager;
+            int before = ActiveSketchSegmentCount(model);
+            try { draw(); }
+            catch (Exception e) { throw SketchPrimitiveError(what, e.Message); }
+            bool retried = false;
+            if (before >= 0 && ActiveSketchSegmentCount(model) <= before)
+            {
+                bool prev = true;
+                try { prev = sm.AddToDB; } catch { }
+                if (!prev)
+                {
+                    retried = true;
+                    try { sm.AddToDB = true; draw(); }
+                    catch { }
+                    finally { try { sm.AddToDB = prev; } catch { } }
+                }
+            }
+            VerifySketchGrew(model, before, opName);
+            return retried;
+        }
+
         /// <summary>Raise if a sketch primitive didn't actually add geometry (silent
         /// no-op when the sketch plane is interior to a solid, or no active sketch).
         /// Mirrors WinCom._verify_sketch_grew.</summary>
@@ -5668,21 +5961,19 @@ namespace McpCad.Addin.Operations
         {
             if (before < 0)
                 throw SwOpError.Failed(
-                    $"{opName} llamado sin un croquis activo. Llama create_sketch o create_sketch_on_face primero.",
                     $"{opName} called without an active sketch. Call create_sketch or create_sketch_on_face first.");
             int after = ActiveSketchSegmentCount(model);
             if (after <= before)
                 throw SwOpError.Failed(
-                    $"{opName} no produjo geometría en el croquis (segmentos antes={before}, después={after}). " +
-                    "Causa probable: el plano del croquis coincide con (o está interior a) un cuerpo sólido existente.",
-                    $"{opName} silently produced no sketch geometry — the sketch plane is likely coincident with or interior to a solid body.");
+                    $"{opName} silently produced no sketch geometry (segments before={before}, after={after}) — " +
+                    "the sketch plane is likely coincident with or interior to a solid body.");
         }
 
         /// <summary>Name of the most-recent ProfileFeature (the active/just-created
         /// sketch). ISketch has no Name member, so we read it from the feature tree.</summary>
         private string LastSketchName(IModelDoc2 model)
         {
-            string name = "Croquis?";
+            string name = "Sketch?";
             foreach (IFeature f in IterFeatures(model))
             {
                 try { if (f.GetTypeName2() == "ProfileFeature") name = f.Name; }
@@ -5691,37 +5982,42 @@ namespace McpCad.Addin.Operations
             return name;
         }
 
-        private static readonly Dictionary<string, string> ReferencePlanesEs = new Dictionary<string, string>
-        {
-            ["front"] = "Alzado",
-            ["top"] = "Planta",
-            ["right"] = "Vista lateral",
-        };
+        // The 3 default planes, in their order in every feature tree. A document names
+        // them in the language it was made in, so they are found by their place.
+        private static readonly string[] DefaultPlanes = { "front", "top", "right" };
 
-        // Cross-locale synonyms per canonical plane key (plane names live in the
-        // DOCUMENT, so a Spanish install routinely opens parts with English names).
-        private static readonly Dictionary<string, string[]> PlaneSynonyms = new Dictionary<string, string[]>
+        /// <summary>Names to try for a plane, best first: a default plane's own name by
+        /// its place in the tree, its English names, then the name as given. Mirrors
+        /// _plane_candidates.</summary>
+        private static List<string> PlaneCandidates(IModelDoc2 model, string name)
         {
-            ["front"] = new[] { "Alzado", "Front Plane", "Front" },
-            ["top"] = new[] { "Planta", "Top Plane", "Top" },
-            ["right"] = new[] { "Vista lateral", "Right Plane", "Right" },
-        };
-
-        /// <summary>Select a reference plane trying, in order: the canonical-key
-        /// synonyms (when `name` is front/top/right or a known locale name), then the
-        /// raw name as given (covers user-named planes like "Plano1" and per-document
-        /// stored names). Returns the name that selected, or null.</summary>
-        private string SelectPlaneByAnyName(IModelDoc2 model, string name)
-        {
-            ModelDocExtension ext = model.Extension;
             var candidates = new List<string>();
             string key = (name ?? "").Trim().ToLowerInvariant();
-            if (key == "alzado" || key == "front plane") key = "front";
-            else if (key == "planta" || key == "top plane") key = "top";
-            else if (key == "vista lateral" || key == "right plane") key = "right";
-            if (PlaneSynonyms.TryGetValue(key, out string[] syn)) candidates.AddRange(syn);
+            if (key.EndsWith(" plane")) key = key.Substring(0, key.Length - 6);
+            int place = Array.IndexOf(DefaultPlanes, key);
+            if (place >= 0)
+            {
+                var planes = new List<string>();
+                foreach (IFeature f in IterFeatures(model))
+                {
+                    try { if (f.GetTypeName2() == "RefPlane") planes.Add(f.Name); } catch { }
+                    if (planes.Count == DefaultPlanes.Length) break;
+                }
+                if (planes.Count == DefaultPlanes.Length) candidates.Add(planes[place]);
+                string english = char.ToUpperInvariant(key[0]) + key.Substring(1);
+                candidates.Add(english + " Plane");
+                candidates.Add(english);
+            }
             if (!string.IsNullOrWhiteSpace(name) && !candidates.Contains(name)) candidates.Add(name);
-            foreach (string nm in candidates)
+            return candidates;
+        }
+
+        /// <summary>Select a reference plane by any of its names (see PlaneCandidates).
+        /// Returns the name that selected, or null.</summary>
+        private static string SelectPlaneByAnyName(IModelDoc2 model, string name)
+        {
+            ModelDocExtension ext = model.Extension;
+            foreach (string nm in PlaneCandidates(model, name))
             {
                 try { model.ClearSelection2(true); } catch { }
                 if (ext.SelectByID2(nm, "PLANE", 0, 0, 0, false, 0, null, 0)) return nm;
@@ -5743,11 +6039,11 @@ namespace McpCad.Addin.Operations
             ["Cut-Extrude"] = "cut_extrude",
             ["Chamfer"] = "chamfer",
             ["Revolution"] = "boss_revolve",
-            ["CutRevolve"] = "cut_revolve",
+            ["RevCut"] = "cut_revolve", ["CutRevolve"] = "cut_revolve",
             ["Shell"] = "shell",
             ["HoleWzd"] = "hole_wizard",
             ["Sweep"] = "boss_sweep",
-            ["CutSweep"] = "cut_sweep",
+            ["SweepCut"] = "cut_sweep", ["CutSweep"] = "cut_sweep",
             // Dimensioned mates (assembly context) — distance/angle mates
             // carry a D1 reachable from list_dimensions/modify_dimension.
             ["MateDistance"] = "mate_distance",
@@ -5767,11 +6063,11 @@ namespace McpCad.Addin.Operations
             ["Fillet"] = new[] { "D1" },
             ["Chamfer"] = new[] { "D1", "D2" },
             ["Revolution"] = new[] { "D1" },
-            ["CutRevolve"] = new[] { "D1" },
+            ["RevCut"] = new[] { "D1" }, ["CutRevolve"] = new[] { "D1" },
             ["Shell"] = new[] { "D1" },
             ["HoleWzd"] = new[] { "D1", "D2" },
             ["Sweep"] = new string[0],
-            ["CutSweep"] = new string[0],
+            ["SweepCut"] = new string[0], ["CutSweep"] = new string[0],
             ["MateDistance"] = new[] { "D1" },
             ["MateDistanceDim"] = new[] { "D1" },
             ["MatePlanarAngleDim"] = new[] { "D1" },
@@ -5781,7 +6077,7 @@ namespace McpCad.Addin.Operations
         // (type|dim) pairs stored as angles (radians) rather than lengths (mirrors _ANGLE_DIM_PARAMS).
         private static readonly HashSet<string> AngleDimParams = new HashSet<string>
         {
-            "Revolution|D1", "CutRevolve|D1", "Chamfer|D2", "Extrusion|D2", "Cut-Extrude|D2",
+            "Revolution|D1", "RevCut|D1", "CutRevolve|D1", "Chamfer|D2", "Extrusion|D2", "Cut-Extrude|D2",
             "ICE|D2", "MatePlanarAngleDim|D1", "MateAngular|D1",
         };
 
@@ -5794,16 +6090,14 @@ namespace McpCad.Addin.Operations
                 // Mirror WinComSolidWorksClient._active_doc, which raises
                 // SolidWorksError (not a connection error) when no doc is open.
                 throw SwOpError.Failed(
-                    "No hay documento activo en SolidWorks.",
                     "No active document in SolidWorks.");
             int t = model.GetType();  // interop hides Object.GetType(): returns swDocumentTypes_e
             if (Array.IndexOf(allowedTypes, t) < 0)
             {
                 string have = DocLabel(t);
-                string want = string.Join(" / ", Array.ConvertAll(allowedTypes, DocLabel));
+                string want = string.Join(" or ", Array.ConvertAll(allowedTypes, DocLabel));
                 throw SwOpError.Failed(
-                    $"El documento activo es {have}; se esperaba {want}.",
-                    $"Active document is {have}; expected {want}.");
+                    $"Active document is a {have}; expected {want}.");
             }
             return model;
         }
@@ -5819,10 +6113,10 @@ namespace McpCad.Addin.Operations
         {
             switch (docType)
             {
-                case (int)swDocumentTypes_e.swDocPART: return "pieza/part";
-                case (int)swDocumentTypes_e.swDocASSEMBLY: return "ensamble/assembly";
-                case (int)swDocumentTypes_e.swDocDRAWING: return "dibujo/drawing";
-                default: return "tipo " + docType;
+                case (int)swDocumentTypes_e.swDocPART: return "part";
+                case (int)swDocumentTypes_e.swDocASSEMBLY: return "assembly";
+                case (int)swDocumentTypes_e.swDocDRAWING: return "drawing";
+                default: return "type " + docType;
             }
         }
 

@@ -23,6 +23,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from mcp_cad.ir_common import _coerce_confidence, _coerce_str_list, _require_text
+
 
 # `.swb` (plain-text SWBasic/VBA7) is the ONLY format an AI can author by
 # writing a string to a file — `.swp` is a binary project, `.dll` needs a .NET
@@ -31,8 +33,6 @@ MACRO_LANGUAGES = frozenset({"vba"})
 
 # Where a macro's source came from (audit/provenance, not a gate).
 MACRO_SOURCE_KINDS = frozenset({"authored", "template", "recorded"})
-
-_GO_LADDER = ("unrated", "go", "go_with_caution", "partial_or_handback")
 
 # Selected network-egress signals: VBA that can send data off-host (HTTP, binary
 # stream, download, UNC / network path). A match is a hard block, like the
@@ -58,28 +58,6 @@ _HAZARD_TOKENS = (
     "mkdir", "rmdir", "createobject(\"wscript", "environ", "getobject(",
     "open ", " as #", "name ",
 )
-
-
-def _require_text(value: Any, field_name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field_name} must be a non-empty string")
-    return value.strip()
-
-
-def _coerce_confidence(value: Any, field_name: str) -> int | None:
-    if value is None:
-        return None
-    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= 10:
-        raise ValueError(f"{field_name} must be an integer 0-10 or None")
-    return value
-
-
-def _coerce_str_list(value: Any, field_name: str) -> list[str]:
-    if value is None:
-        return []
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
-        raise ValueError(f"{field_name} must be a list of strings or None")
-    return [v.strip() for v in value]
 
 
 @dataclass
@@ -196,7 +174,7 @@ class MacroJobPlan:
                 "Unresolved <required> in the source always blocks the run."
             )
 
-        # Geometry-EXFIL → HARD block (constraint #1, NOT overridable, unlike #2).
+        # Network-egress signals are a hard block that cannot be overridden.
         exfil = sorted({t for t in _EXFIL_TOKENS if t in low})
         if exfil:
             blocking.append(

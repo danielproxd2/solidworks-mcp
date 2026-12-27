@@ -10,6 +10,7 @@ about DrawingSpec. Split out of drawing_ir.py in the June-2026 automation pivot.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 
@@ -69,12 +70,6 @@ def _built_dia_depth(
 # fully verify their interior — the cut surfaces sit inside the body silhouette.
 _CUT_BUILT_TYPES = {"hole_wizard", "cut_extrude", "cut_revolve", "cut_sweep"}
 
-# Plan-step tools that REMOVE material (realize a dashed-line / internal feature).
-# Used by compile_feature_plan's internal-feature coverage gate to decide whether
-# every recorded internal feature has at least one modeling step. Deliberately the
-# unambiguous material-removing surface — a composite that only *optionally* cuts
-# (build_flange_boss / build_threaded_boss bore) is excluded, so a recorded bore
-# still needs an explicit cut step counted (over-block, never silently under-block).
 def section_view_for_axis(axis: Any, position_mm: Any = None) -> dict | None:
     """Map a bore axis to a capture_views(section=...) spec that reveals it
     LONGITUDINALLY — a section plane CONTAINING the axis, offset to pass through the
@@ -92,16 +87,17 @@ def section_view_for_axis(axis: Any, position_mm: Any = None) -> dict | None:
 
 
 def _looks_like_section_view(view: Any) -> bool:
-    """True if a recorded `views` entry reads like a section view (SECTION A-A /
-    vista de sección / corte). Heuristic over the free-form view dict — section
-    views are 'gospel' for internal dims (DESIGN_GUIDE.md), so the warner needs
-    to know whether one was captured at all."""
+    """True if a recorded `views` entry reads like a section view (SECTION A-A,
+    or just A-A). Heuristic over the free-form view dict — section views are 'gospel'
+    for internal dims (DESIGN_GUIDE.md), so the warner needs to know whether
+    one was captured at all."""
     if not isinstance(view, dict):
         return False
     blob = " ".join(
         str(view.get(k, "")) for k in ("kind", "type", "label", "name", "note", "title")
     ).lower()
-    return any(tok in blob for tok in ("section", "secc", "corte"))
+    # Or by its letters, A-A, which every language uses.
+    return "section" in blob or re.search(r"\b([a-z])\s*-\s*\1\b", blob) is not None
 
 
 def cylindrical_face_diameters(faces: list[Any] | None) -> list[float]:
@@ -180,6 +176,144 @@ def _perp_key(
     return tuple(round(p / grid_mm) for p in perp)
 
 
+def _bore_is_through(
+    faces: list[Any] | None,
+    *,
+    axis_unit: tuple[float, float, float],
+    center_mm: Any,
+    radius_mm: float | None,
+    span_mm: tuple[float, float],
+    body_box_mm: Any,
+    axial_tol_mm: float = 0.6,
+) -> bool | None:
+    """Is a bore open at BOTH ends of the material it is cut in?
+
+    Spanning the whole body is sufficient but NOT necessary: a hole through a
+    flange under a taller boss, or a pilot below a counterbore, is through without
+    reaching the envelope. So each end is judged by what the solid has there:
+
+      closed - a planar floor (it fits inside the bore circle, or faces back into
+               the bore) or a drill-tip cone no wider than the bore;
+      open   - the body's end, or an outer face the bore breaks out of. An end that
+               runs into a WIDER coaxial bore/chamfer is followed outward first.
+
+    False if either end is closed, True if both are open, else None (e.g. a hole
+    that ends in a crossing bore). A reader that supplies no usable planar face, or
+    a bore whose centre/radius is unknown, only supports the envelope test."""
+    body = _project_box_extent(body_box_mm, axis_unit)
+    if body is None:
+        return None
+    reaches = (
+        span_mm[0] <= body[0] + axial_tol_mm,
+        span_mm[1] >= body[1] - axial_tol_mm,
+    )
+    boxed = [
+        (f, [float(v) for v in b])
+        for f in faces or []
+        if (b := _feat_field(f, "box_mm")) is not None and len(b) >= 6
+    ]
+    if (
+        radius_mm is None
+        or not center_mm
+        or len(center_mm) < 3
+        or not any(_feat_field(f, "type") == "planar" for f, _ in boxed)
+    ):
+        return all(reaches)
+    k = max(range(3), key=lambda i: abs(axis_unit[i]))
+    if abs(axis_unit[k]) < 0.9999:
+        # Axis-aligned boxes only bound a skewed bore loosely: they can confirm
+        # it spans the body, never that it is blind.
+        return True if all(reaches) else None
+    perp = [i for i in range(3) if i != k]
+    ctr = [float(center_mm[i]) for i in perp]
+    fit = 0.2  # slack on box-vs-circle comparisons
+    flat = 0.05  # how closely a face must sit at the bore's end
+
+    def within(b: list[float], r: float) -> bool:
+        """The face's box lies inside the bore circle's box."""
+        return all(
+            b[i] >= c - r - fit and b[i + 3] <= c + r + fit for i, c in zip(perp, ctr)
+        )
+
+    def covers(b: list[float], r: float) -> bool:
+        """The face's box surrounds the bore circle's box."""
+        return all(
+            b[i] <= c - r + fit and b[i + 3] >= c + r - fit for i, c in zip(perp, ctr)
+        )
+
+    def coaxial(f: Any) -> bool:
+        ua = _as_axis_vector(_feat_field(f, "axis"))
+        c = _feat_field(f, "centroid_mm")
+        return (
+            ua is not None
+            and _axes_parallel(ua, axis_unit)
+            and c is not None
+            and len(c) >= 3
+            and all(abs(float(c[i]) - v) <= fit for i, v in zip(perp, ctr))
+        )
+
+    def end_open(u: float, sign: int) -> bool | None:
+        r = float(radius_mm)
+        lo, hi = (k, k + 3) if sign > 0 else (k + 3, k)  # box index: near, far side
+        while True:
+            planes = [
+                (b, _feat_field(f, "normal"))
+                for f, b in boxed
+                if _feat_field(f, "type") == "planar"
+                and abs(b[k] - u) <= flat
+                and abs(b[k + 3] - u) <= flat
+            ]
+            if any(within(b, r) for b, _ in planes):
+                return False  # floor / counterbore shoulder
+            if sign * u >= sign * body[sign > 0] - axial_tol_mm:
+                return True
+            # Follow a wider coaxial bore or chamfer that starts at this end.
+            wider = None
+            for f, b in boxed:
+                kind = _feat_field(f, "type")
+                if kind not in ("cylindrical", "conical"):
+                    continue
+                if _feat_field(f, "concave") is False or not coaxial(f):
+                    continue
+                starts = sign * b[lo] <= sign * u + flat
+                if not starts:
+                    continue
+                if kind == "conical" and abs(b[hi] - u) <= flat and within(b, r):
+                    return False  # drill tip
+                fr = _feat_field(f, "radius_mm") if kind == "cylindrical" else None
+                if fr is None:
+                    fr = max(b[i + 3] - b[i] for i in perp) / 2.0
+                if sign * b[hi] > sign * u + flat and float(fr) > r + 0.01:
+                    wider = (b[hi], float(fr))
+                    break
+            if wider is None:
+                break
+            u, r = wider
+        mouth = blocked = False
+        for b, n in planes:
+            if n is None or len(n) < 3 or not covers(b, r):
+                continue
+            if sign * float(n[k]) > 0.9:
+                mouth = True
+            elif sign * float(n[k]) < -0.9:
+                blocked = True
+        for f, b in boxed:
+            # Breaking out of the side of a round (a cross hole in a shaft step).
+            if (
+                _feat_field(f, "type") == "cylindrical"
+                and _feat_field(f, "concave") is False
+                and abs(b[hi] - u) <= flat
+                and covers(b, r)
+            ):
+                mouth = True
+        return mouth if mouth != blocked else None
+
+    ends = (end_open(span_mm[0], -1), end_open(span_mm[1], +1))
+    if False in ends:
+        return False
+    return True if ends == (True, True) else None
+
+
 def through_from_faces(
     faces: list[Any] | None,
     *,
@@ -193,13 +327,14 @@ def through_from_faces(
     """Geometry-derived through/blind verdict for ONE bore, from list_faces() boxes.
 
     Returns:
-      True  - a cylindrical bore face (matching `axis`/`diameter_mm` when given)
-              reaches BOTH ends of the body along its axis (open at both ends). A
-              through bore interrupted mid-length (e.g. a slot crossing it) still
-              counts: the union of its coaxial faces reaches both ends.
-      False - a matching bore face reaches only ONE end of the body (blind).
+      True  - the bore (matching `axis`/`diameter_mm` when given) is open at both
+              ends, whether or not it spans the whole body (see _bore_is_through).
+              A through bore interrupted mid-length (e.g. a slot crossing it) still
+              counts: its span is the union of its coaxial faces.
+      False - an end of the bore is closed (blind).
       None  - insufficient or ambiguous geometry (no body box, no matching face that
-              carries a box_mm, mixed axes, or two distinct same-Ø bores).
+              carries a box_mm, mixed axes, two distinct same-Ø bores, or an end
+              that is neither clearly open nor clearly closed).
 
     NEVER guesses: None is the honest default, so an unknown can't manufacture a
     through_vs_blind verdict. Pure / dependency-free — `faces` are list_faces() dicts
@@ -211,6 +346,7 @@ def through_from_faces(
         return None
     # Cylindrical faces that carry a box + axis, matching Ø/axis when those are given.
     cands: list[tuple] = []  # (axis_unit, box_mm, centroid_mm)
+    radius: float | None = None
     for f in faces:
         if _feat_field(f, "type") != "cylindrical":
             continue
@@ -230,6 +366,8 @@ def through_from_faces(
         if axis is not None and not _axes_parallel(ua, axis):
             continue
         cands.append((ua, box, _feat_field(f, "centroid_mm")))
+        if radius is None:
+            radius = _feat_field(f, "radius_mm")
     if not cands:
         return None
     ref_axis = cands[0][0]
@@ -238,18 +376,44 @@ def through_from_faces(
     keys = {_perp_key(c, ref_axis) for _, _, c in cands if c is not None}
     if len(keys) > 1:
         return None  # two distinct same-Ø bores -> can't say which -> honest None
-    body_ext = _project_box_extent(body_box_mm, ref_axis)
-    if body_ext is None:
-        return None
-    bmin, bmax = body_ext
     spans = [s for s in (_project_box_extent(box, ref_axis) for _, box, _ in cands) if s]
     if not spans:
         return None
     umin = min(s[0] for s in spans)
     umax = max(s[1] for s in spans)
-    reaches_min = umin <= bmin + axial_tol_mm
-    reaches_max = umax >= bmax - axial_tol_mm
-    return bool(reaches_min and reaches_max)
+    # Chamfered rims: an entry/exit chamfer replaces the cylinder's last leg
+    # with a CONICAL face, so the cylindrical span stops short of the body and
+    # a genuinely-through hole would read blind. Union coaxial, ADJOINING
+    # internal cone faces into the span (mirrors enumerate_bores' handling).
+    for f in faces:
+        if _feat_field(f, "type") != "conical":
+            continue
+        if _feat_field(f, "concave") is False:
+            continue  # external cone (outer edge bevel) — not a bore rim
+        c_ua = _as_axis_vector(_feat_field(f, "axis"))
+        c_box = _feat_field(f, "box_mm")
+        if c_ua is None or c_box is None or len(c_box) < 6:
+            continue
+        if not _axes_parallel(c_ua, ref_axis):
+            continue
+        c_pk = _perp_key(_feat_field(f, "centroid_mm"), ref_axis)
+        if c_pk is not None and keys and c_pk not in keys:
+            continue  # a different bore's chamfer — don't extend this one
+        c_span = _project_box_extent(c_box, ref_axis)
+        if c_span is None:
+            continue
+        if c_span[0] <= umax + axial_tol_mm and c_span[1] >= umin - axial_tol_mm:
+            umin = min(umin, c_span[0])
+            umax = max(umax, c_span[1])
+    return _bore_is_through(
+        faces,
+        axis_unit=ref_axis,
+        center_mm=next((c for _, _, c in cands if c is not None), None),
+        radius_mm=radius,
+        span_mm=(umin, umax),
+        body_box_mm=body_box_mm,
+        axial_tol_mm=axial_tol_mm,
+    )
 
 
 def _canonical_axis(
@@ -295,9 +459,11 @@ def enumerate_bores(
       - split: True when segments_mm has >1 run (clevis / interrupted bore) — the
         exact signal that a "pin hole" was modelled through a fork instead of a
         solid hub
-      - through: True (span reaches BOTH body ends), False (reaches one — blind),
-        None (no body box to decide against)
+      - through: True (open at both ends), False (an end is closed — blind; a
+        counterbore recess is blind, its pilot is not), None (undecidable). See
+        _bore_is_through — a through bore need not span the whole body
       - face_count: how many cylindrical faces formed this bore
+      - features: names of the features that cut it (only when the reader knows)
 
     Returns [] when no cylindrical face carries a usable box_mm (e.g. the add-in
     before it emitted box_mm, or a pure-COM read) — an honest empty, never a guess.
@@ -335,9 +501,16 @@ def enumerate_bores(
             round(float(r) / radius_grid_mm),
         )
         g = groups.setdefault(
-            key, {"axis": cua, "radius": float(r), "spans": [], "centroids": []}
+            key,
+            {
+                "axis": cua, "radius": float(r), "spans": [], "centroids": [],
+                "features": [],
+            },
         )
         g["spans"].append(span)
+        owner = _feat_field(f, "feature")
+        if owner and owner not in g["features"]:
+            g["features"].append(owner)
         if centroid is not None and len(centroid) >= 3:
             g["centroids"].append(
                 (float(centroid[0]), float(centroid[1]), float(centroid[2]))
@@ -391,14 +564,6 @@ def enumerate_bores(
         segments.append([cur_min, cur_max])
         umin, umax = segments[0][0], segments[-1][1]
 
-        through: bool | None = None
-        if body_box_mm and len(body_box_mm) >= 6:
-            bext = _project_box_extent(body_box_mm, cua)
-            if bext is not None:
-                through = bool(
-                    umin <= bext[0] + axial_tol_mm and umax >= bext[1] - axial_tol_mm
-                )
-
         center_mm: list[float] | None = None
         if g["centroids"]:
             mid = (umin + umax) / 2.0
@@ -415,6 +580,16 @@ def enumerate_bores(
                 round(pz / n + mid * cua[2], 4),
             ]
 
+        through = _bore_is_through(
+            faces,
+            axis_unit=cua,
+            center_mm=center_mm,
+            radius_mm=g["radius"],
+            span_mm=(umin, umax),
+            body_box_mm=body_box_mm,
+            axial_tol_mm=axial_tol_mm,
+        )
+
         bores.append(
             {
                 "diameter_mm": round(2.0 * g["radius"], 4),
@@ -426,12 +601,42 @@ def enumerate_bores(
                 "split": len(segments) > 1,
                 "through": through,
                 "face_count": len(g["spans"]),
+                **({"features": g["features"]} if g["features"] else {}),
             }
         )
     bores.sort(
         key=lambda b: (b["axis"], b["center_mm"] or [0.0, 0.0, 0.0], b["diameter_mm"])
     )
     return bores
+
+
+def _bores_cut_by(
+    name: str, faces: list[Any], body_box_mm: Any
+) -> tuple[list[float], bool | None]:
+    """(distinct diameters, through) of the holes feature `name` itself cut.
+
+    A coaxial stack (pilot + counterbore) is ONE hole: it is through when any of
+    its bores is. The verdict covers the whole cut, so it is given only when every
+    hole agrees; a mix of through and blind (or any undecided hole) is None."""
+    dias = sorted(
+        {
+            round(d, 2)
+            for d in cylindrical_face_diameters(
+                [f for f in faces if _feat_field(f, "feature") == name]
+            )
+        }
+    )
+    holes: dict[tuple, list[bool | None]] = {}
+    for b in enumerate_bores(faces, body_box_mm):
+        if name in b.get("features", ()):
+            axis = tuple(b["axis"])
+            holes.setdefault((axis, _perp_key(b["center_mm"], axis)), []).append(
+                b["through"]
+            )
+    verdicts = {
+        True if True in v else (None if None in v else False) for v in holes.values()
+    }
+    return dias, verdicts.pop() if len(verdicts) == 1 else None
 
 
 def characterize_built_feature(
@@ -449,11 +654,16 @@ def characterize_built_feature(
     cylindrical-face diameters (from cylindrical_face_diameters) that is consumed
     when a cut's own dims carry no diameter (the live-COM hole-wizard case).
 
+    When `faces` say which feature made them, a cut is judged by its OWN holes and
+    the pool (a guess by face order) is not used: a cut that made no round hole
+    gets no diameter instead of a neighbour's.
+
     Returns {kind, through, depth_mm, internal, diameter_mm, radius_mm, occluded,
     sources, unverified}. `kind` is 'cut' for hole/cut features, else 'feature'.
     `occluded` marks cuts whose interior an iso render cannot verify. Unknowns stay
     None and are named in `unverified`; `sources` tags each value 'feature' |
-    'geometry' | the describe source ('addin' | 'mock' | 'com_feature_dims')."""
+    'geometry' | the describe source ('addin' | 'mock' | 'com_feature_dims').
+    `diameters_mm` is added when the cut made holes of more than one size."""
     ftype = _feat_field(feature, "type") or ""
     dims = _feat_field(feature, "dimensions") or {}
     is_cut = ftype in _CUT_BUILT_TYPES
@@ -468,7 +678,17 @@ def characterize_built_feature(
     # Geometry fallback: a cut whose feature dims carry no diameter (live hole-wizard
     # dims come back empty) takes the next available cylindrical-face Ø. Advisory and
     # tagged 'geometry'; consuming the pool keeps distinct cuts on distinct faces.
-    if dia is None and is_cut and face_dia_pool:
+    owners_known = is_cut and any(_feat_field(f, "feature") for f in faces or [])
+    own_dias: list[float] = []
+    own_through: bool | None = None
+    if owners_known:
+        own_dias, own_through = _bores_cut_by(
+            _feat_field(feature, "name"), faces, body_box_mm
+        )
+        if dia is None and own_dias:
+            dia = own_dias[0] if len(own_dias) == 1 else None
+            dia_source = "geometry"
+    elif dia is None and is_cut and face_dia_pool:
         dia = face_dia_pool.pop(0)
         dia_source = "geometry"
 
@@ -478,8 +698,10 @@ def characterize_built_feature(
     # as blind). Honest None when geometry can't tell -> keep the describe value.
     through_source = detail_source if through is not None else None
     if is_cut and faces and body_box_mm is not None:
-        geo_through = through_from_faces(
-            faces, diameter_mm=dia, body_box_mm=body_box_mm
+        geo_through = (
+            own_through
+            if owners_known
+            else through_from_faces(faces, diameter_mm=dia, body_box_mm=body_box_mm)
         )
         if geo_through is not None:
             through = geo_through
@@ -496,7 +718,7 @@ def characterize_built_feature(
         # depth is N/A for a confirmed through cut; only unknown when not-through.
         if depth_mm is None and through is not True:
             unverified.append("depth")
-        if dia is None:
+        if dia is None and len(own_dias) < 2:
             unverified.append("diameter")
 
     return {
@@ -513,6 +735,7 @@ def characterize_built_feature(
             "diameter": dia_source,
         },
         "unverified": unverified,
+        **({"diameters_mm": own_dias} if len(own_dias) > 1 else {}),
     }
 
 

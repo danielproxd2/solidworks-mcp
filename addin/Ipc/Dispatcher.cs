@@ -68,11 +68,14 @@ namespace McpCad.Addin.Ipc
                 // open, or mid-operation. Mark it cancelled so a later Drain does
                 // NOT execute it (an abandoned call still in the queue would
                 // otherwise run when SW frees up — a delayed, unattended mutation
-                // after the caller already saw a timeout). Then report.
+                // after the caller already saw a timeout). NOTE: this only covers
+                // the still-queued case; a call already inside Execute cannot be
+                // aborted and its mutation may land after this timeout reply —
+                // the Python side's at-most-once / never-blind-retry discipline
+                // is the mitigation. Then report.
                 call.Cancelled = true;
                 return Serialize(Response.Failure(
                     "SolidWorksError",
-                    "La operación superó el tiempo de espera (SolidWorks ocupado o con un cuadro de diálogo abierto): " + tool,
                     "Operation timed out (SolidWorks busy or a modal dialog is open): " + tool));
             }
 
@@ -118,15 +121,14 @@ namespace McpCad.Addin.Ipc
                 }
                 catch (SwOpError ex)
                 {
-                    call.ResultJson = Serialize(Response.Failure(ex.Kind, ex.Es, ex.En));
+                    call.ResultJson = Serialize(Response.Failure(ex.Kind, ex.Message));
                 }
                 catch (Exception ex)
                 {
                     // Last-resort: never let an unexpected exception escape onto the
-                    // SW main thread. Surface it as a generic bilingual error.
+                    // SW main thread. Surface it as a generic error.
                     call.ResultJson = Serialize(Response.Failure(
                         "SolidWorksError",
-                        "Error interno del add-in: " + ex.Message,
                         "Add-in internal error: " + ex.Message));
                     Log.Write("OnIdle unhandled (" + call.Tool + "): " + ex);
                 }
