@@ -20,6 +20,26 @@ The core server communicates over standard input/output and can be used by any M
 
 Call the MCP tool `list_capabilities` for the authoritative runtime tool inventory. See [docs/TOOLS.md](docs/TOOLS.md) for detailed tool documentation.
 
+## Measured performance
+
+Total time and model cost to model one practice part from its 2D drawing with an AI agent:
+
+| | July 2026 version | Current version |
+|---|---|---|
+| Total time | 42.2 min | **12.7 min** |
+| Model cost | $3.97 | **$2.42** |
+
+This is one part, built once with each version, using Claude Opus 5.6 and SOLIDWORKS 2026 in a Windows virtual machine. Results depend on the part and the model. See [CHANGELOG.md](CHANGELOG.md) for the details and limits of the test.
+
+The current version building that part, captured in SOLIDWORKS from the files saved during the run (reference planes hidden):
+
+| | | |
+|:---:|:---:|:---:|
+| <img src="docs/images/build-1-body.png" width="270" alt="Curved U-shaped body with two rounded arms"><br>1. Body and arm profile | <img src="docs/images/build-2-groove.png" width="270" alt="Body with a groove along the inside wall"><br>2. Inside groove | <img src="docs/images/build-3-edges.png" width="270" alt="Body with rounded edges"><br>3. Main edge fillets |
+| <img src="docs/images/build-4-rings.png" width="270" alt="Raised round rings on both arms"><br>4. Rings on both arms | <img src="docs/images/build-5-bores.png" width="270" alt="Arms bored through and a slot-shaped pocket in the back wall"><br>5. Bores and pocket | <img src="docs/images/build-6-holes.png" width="270" alt="Finished part with drilled holes"><br>6. Holes and chamfers: finished |
+
+The part comes from the [CADGenBench](https://huggingface.co/datasets/HuggingAI4Engineering/cadgenbench-data) dataset, licensed under [ODC-BY 1.0](https://opendatacommons.org/licenses/by/1-0/), with CAD geometry sourced from Mecado.
+
 ## Execution backends
 
 | Backend | Selection | Platform and purpose |
@@ -140,6 +160,7 @@ Useful references:
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — installation, configuration, troubleshooting, updates, and removal.
 - [addin/README.md](addin/README.md) — optional in-process backend.
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — component boundaries and runtime flow.
+- [CHANGELOG.md](CHANGELOG.md) — changes and measured performance.
 - [CONTRIBUTING.md](.github/CONTRIBUTING.md) — development and pull-request guidance.
 - [SECURITY.md](.github/SECURITY.md) — private reporting and security boundaries.
 - [NOTICE](NOTICE) — trademark and third-party dependency notices.
