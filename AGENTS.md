@@ -4,7 +4,7 @@ Operating rules for automated contributors and maintainers working in this repos
 
 ## Project scope
 
-`solidworks-harness` exposes a constrained MCP interface for controlled SOLIDWORKS automation. The core server is client- and model-provider agnostic.
+`solidworks-harness` is a local MCP server that lets AI agents build, edit and check SOLIDWORKS parts and assemblies. It works with any MCP client and any model.
 
 ## Safety constraints
 
@@ -17,10 +17,9 @@ Operating rules for automated contributors and maintainers working in this repos
 ## Architecture
 
 - `src/solidworks_harness/server.py` defines FastMCP tools and binds them to the module-level client.
-- `src/solidworks_harness/solidworks.py` defines the `SolidWorksClient` Protocol, the in-memory mock, and the Windows pywin32 COM implementation.
-- `SOLIDWORKS_HARNESS_USE_MOCK=1` selects the mock for development on systems without SOLIDWORKS.
+- `src/solidworks_harness/solidworks.py` defines the `SolidWorksClient` Protocol, the Windows pywin32 COM implementation, and the in-memory client the tests run on.
 
-New geometry behavior should be added end to end: Protocol, mock implementation, COM implementation, then MCP tool, classified in `tool_policy.py` and covered by a test. Keep pywin32-specific code out of `server.py`. Advisory and composite operations may live only in `server.py` when they do not require a new Protocol method.
+New geometry behavior should be added end to end: Protocol, COM implementation, test client, then MCP tool, classified in `tool_policy.py` and covered by a test. Keep pywin32-specific code out of `server.py`. Advisory and composite operations may live only in `server.py` when they do not require a new Protocol method.
 
 The live tool catalog and tool docstrings are authoritative. Tool descriptions consume MCP context on every `tools/list`, so keep them concise and keep orchestration guidance in repository documentation.
 
@@ -47,7 +46,7 @@ The live tool catalog and tool docstrings are authoritative. Tool descriptions c
 
 ## Locale compatibility
 
-SOLIDWORKS feature and entity names vary with UI language and modeling history. Fetch names from the live document and pass them back verbatim; never hard-code examples such as `Face<3>` or their localized equivalents. Plane arguments may accept canonical English aliases and localized names for compatibility, but documentation and user-facing guidance should use neutral English unless explaining locale behavior.
+SOLIDWORKS feature and entity names vary with UI language and modeling history. Fetch names from the live document and pass them back verbatim; never hard-code them. Plane arguments may accept canonical English aliases and localized names for compatibility, but documentation and user-facing guidance should use neutral English unless explaining locale behavior.
 
 ## Agent and tool guidance
 
@@ -61,7 +60,9 @@ Hard rules for automated contributors:
 
 ## Documentation discipline
 
-Keep public documentation general, technical, and verifiable. Exclude unpublished organizational or market context and part-specific anecdotes. Examples should illustrate transferable behavior rather than encode a single design.
+Keep public documentation general, technical, and verifiable. State the rule, not the part it came from. Do not add worked examples, sample dimensions, or part-specific anecdotes to the guides or the tool reference.
+
+The only worked examples are the two in `README.md`: the CADGenBench part and the Boeing 747-400. Exclude unpublished organizational or market context.
 
 ## Reference documents
 
@@ -69,6 +70,7 @@ Keep public documentation general, technical, and verifiable. Exclude unpublishe
 |---|---|
 | `docs/DESIGN_GUIDE.md` | Part and assembly creation, mating, verification workflow, and execution hazards |
 | `docs/TOOLS.md` | Tool arguments and failure modes; consult the relevant section as needed |
+| `docs/MACRO_GUIDE.md` | Rules for writing and checking a macro |
 
 ## Implementation notes
 

@@ -1,8 +1,8 @@
 # Architecture
 
-solidworks-harness separates the model-facing MCP surface from SOLIDWORKS execution. The
-core server can run with a deterministic mock, direct Windows COM, or an
-in-process C# add-in bridge.
+solidworks-harness separates the tools an agent sees from the code that drives
+SOLIDWORKS. The server controls SOLIDWORKS directly through COM, or through an optional
+C# add-in that runs inside it.
 
 ## Runtime flow
 
@@ -11,9 +11,7 @@ MCP client
     |
     | stdio / MCP
     v
-src/solidworks_harness/server.py (FastMCP tools, plans, approvals, receipts)
-    |
-    +-- MockSolidWorksClient --------> in-memory test model
+src/solidworks_harness/server.py (FastMCP tools, plans, receipts)
     |
     +-- WinComSolidWorksClient ------> pywin32 COM ------> SOLIDWORKS
     |
@@ -35,7 +33,7 @@ plans.
 - `src/solidworks_harness/tool_policy.py`: which tools read, plan, handle documents or change
   the model; source of the MCP annotations.
 - `src/solidworks_harness/settings.py`: environment settings and deprecated names.
-- `src/solidworks_harness/solidworks.py`: backend protocol, mock implementation, direct COM
+- `src/solidworks_harness/solidworks.py`: backend protocol, direct COM
   implementation, image capture, and shared result types.
 - `src/solidworks_harness/addin_client.py`: named-pipe transport, capability handshake,
   result adapters, and COM fallback.
@@ -55,7 +53,7 @@ not included.
 
 ## Validation
 
-The mock backend supports cross-platform development, and `tools/addin_ping.py`
-is a live-host add-in probe. Mock behavior does not establish compatibility with
-a particular SOLIDWORKS release; live Windows validation must be recorded
-separately.
+The automated tests cover argument checks, planning and result handling without
+SOLIDWORKS. They do not show that an operation works in a particular SOLIDWORKS
+release; that needs a live run on Windows. `tools/addin_ping.py` checks the
+connection to the add-in.

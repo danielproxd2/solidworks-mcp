@@ -30,7 +30,7 @@ One practice part, modelled from its 2D drawing by an AI agent, once with each v
 - `loft_sketches`, `create_spline`, `sheet_metal_base`, `sheet_metal_bend`, `list_materials`, `profile_properties`, `verify_assembly_report`.
 - STEP import in `open_document`.
 - Read-only and destructive annotations on every tool.
-- A test suite that runs on the mock backend, in CI on Linux and Windows.
+- A test suite that runs without SOLIDWORKS, in CI on Linux and Windows.
 
 ### Changed
 
@@ -64,6 +64,13 @@ One practice part, modelled from its 2D drawing by an AI agent, once with each v
 - The add-in measured some parts too large (12.64 mm for 12 mm), could stop on a SOLIDWORKS dialog when opening a file, did not name edges a fillet or chamfer skipped, and failed when a cut found no material on its side instead of cutting the other way.
 - Identical holes could be listed apart, one without its chamfer, when a position fell on a rounding edge.
 - The server reports its own version instead of the MCP library's.
+
+### Documentation
+
+- Worked examples and part-specific advice were removed from the guides and the tool reference. The README keeps two examples: a CADGenBench part and a Boeing 747-400.
+- The README, security policy and setup guide were rewritten to say what the server does and does not do. In particular, approval of changes is up to the MCP client, and the client may send results and images to its model provider.
+- The tool reference covers every tool.
+- `docs/MACRO_TEMPLATES.md` is now `docs/MACRO_GUIDE.md`, with general rules instead of one ready-made macro.
 
 ### Removed
 

@@ -1,7 +1,7 @@
 [project]
 name = "solidworks-harness"
 version = "0.0.1"
-description = "Agent harness for SOLIDWORKS, served over MCP: typed CAD tools, approval gates, run limits and verification"
+description = "Local MCP server that lets AI agents build, edit and check SOLIDWORKS parts and assemblies"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

@@ -5,7 +5,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for the report. **Do not include customer geometry, real file paths,
+        Thanks for the report. **Do not include private geometry, real file paths,
         API keys, or other sensitive data.** For security vulnerabilities, use the
         Security tab instead of a public issue (see SECURITY.md).
   - type: dropdown
@@ -30,19 +30,19 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Minimal steps. Note whether you used the mock backend or live SolidWorks.
+      description: Minimal steps, with the tool calls if you have them.
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
       label: Environment
-      description: OS, Python version, SolidWorks version (if live), backend (mock / COM / add-in).
+      description: OS, Python version, SOLIDWORKS version, backend (COM or add-in).
       placeholder: |
         OS: Windows 11
         Python: 3.12
-        SolidWorks: 2026 (or N/A - mock)
-        Backend: SOLIDWORKS_HARNESS_USE_MOCK=1
+        SOLIDWORKS: 2026
+        Backend: COM
     validations:
       required: true
   - type: textarea

@@ -142,7 +142,7 @@ Confirm the actual SOLIDWORKS `api\redist` directory and pass it with `-p:SolidW
 
 ### Server uses COM instead of the add-in
 
-Confirm `SOLIDWORKS_HARNESS_USE_ADDIN=1` is present in the environment inherited by the MCP server and `SOLIDWORKS_HARNESS_USE_MOCK` is not set. Restart the MCP client after changing its server environment.
+Confirm `SOLIDWORKS_HARNESS_USE_ADDIN=1` is present in the environment inherited by the MCP server. Restart the MCP client after changing its server environment.
 
 ## Unregister
 

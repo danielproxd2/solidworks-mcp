@@ -98,11 +98,10 @@ The implementation is organized as:
 
 1. `batch_ir.py` validates plans, filesets, operation parameters, and gates.
 2. `SolidWorksClient` declares protocol operations.
-3. `MockSolidWorksClient` provides deterministic tests without SOLIDWORKS.
-4. `WinComSolidWorksClient` implements the Windows COM path.
-5. `record_batch_job` and `run_batch_job` expose the workflow through MCP.
+3. `WinComSolidWorksClient` implements the Windows COM path.
+4. `record_batch_job` and `run_batch_job` expose the workflow through MCP.
 
-Mock tests prove validation, orchestration, and result aggregation. They do not
+The automated tests prove validation, orchestration, and result aggregation. They do not
 prove that a COM call has the correct dispatch identifier, argument shape, dialog
 behavior, or document-type behavior on a particular SOLIDWORKS host. Each COM leg
 needs a live test using synthetic documents before its host-verification status is
@@ -129,7 +128,8 @@ This lane can execute arbitrary SOLIDWORKS API calls and any other action availa
 to VBA under the current Windows user. It can modify or delete files, invoke other
 applications, expose data, or leave SOLIDWORKS in an unexpected state. Therefore:
 
-- Use it only when no deterministic tool or batch operation covers the task.
+- Use it only when no deterministic tool or batch operation covers the task, and follow
+  [MACRO_GUIDE.md](MACRO_GUIDE.md) when writing one.
 - Review the entire source and all literal paths before execution.
 - Run against copied, non-production files first.
 - Use least-privileged Windows accounts and filesystem permissions.
@@ -150,7 +150,7 @@ The `RunMacro2` COM leg remains host-unverified until its dispatch and BYREF
 An operation is complete only when all of the following are true:
 
 - input and fileset validation are covered by unit tests;
-- mock execution covers success, failure, and `continue_on_error` behavior;
+- automated tests cover success, failure, and `continue_on_error` behavior;
 - manifests contain an entry for every resolved file;
 - save and output behavior is explicit;
 - the COM call has been live-tested on a supported SOLIDWORKS version;
