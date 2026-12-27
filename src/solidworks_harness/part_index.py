@@ -7,7 +7,7 @@ near-matches instead of remodeling from scratch.
 Hard product constraints honored BY CONSTRUCTION:
   - The store is a local SQLite file living INSIDE the indexed parts folder.
     Nothing here opens a socket; geometry and anything derived from it never
-    leaves the host (CLAUDE.md constraints #1/#5).
+    leaves the host.
   - Populated exclusively from the existing READ-ONLY client surface
     (get_active_part_info / get_bounding_box / get_mass_properties /
     list_faces) — no new geometry capability, just persistence over reads.

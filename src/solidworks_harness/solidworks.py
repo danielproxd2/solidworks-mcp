@@ -2265,7 +2265,7 @@ def _batch_jsonify(value):
 # "the largest-radius edge" — instead of an index the LLM has to read out of a
 # list_edges dump and guess at. It is a CLOSED, fixed schema (no expressions, no
 # code): it only SELECTS AMONG existing edges, never creates geometry, so it
-# stays inside the constrained tool surface (CLAUDE.md #2). It resolves as a pure
+# stays inside the constrained tool surface. It resolves as a pure
 # transform over the list_edges descriptors, so the same logic serves the mock,
 # the COM driver, and the add-in path.
 _SELECTOR_GEOMS = frozenset({"any", "circle", "line", "arc", "other"})
@@ -2481,7 +2481,7 @@ def resolve_face_selector(faces: list[dict], selector: dict) -> list[dict]:
     """Resolve a declarative FACE selector against `list_faces()` output — the
     face twin of `resolve_edge_selector`. Faces are reasoned about by centroid,
     type, normal direction, and area. Pure / backend-agnostic; closed schema
-    (selects among existing faces, never creates geometry — CLAUDE.md #2).
+    (selects among existing faces, never creates geometry).
 
     selector = {
       "type": "face",

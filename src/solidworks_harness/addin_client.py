@@ -84,7 +84,7 @@ class _PipeClient:
         # and re-handshake capabilities instead of trusting a stale tool set.
         self.generation = 0
         # Perf instrumentation (Phase 0). Method-name + timing + counts ONLY —
-        # never args, geometry, or file names (CLAUDE.md #5: no telemetry of
+        # never args, geometry, or file names (no telemetry of
         # customer work). In-memory, process-local, never persisted/synced.
         self.round_trips = 0
         self.total_wall_ms = 0.0
@@ -733,7 +733,7 @@ class PipeAddinSolidWorksClient:
             "unrouted_tools": sorted(set(_RESULT_ADAPTERS) - self._advertised),
             "error": self._handshake_error,
             # Perf counters (Phase 0): method-name + timing + counts only,
-            # in-memory; never customer geometry/file names (CLAUDE.md #5).
+            # in-memory; never customer geometry/file names.
             "round_trips": self._pipe.round_trips,
             "pipe_wall_clock_ms": round(self._pipe.total_wall_ms, 1),
             "by_tool": {

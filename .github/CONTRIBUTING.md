@@ -51,8 +51,6 @@ compatible SolidWorks install.** The mock proves protocol/logic, not live COM be
 
 ## Adding a new MCP tool (the pipeline)
 
-Per `CLAUDE.md`:
-
 1. Add the method to the `SolidWorksClient` Protocol in `solidworks.py`.
 2. Implement it on `MockSolidWorksClient` (deterministic fake).
 3. Implement it on `WinComSolidWorksClient` — verify COM constants against the

@@ -133,7 +133,7 @@ anthropic.json
 .claude/settings.local.json
 
 # Claude Code project-scoped MCP server config — local per-developer
-# (snippet to paste into .mcp.json is documented in CLAUDE.md)
+# (docs/DEPLOYMENT.md shows what to put in it)
 .mcp.json
 
 # Claude Code agent scratch worktrees (created by Agent calls with isolation:worktree)

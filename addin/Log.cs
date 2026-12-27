@@ -6,7 +6,7 @@ namespace SolidWorksHarness.Addin
     /// <summary>
     /// Minimal, local-only diagnostic log for the add-in lifecycle and IPC.
     ///
-    /// PRODUCT CONSTRAINT (CLAUDE.md #1/#5): customer geometry and design content
+    /// PRODUCT CONSTRAINT: customer geometry and design content
     /// must never be telemetered or persisted. This logger writes ONLY to a local
     /// file under %LOCALAPPDATA%\SolidWorksHarness and records lifecycle events, our own
     /// operation NAMES (e.g. "extrude_sketch"), and error text. It must NEVER be

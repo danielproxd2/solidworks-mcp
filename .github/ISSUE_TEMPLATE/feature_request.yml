@@ -7,7 +7,7 @@ body:
       value: |
         This is a pre-product project with a deliberately constrained tool surface.
         Proposals that keep geometry on-prem and preserve the human-in-the-loop model
-        are most likely to fit. See CLAUDE.md for the product constraints.
+        are most likely to fit. See .github/SECURITY.md for the design constraints.
   - type: textarea
     id: problem
     attributes:

@@ -16,7 +16,7 @@ from typing import Any
 
 def has_unresolved_placeholder(value: Any) -> bool:
     """True if a compiled param still holds the '<required>' sentinel — i.e. a
-    value the compiler/planner couldn't fill. Never invent it (CLAUDE.md).
+    value the compiler/planner couldn't fill. Never invent it.
     Shared by the part FeaturePlan gate (server.run_feature_plan) and the
     AssemblyPlan gate (assembly_ir)."""
     if isinstance(value, str):

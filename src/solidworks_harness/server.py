@@ -224,7 +224,7 @@ def _mutation_receipt(result: dict) -> dict:
 
     The receipt is ``feature_count`` read from LIVE state AFTER the mutation —
     an independent read a fabricated "success" string cannot keep consistent
-    across a sequence (see CLAUDE.md "Phantom tool output"). It replaces the
+    across a sequence. It replaces the
     separate get_active_part_info round-trip per mutator: one in-process COM
     read (~ms) and ~40 chars instead of a full feature-list payload + an extra
     tool call. feature_count ONLY: the mock bbox is a constant and a value edit
@@ -7179,8 +7179,8 @@ def run_assembly_plan(
             comp_count, mate_count = _counts()
             if entry.mates and mate_count <= pre_mates:
                 # Phantom-success tripwire: the mate calls "succeeded" but the
-                # live re-read shows no new mate (CLAUDE.md "Phantom tool
-                # output") — stop before stacking more geometry on a lie.
+                # live re-read shows no new mate —
+                # stop before stacking more geometry on a lie.
                 raise SolidWorksError((f"Mate count did not increase after mating {this_name} — "
                     "phantom success; verify the assembly before continuing."))
             step_results.append({

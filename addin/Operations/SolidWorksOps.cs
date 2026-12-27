@@ -12,8 +12,8 @@ namespace SolidWorksHarness.Addin.Operations
     /// <summary>
     /// The constrained operation surface exposed to the Python MCP server. Each
     /// case in <see cref="Execute"/> maps 1:1 to a method on the Python
-    /// SolidWorksClient Protocol — never to an arbitrary SolidWorks API call
-    /// (CLAUDE.md #2). Every method here runs on the SW main (STA) thread (the
+    /// SolidWorksClient Protocol — never to an arbitrary SolidWorks API call.
+    /// Every method here runs on the SW main (STA) thread (the
     /// Dispatcher guarantees this), so SW API calls are in-process and early-bound.
     ///
     /// <para>UNITS: the Protocol is mm / degrees; the SolidWorks API is meters /
@@ -2901,7 +2901,7 @@ namespace SolidWorksHarness.Addin.Operations
         /// <summary>Resolve a declarative FACE selector over ListFaces output — the
         /// in-add-in twin of solidworks.py::resolve_face_selector (same closed schema:
         /// filter geom/body/normal_axis/axis+at|min|max/area, sort x|y|z|area, pick).
-        /// Selects among existing faces, never creates geometry (CLAUDE.md #2).</summary>
+        /// Selects among existing faces, never creates geometry.</summary>
         private List<Dictionary<string, object>> ResolveFaceSelector(JObject sel)
         {
             foreach (JProperty p in sel.Properties())
@@ -3806,7 +3806,7 @@ namespace SolidWorksHarness.Addin.Operations
         /// the in-add-in twin of solidworks.py::resolve_edge_selector, so a fillet/
         /// chamfer op INSIDE execute_batch can target edges a prior op just created
         /// (the server can't pre-resolve those — they don't exist yet). Closed schema
-        /// (selects among existing edges, never creates geometry — CLAUDE.md #2).
+        /// (selects among existing edges, never creates geometry).
         /// scope: "all" (default) | "body:&lt;name&gt;" | "new"/"last_feature"
         /// (Select.LAST/NEW: edges the previous batch op created).</summary>
         private List<IEdge> ResolveSelector(IModelDoc2 model, JObject sel, out List<EdgeRec> matchedRecs)
