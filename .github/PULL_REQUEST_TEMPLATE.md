@@ -21,7 +21,7 @@
 
 - [ ] `uvx ruff@0.12.0 check src tools tests` and `uv run pytest` pass
 - [ ] Change is surgical (every changed line traces to the stated goal)
-- [ ] No customer geometry or proprietary binaries added
+- [ ] No private geometry or proprietary binaries added
 - [ ] MCP/pipe protocol and public tool names unchanged (or compatibility impact documented)
 
 ## Notes / risks

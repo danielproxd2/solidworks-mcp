@@ -95,8 +95,8 @@ from solidworks_harness.solidworks import (
 
 _CATALOG_HEADER = (
     "solidworks-harness: a local agent harness for SOLIDWORKS, served over MCP. Tools "
-    "expose explicit, deterministic operations for parts, assemblies, and "
-    "drawings. Model-changing operations should be reviewed and approved before "
+    "expose explicit, deterministic operations for parts and "
+    "assemblies. Model-changing operations should be reviewed and approved before "
     "they are applied."
 )
 

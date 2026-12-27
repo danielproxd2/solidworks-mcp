@@ -1,21 +1,20 @@
 # Contributing to solidworks-harness
 
-Thanks for your interest. This is an early-stage, pre-product project; opening an
-issue to discuss a change before a large PR is appreciated.
+Thanks for your interest. This is an early-stage project; please open an issue to discuss a
+large change before you start.
 
-> **Note on scope.** SolidWorks is proprietary and is not included with this
-> project. Much of the codebase can only be exercised end-to-end on Windows with a
-> licensed SolidWorks install, but the server also runs without it against an
-> in-memory mock — see below.
+> [!NOTE]
+> Live operations can only be tested on Windows with a licensed SOLIDWORKS installation. The
+> automated tests run on any system without it.
 
 ## Repository components
 
 Treat these as separate but connected components:
 
-| Component | Path | Language | Runs without SolidWorks? |
-|---|---|---|---|
-| MCP tool server | `src/solidworks_harness/` | Python ≥ 3.10 | Yes (mock backend) |
-| In-process SolidWorks add-in | `addin/` | C# / .NET Framework 4.8 | No (needs Windows + SolidWorks) |
+| Component | Path | Language |
+|---|---|---|
+| MCP tool server | `src/solidworks_harness/` | Python 3.10 or newer |
+| Add-in that runs inside SOLIDWORKS | `addin/` | C# / .NET Framework 4.8 |
 
 ## Development setup
 
@@ -25,36 +24,29 @@ cd solidworks-harness
 uv sync
 ```
 
-Develop against the mock on any OS:
-
-```bash
-SOLIDWORKS_HARNESS_USE_MOCK=1 uv run solidworks-harness
-```
-
-Copy `.env.example` to `.env` for local configuration. `pywin32` (the live COM
-backend) installs only on Windows via the `platform_system=='Windows'` marker.
+`.env.example` lists the settings. `pywin32`, which the COM backend needs, is installed only on
+Windows.
 
 ## Validating changes
 
 ```bash
 uvx ruff@0.12.0 check src tools tests          # lint
 uv run python -m compileall -q src tools       # compile check
-uv run pytest                                  # tests, against the mock
-SOLIDWORKS_HARNESS_USE_MOCK=1 uv run solidworks-harness   # server loads against the mock
+uv run pytest                                  # tests, without SOLIDWORKS
 ```
 
 `tools/addin_ping.py` requires a live SolidWorks install with the add-in enabled
 and must be run explicitly.
 
 **Do not claim SolidWorks integration is tested unless you actually ran it against a
-compatible SolidWorks install.** The mock proves protocol/logic, not live COM behavior.
+compatible SolidWorks install.** Passing tests do not show that a COM call works.
 
 ## Adding a new MCP tool (the pipeline)
 
 1. Add the method to the `SolidWorksClient` Protocol in `solidworks.py`.
-2. Implement it on `MockSolidWorksClient` (deterministic fake).
-3. Implement it on `WinComSolidWorksClient` — verify COM constants against the
+2. Implement it on `WinComSolidWorksClient` — verify COM constants against the
    swconst typelib; some methods need DISPID + `_oleobj_.InvokeTypes`.
+3. Implement it on `MockSolidWorksClient`, the in-memory client the tests use.
 4. Expose it as `@mcp.tool()` in `server.py`. The catalog regenerates automatically.
 5. Add its name to one group in `tool_policy.py` (and to `DESTRUCTIVE` if it can lose
    work). The server does not start with an unclassified tool.
@@ -72,7 +64,7 @@ adapter in `src/solidworks_harness/addin_client.py`.
   tree, features by type, and pass the document's own names through.
 - **Surgical changes.** Every changed line should trace to the stated goal. Prefer the
   minimum change that solves the problem.
-- **No customer geometry in the repo.** Use synthetic fixtures only. `.sldprt` /
+- **No private geometry in the repo.** Use synthetic fixtures only. `.sldprt` /
   `.sldasm` / `.slddrw` / `.STEP` are gitignored.
 - **Don't commit proprietary SolidWorks binaries** (interop DLLs, etc.). Reference
   them from the local install per `addin/README.md`.

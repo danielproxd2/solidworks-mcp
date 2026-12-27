@@ -1,6 +1,6 @@
 # Deployment guide
 
-This guide covers installation and operation of the core solidworks-harness stdio server. It also explains the optional in-process add-in.
+How to install, configure, check, update and remove solidworks-harness, with or without the optional C# add-in.
 
 > [!IMPORTANT]
 > SOLIDWORKS is proprietary software and is not distributed with solidworks-harness. Live operation requires a licensed local installation. solidworks-harness is an independent project and is not affiliated with, endorsed by, or sponsored by Dassault Systèmes or SOLIDWORKS.
@@ -11,11 +11,8 @@ solidworks-harness selects one backend when the server process starts:
 
 | Backend | Environment | Use case |
 |---|---|---|
-| pywin32 COM | Default | Live operation on the Windows workstation running SOLIDWORKS. |
-| Mock | `SOLIDWORKS_HARNESS_USE_MOCK=1` | Development and tests without SOLIDWORKS. State is in memory and no CAD document is changed. |
-| C# add-in | `SOLIDWORKS_HARNESS_USE_ADDIN=1` | Opt-in local named-pipe bridge to an add-in loaded inside SOLIDWORKS. Unported methods fall back to pywin32 COM. |
-
-Do not set both backend variables. The mock takes precedence in the current startup logic, which can hide an intended add-in configuration.
+| COM | Default | Controls the SOLIDWORKS running on the same Windows computer, from the server process. |
+| C# add-in | `SOLIDWORKS_HARNESS_USE_ADDIN=1` | Runs supported operations inside SOLIDWORKS, over a local named pipe, and uses COM for the rest. |
 
 ## Prerequisites
 
@@ -24,7 +21,7 @@ Core server:
 - Python 3.10 or newer.
 - [`uv`](https://docs.astral.sh/uv/).
 - A local MCP client that supports stdio servers.
-- For live use: Windows, a licensed SOLIDWORKS installation, and permission to run local Python processes.
+- Windows, a licensed SOLIDWORKS installation, and permission to run local Python processes.
 
 The repository does not claim compatibility with a particular SOLIDWORKS release. The live backend depends on the COM API exposed by the installed release. Verify the operations you need on a non-production document.
 
@@ -32,12 +29,12 @@ Optional components:
 
 - The C# add-in requires the .NET SDK to build, .NET Framework 4.8 at runtime, and access to the SOLIDWORKS interop assemblies installed on the workstation.
 
-## Install the core server
+## Install the server
 
 From a terminal:
 
 ```bash
-git clone <repository-url> solidworks-harness
+git clone https://github.com/danielproxd2/solidworks-harness.git
 cd solidworks-harness
 uv sync
 ```
@@ -70,20 +67,9 @@ Consult the MCP client's documentation for its configuration file location and s
 
 No model-provider API key is required by the core MCP server. Configure any provider credential in the MCP client according to that provider's security guidance.
 
-### Mock configuration
+### Default (COM) configuration
 
-Add `SOLIDWORKS_HARNESS_USE_MOCK=1` to the MCP server process environment using the syntax supported by the client. From PowerShell, a direct smoke run is:
-
-```powershell
-$env:SOLIDWORKS_HARNESS_USE_MOCK = "1"
-uv run solidworks-harness
-```
-
-The server communicates over standard input/output, so it waits silently when no MCP client sends a request.
-
-### Default live COM configuration
-
-1. Remove `SOLIDWORKS_HARNESS_USE_MOCK` and `SOLIDWORKS_HARNESS_USE_ADDIN` from the server environment.
+1. Leave `SOLIDWORKS_HARNESS_USE_ADDIN` unset.
 2. Start SOLIDWORKS.
 3. Open a part or assembly.
 4. Restart the MCP client so it starts a new server process.
@@ -122,7 +108,6 @@ Core backend variables:
 
 | Variable | Effect |
 |---|---|
-| `SOLIDWORKS_HARNESS_USE_MOCK=1` | Select the in-memory mock backend. |
 | `SOLIDWORKS_HARNESS_USE_ADDIN=1` | Select the add-in bridge with COM fallback. |
 | `SOLIDWORKS_HARNESS_RECEIPT=0` | Disable the default mutation receipt added by the server. |
 | `SOLIDWORKS_HARNESS_MUTATOR_CAP` | Model changes allowed without a verification (default 120; `0` disables). |
@@ -180,12 +165,7 @@ An add-in built before the rename keeps working with the new server. To replace 
 - Start SOLIDWORKS and wait until its UI is responsive.
 - Open a part or assembly.
 - Close file, save, warning, and property dialogs that may block automation.
-- Remove `SOLIDWORKS_HARNESS_USE_MOCK` if live operation was intended.
 - Restart the MCP client after changing environment variables.
-
-### `verify_setup` reports mock mode unexpectedly
-
-`SOLIDWORKS_HARNESS_USE_MOCK=1` is still present in the inherited environment or MCP client configuration. Remove it and restart the client.
 
 ### The add-in does not appear or the bridge does not respond
 

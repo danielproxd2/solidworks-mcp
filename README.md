@@ -1,32 +1,41 @@
 # solidworks-harness
 
-solidworks-harness is a local agent harness for SOLIDWORKS. It gives an AI agent typed CAD tools and holds it to a process: plans are recorded and reviewed before they run, failed batches roll back, long or failing runs stop until the model is checked, and results are verified against the live model.
+solidworks-harness is a local [MCP](https://modelcontextprotocol.io/) server that lets AI agents build, edit and check SOLIDWORKS parts and assemblies. An agent calls typed CAD tools, and the server runs them in the SOLIDWORKS session open on your Windows computer.
 
-Agents connect over the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/). The harness does not include an agent or a model: you bring those.
+The project does not include an agent, a model or SOLIDWORKS. You connect any MCP client that supports local stdio servers, and you need a licensed SOLIDWORKS installation.
 
 > [!NOTE]
 > This project was called MCP_CAD (`solidworks-mcp`). Existing setups keep working for now; see [Upgrading from MCP_CAD](docs/DEPLOYMENT.md#upgrading-from-mcp_cad).
 
-The core server communicates over standard input/output and can be used by any MCP client that supports local stdio servers. It does not require a particular model provider.
+## What an agent can do
 
-> [!IMPORTANT]
-> SOLIDWORKS is proprietary software and is not included with solidworks-harness. A licensed local installation is required for live CAD operation. This project is independent and is not affiliated with, endorsed by, or sponsored by Dassault Systèmes or SOLIDWORKS.
+| Area | Tools cover |
+|---|---|
+| Parts | Sketches, extrudes, revolves, sweeps, lofts, cuts, holes, fillets, chamfers, shells, patterns, mirrors, sheet metal |
+| Editing | Dimensions, global variables, configurations, materials, and direct edits to faces and bodies, including imported STEP files |
+| Assemblies | Inserting, placing and mating components, suppression, recorded assembly plans |
+| Inspection | Features, faces, edges, dimensions, mass, size, images of the model |
+| Checks | Compares a finished part or assembly with the values you expect |
+| Many files | Custom properties, exports, rebuild and interference checks, and parts lists across a folder |
+| Reuse | A local, searchable index of your parts, and links to online part catalogs |
 
-## What is included
+`list_capabilities` returns the exact tools of the version you run. [docs/TOOLS.md](docs/TOOLS.md) describes them.
 
-- A Python MCP server built with FastMCP.
-- A constrained `SolidWorksClient` protocol with three execution backends.
-- Part, assembly, configuration, drawing, inspection, and verification tools.
-- Direct editing of faces and bodies, lofts, splines, sheet metal, and STEP import.
-- Run limits, rejected unknown arguments, and read-only or destructive marks on every tool.
-- Record-review-run plans for repeatable assembly, batch, and macro workflows.
-- A local part index for reuse-oriented searches.
-- A deterministic in-memory mock for development without SOLIDWORKS.
-- An optional C# in-process add-in backend.
+## How it keeps a run under control
 
-Call the MCP tool `list_capabilities` for the authoritative runtime tool inventory. See [docs/TOOLS.md](docs/TOOLS.md) for detailed tool documentation.
+- **Fixed tools.** An agent can only call the listed operations. Free-form VBA is off unless you turn it on.
+- **Strict arguments.** A misspelled or unknown argument is refused before anything runs.
+- **Batches undo themselves.** If one step of an `execute_batch` call fails, the whole batch is rolled back.
+- **Run limits.** After 120 model changes or 60 minutes without a check, or 6 failures in a row, further changes are refused until the agent looks at the model.
+- **Readback.** Feature tools return the feature count read from the model, and the `verify_*` tools compare the result with the values you give.
+- **Plans you can review.** Assembly, batch and macro jobs are recorded first and run in a separate call.
+- **Marked tools.** Every tool is marked as read-only or destructive, so your client can decide when to ask you.
 
-## Measured performance
+The server does not ask for approval itself. That is up to your MCP client.
+
+## Examples
+
+### CADGenBench part
 
 Total time and model cost to model one practice part from its 2D drawing with an AI agent:
 
@@ -46,134 +55,101 @@ The current version building that part, captured in SOLIDWORKS from the files sa
 
 The part comes from the [CADGenBench](https://huggingface.co/datasets/HuggingAI4Engineering/cadgenbench-data) dataset, licensed under [ODC-BY 1.0](https://opendatacommons.org/licenses/by/1-0/), with CAD geometry sourced from Mecado.
 
-## Execution backends
+### Boeing 747-400
 
-| Backend | Selection | Platform and purpose |
+An AI agent (Claude Opus 5.6) built this 1:100 model from the drawing and dimensions Boeing [publishes for airport planning](https://www.boeing.com/commercial/airports/plan-manuals), using the default COM backend and SOLIDWORKS 2026:
+
+| | | |
+|:---:|:---:|:---:|
+| <img src="docs/images/747-1-sections.jpg" width="270" alt="Cross-sections of an aircraft body on parallel planes, from nose to tail"><br>1. 35 body cross-sections | <img src="docs/images/747-2-body.jpg" width="270" alt="Solid aircraft body with a fairing underneath"><br>2. Body and belly fairing | <img src="docs/images/747-3-wings.jpg" width="270" alt="Swept wings on their reference planes"><br>3. Wings and winglets |
+| <img src="docs/images/747-4-engine.jpg" width="270" alt="Engine cowl with vanes inside"><br>4. Engine, used four times | <img src="docs/images/747-5-assembly.jpg" width="270" alt="Complete grey aircraft with engines and landing gear"><br>5. Assembly | <img src="docs/images/747-6-painted.jpg" width="270" alt="The same aircraft with a white body, dark tail and orange winglets"><br>6. Colored |
+
+| | Model at full size | Boeing drawing |
 |---|---|---|
-| Mock | `SOLIDWORKS_HARNESS_USE_MOCK=1` | In-memory development and automated tests. Does not open or modify SOLIDWORKS files. |
-| pywin32 COM | Default | Live Windows backend. Drives a running local SOLIDWORKS process out of process through COM. |
-| C# add-in | `SOLIDWORKS_HARNESS_USE_ADDIN=1` | Opt-in Windows backend. Routes implemented operations to the in-process add-in through a local named pipe and falls back to pywin32 COM for operations not yet ported. |
+| Length | 70.65 m | 70.67 m |
+| Wingspan | 64.92 m | 64.92 m |
 
-The public tool surface uses millimetres for lengths and degrees for angles. Conversion to SOLIDWORKS-native units occurs at the backend boundary.
+- It has 11 different parts, 29 components and 85 mates, and passes `verify_assembly_report`.
+- Of 2,515 points compared along the drawing's outlines, half are within 0.5 in at full size, 95% within 9.2 in, and the worst is 16 in off.
+- The final build took 26 minutes in SOLIDWORKS: 5 for the parts and 21 for the assembly. That leaves out the trial builds before it and the agent's own time, which was not measured.
+- The wing profile, engine interior and fairings are not in the public drawing and are approximate. The colors are made up and were set with a separate script, because the harness has no color tool.
 
-Some inputs accept localized SOLIDWORKS entity names, such as the default planes. This is a compatibility feature for installations using different UI languages; the project documentation and API guidance use neutral English.
+## Limits
+
+- It does not create drawings. It can open drawing files, set their properties and export them.
+- Assembly tools work on the top level, not inside sub-assemblies.
+- Features and components cannot be deleted. Components can be suppressed, features can be rolled back, and `delete_faces` can remove geometry by healing the faces around it.
+- The folder-wide batch operations and VBA macros have not all been tested on a live SOLIDWORKS installation. Try them on copies.
+- A check covers only the values you give it. It does not prove that a design is correct.
 
 ## Requirements
 
-For the core MCP server:
+- Windows with a licensed local SOLIDWORKS installation
+- Python 3.10 or newer
+- [`uv`](https://docs.astral.sh/uv/)
+- An MCP client that supports local stdio servers
 
-- Python 3.10 or newer.
-- [`uv`](https://docs.astral.sh/uv/) for the documented environment and run commands.
-- An MCP client that can start a local stdio server.
-- Windows, a licensed local SOLIDWORKS installation, and `pywin32` for live operation.
+## Quick start
 
-macOS and Linux can run the mock backend for development, but cannot use the live COM backends.
+1. Get the code and install it:
 
-## Install
+   ```powershell
+   git clone https://github.com/danielproxd2/solidworks-harness.git
+   cd solidworks-harness
+   uv sync
+   ```
 
-Clone the repository, then install the core server:
+2. Add the server to your MCP client. The file and its exact format depend on the client; this is a common form:
 
-```bash
-git clone <repository-url> solidworks-harness
-cd solidworks-harness
-uv sync
-```
+   ```json
+   {
+     "mcpServers": {
+       "solidworks-harness": {
+         "command": "uv",
+         "args": ["run", "solidworks-harness"],
+         "cwd": "C:\\path\\to\\solidworks-harness"
+       }
+     }
+   }
+   ```
 
-Start the server directly in mock mode to confirm that the Python entry point loads:
+3. Start SOLIDWORKS, then restart the MCP client.
+4. Ask the agent to run `verify_setup`. It reports whether SOLIDWORKS is connected. A warning that no document is open is normal.
 
-```bash
-SOLIDWORKS_HARNESS_USE_MOCK=1 uv run solidworks-harness
-```
+The server needs no model-provider API key. [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers settings, troubleshooting, updates and removal.
 
-PowerShell equivalent:
+## Two ways to connect
 
-```powershell
-$env:SOLIDWORKS_HARNESS_USE_MOCK = "1"
-uv run solidworks-harness
-```
+| Backend | How to select it | How it works |
+|---|---|---|
+| COM | Default | Controls SOLIDWORKS from the server process through its COM API. |
+| C# add-in | `SOLIDWORKS_HARNESS_USE_ADDIN=1` | Runs supported operations inside SOLIDWORKS and uses COM for the rest. You build and register it yourself; see [addin/README.md](addin/README.md). |
 
-The process waits for MCP messages on standard input. It is normal for it to appear idle when launched without an MCP client.
+Lengths are in millimetres and angles in degrees. Default planes are recognized in any SOLIDWORKS interface language.
 
-## Configure an MCP client
+## Privacy and safety
 
-Configure your client to run `uv run solidworks-harness` with this repository as its working directory. The exact configuration location and property names depend on the client. A common stdio-server shape is:
+- The server runs on your computer and collects no usage data.
+- Your MCP client and its model provider may receive tool arguments, results, file names and images of the model. Check their settings before using confidential designs.
+- Tools can change and overwrite files. Work on copies until you trust a workflow, and keep backups.
+- VBA macros are off by default. Turning them on with `SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1` lets an agent run any code your Windows account can run.
 
-```json
-{
-  "mcpServers": {
-    "solidworks-harness": {
-      "command": "uv",
-      "args": ["run", "solidworks-harness"],
-      "cwd": "C:\\path\\to\\solidworks-harness"
-    }
-  }
-}
-```
+## Documentation
 
-For a development session without SOLIDWORKS, add `SOLIDWORKS_HARNESS_USE_MOCK=1` using the environment-variable syntax supported by your MCP client. Do not put model-provider API keys in the solidworks-harness server configuration; the core server does not need one.
+| Document | What it covers |
+|---|---|
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Installation, settings, troubleshooting, updates and removal |
+| [docs/DESIGN_GUIDE.md](docs/DESIGN_GUIDE.md) | How to build and check parts and assemblies |
+| [docs/TOOLS.md](docs/TOOLS.md) | Tool arguments, results and limits |
+| [docs/AUTOMATION_LANE.md](docs/AUTOMATION_LANE.md) | Jobs across many files, and their status |
+| [docs/MACRO_GUIDE.md](docs/MACRO_GUIDE.md) | Writing and checking VBA macros |
+| [docs/OPEN_RESOURCE_LANE.md](docs/OPEN_RESOURCE_LANE.md) | Finding standard parts in online catalogs |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | How the code is organized |
+| [addin/README.md](addin/README.md) | Building and registering the C# add-in |
+| [CHANGELOG.md](CHANGELOG.md) | Changes and measured performance |
 
-Restart the MCP client after changing its server configuration. Then invoke:
-
-1. `list_capabilities` to confirm tool discovery.
-2. `verify_setup` to identify the active backend and check the SOLIDWORKS connection.
-
-An inactive-document warning from `verify_setup` is expected when no part or assembly is open.
-
-## Live SOLIDWORKS setup
-
-1. Install the project on the Windows workstation that runs SOLIDWORKS.
-2. Make sure `SOLIDWORKS_HARNESS_USE_MOCK` is not set.
-3. Start SOLIDWORKS and open a part or assembly.
-4. Start or restart the MCP client.
-5. Invoke `verify_setup`.
-
-The default live path is the out-of-process pywin32 COM backend. The C# add-in is optional; see [addin/README.md](addin/README.md) for build, registration, verification, and removal instructions.
-
-## Privacy and safety boundary
-
-solidworks-harness runs locally and exposes a bounded set of CAD operations; it does not itself provide a hosted model service. However, an MCP client or model provider may receive prompts, tool arguments, tool results, captured images, filenames, metadata, or other context that the client chooses to send. Review the client and provider configuration before using confidential designs.
-
-The server does not make every operation read-only. Use source control or normal CAD backups, review tool calls, and test unfamiliar workflows on copies. Approval behavior is controlled by the MCP client or agent loop; do not assume every third-party MCP client will request confirmation before a mutating call. The server marks each tool as read-only or destructive so a client can decide.
-
-Arbitrary VBA execution is disabled by default. Enabling it with
-`SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1` accepts code-execution risk; source review and
-token scanning are not a sandbox.
-
-## Development
-
-Lint, test, and confirm the mock backend loads:
-
-```bash
-uv sync
-uvx ruff@0.12.0 check .
-uv run pytest
-SOLIDWORKS_HARNESS_USE_MOCK=1 uv run solidworks-harness
-```
-
-`tools/addin_ping.py` requires a live SOLIDWORKS session with the add-in enabled and must be run explicitly.
-
-When adding a CAD operation, keep the protocol seam aligned:
-
-1. Add the method to `SolidWorksClient`.
-2. Implement deterministic mock behavior.
-3. Implement the pywin32 COM behavior.
-4. If appropriate, add or port the operation in the C# add-in.
-5. Expose the operation as an MCP tool and classify it in `tool_policy.py`.
-6. Add a test.
-
-Useful references:
-
-- [docs/TOOLS.md](docs/TOOLS.md) — tool arguments, results, and workflows.
-- [docs/DESIGN_GUIDE.md](docs/DESIGN_GUIDE.md) — part and assembly build/verification workflow.
-- [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — installation, configuration, troubleshooting, updates, and removal.
-- [addin/README.md](addin/README.md) — optional in-process backend.
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — component boundaries and runtime flow.
-- [CHANGELOG.md](CHANGELOG.md) — changes and measured performance.
-- [CONTRIBUTING.md](.github/CONTRIBUTING.md) — development and pull-request guidance.
-- [SECURITY.md](.github/SECURITY.md) — private reporting and security boundaries.
-- [NOTICE](NOTICE) — trademark and third-party dependency notices.
+To contribute, see [CONTRIBUTING.md](.github/CONTRIBUTING.md). Report security problems as described in [SECURITY.md](.github/SECURITY.md).
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE). Third-party
-components retain their own licenses — see [`NOTICE`](NOTICE).
+[Apache License 2.0](LICENSE). SOLIDWORKS is a trademark of Dassault Systèmes; this project is independent and not affiliated with them. See [NOTICE](NOTICE) for trademarks and third-party components.

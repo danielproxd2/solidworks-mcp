@@ -1,33 +1,39 @@
-# solidworks-harness Tools Reference
+# Tool reference
 
-Per-tool documentation for the MCP tools exposed by `solidworks-harness` (call `list_capabilities()` for the authoritative live count and list — prose counts drift). Use this as the canonical reference when:
+What each tool takes, returns and cannot do. `list_capabilities()` returns the exact tools of the version you run. The descriptions the server sends to the MCP client are the final word on behavior; this document adds detail that would be too long there.
 
-- An LLM session needs to pick the right tool for a user intent.
-- A user is debugging why an operation did not behave as expected.
-- A developer is adding a new tool and wants to match the existing patterns.
-
-The authoritative source for tool behavior is `src/solidworks_harness/server.py` (the `@mcp.tool()` decorators) and `src/solidworks_harness/solidworks.py` (the Protocol + implementations). This document mirrors what's there and adds workflow context that doesn't fit in a docstring.
-
-**For programmatic access:** call `list_capabilities()` from any MCP session — it returns the live structured catalog.
+Read [Conventions](#conventions) first: it covers units, names, errors, run limits and batches for every tool.
 
 ---
 
-## Tool lanes (where to look)
+## Where to look
 
-The tools are grouped by function:
+| Task | Tools | Section |
+|---|---|---|
+| See what is open | `verify_setup`, `get_active_part_info`, `get_active_assembly_info` | [1](#1-catalog), [2](#2-part--assembly-info) |
+| Build a part | Sketch, reference geometry and feature tools; composites for common shapes | [7](#7-sketches) to [9](#9-features), [11](#11-composites--one-call-helpers) |
+| Change a part | `list_dimensions`, `modify_dimension`, direct editing | [2](#2-part--assembly-info), [9](#9-features) |
+| Make sizes of one part | `build_variant_family`, global variables, expressions in profiles | [6](#6-configurations) |
+| Build an assembly | `insert_component`, mates, `record_assembly_plan` | [3](#3-components), [4](#4-mates) |
+| Check the result | `verify_build_report`, `verify_assembly_report`, `capture_views` | [10](#10-inspection), [4](#4-mates) |
+| Work on many files | `record_batch_job`, `run_batch_job` | [Batch automation](#batch-automation-lane-cross-file) |
+| Reuse parts | `build_part_index`, `query_part_library`, `search_part_catalog` | [13](#13-pdm-lite--local-part-library) |
 
-1. **Automation / batch** — many-file custom-property, export, health, and BOM operations over a fileset via `record_batch_job` → `run_batch_job`. The optional **macro/codegen lane** (`record_macro_job` → `run_macro_job`) executes arbitrary VBA via `RunMacro2` and carries substantially greater risk. COM legs are host-unverified unless noted. See `docs/AUTOMATION_LANE.md`.
-2. **Assembly orchestration + configurations** — skeleton/insert/mate, `record_assembly_plan` → `run_assembly_plan`, configurations. The shipped substrate (see `DESIGN_GUIDE.md`).
-3. **Part design (substrate)** — sketch / extrude / cut / pattern primitives + `build_*` composites (see `DESIGN_GUIDE.md`).
-4. **Variant families** — `build_variant_family` + expression-driven profile coordinates (one solved design replays at any size).
-5. **Library reuse** — `build_part_index` → `query_part_library`.
-6. **Verification** — `verify_build_report`, `get_feature_inventory`, `list_faces` / `list_edges`, `capture_views`.
-7. **Legacy: generate-from-spec** — `record_drawing_spec` → `compile_feature_plan_from_drawing_spec` → `run_feature_plan`. Builds a part from a structured spec and enforces its `internal_features`. The retired `render_pdf_page` tool is not part of the current surface.
+## Building from a recorded specification
 
-### Legacy generate-from-spec workflow
+An optional path for a part read from a drawing or written specification: record the reading, compile it into steps, then run the steps in one call.
+
+- `record_drawing_spec(source, interpretation, archetype, dimensions=None, features=None, internal_features=None, views=None, assumptions=None, missing_dimensions=None, confidence=None, notes=None)`
+- `compile_feature_plan_from_drawing_spec(drawing_spec_id)`
+- `run_feature_plan(feature_plan_id, override_low_confidence=False, override_unmodeled_internal=False)`
+
+What each step does:
 
 - `record_drawing_spec` stores a structured interpretation as local data: source, archetype, grounded/derived/assumed/missing dimensions, features, `internal_features` (typed bores/grooves/threads), assumptions, confidence.
-- `compile_feature_plan_from_drawing_spec` converts supported archetypes (`axisymmetric_revolved`, `extruded_closed_profile`, `plate_hole_pattern`; else `custom` with explicit feature `tool` entries) into auditable MCP tool steps without mutating SolidWorks; `run_feature_plan` executes the compiled plan in one approved pass.
+- `compile_feature_plan_from_drawing_spec` converts supported archetypes (`axisymmetric_revolved`, `extruded_closed_profile`, `plate_hole_pattern`; else `custom` with explicit feature `tool` entries) into auditable MCP tool steps without mutating SOLIDWORKS; `run_feature_plan` executes the compiled plan in one approved pass.
+
+### Reading a verification report
+
 - `verify_build_report` combines bbox, optional mass/volume, optional feature count, optional renders (`capture_view_names=[...]` returns them INLINE — the report JSON plus one image block per view, in one result), and — when a spec carries `internal_features` — an `internal_features_check` reconciling each recorded bore/groove against the built feature tree (matched / mismatched / missing). It also returns `occluded_features`: every cut whose interior an iso render can't see, labeled `confirmed-by-geometry` (a through bore corroborated by a cylindrical face) or `UNVERIFIED-by-render` (a blind/occluded bottom — needs a section render). Advisory: never flips `ok`. Build fidelity, not interpretation. `get_feature_inventory` (§10) is the one-shot whole-tree version.
 - `verify_build_report(compact=True)` (the default) omits null/empty fields and, on a clean part (no cuts, no recorded internals, every check passing), the constant `caveats` / `occluded_features` / `recommended_section_views` blocks and a passing `bbox_check`'s caveats — an absent key means empty / not applicable. `bores` lists identical holes once, with `count` and `centers_mm`, and leaves out internal fillets and rounded corners; `get_feature_inventory` does the same. `compact=False` returns the full report; the report registry always keeps the full one.
 - `verify_build_report` returns `verdict`: `PASS` / `FAIL` (`ok` true / false), or `NOT_CHECKED` with `ok: null` when no expected value was given. `NOT_CHECKED` is a readback, not a pass. `expected_volume_mm3` is a rough check that never decides the verdict: given without a size it is reported as `volume_check`, and on its own the verdict stays `NOT_CHECKED`. `verify_assembly_report` uses the same verdicts; only an empty assembly with no expectation is `NOT_CHECKED`.
@@ -38,9 +44,9 @@ The tools are grouped by function:
 
 Tools that replace throwaway scripts while a part is being built:
 
-- **`profile_properties(segments, variables=None, depth_mm=None, revolve_axis=None)`** — read-only, no SolidWorks. Exact area / centroid / perimeter / bbox of a closed profile in the `build_closed_profile` segment format (true arcs), extrude volume (`depth_mm`) or 360° revolve volume by Pappus (`revolve_axis={axis, at_mm}`, `at_mm` required). Two-segment loops (line + arc D-shape, two-arc circle) are valid here, unlike the `build_*` composites (≥3). A self-computed number is a consistency check, not proof — source-given numbers gate.
+- **`profile_properties(segments, variables=None, depth_mm=None, revolve_axis=None)`** — read-only, no SOLIDWORKS. Exact area / centroid / perimeter / bbox of a closed profile in the `build_closed_profile` segment format (true arcs), extrude volume (`depth_mm`) or 360° revolve volume by Pappus (`revolve_axis={axis, at_mm}`, `at_mm` required). Two-segment loops (line + arc D-shape, two-arc circle) are valid here, unlike the `build_*` composites (≥3). A self-computed number is a consistency check, not proof — source-given numbers gate.
 - **Expressions** (`variables` in profiles and batches) accept `sqrt, sin, cos, tan, asin, acos, atan, atan2, hypot, radians, degrees, abs, min, max` and `pi` (radians), on a strict whitelist. An expression is ≤500 chars; every literal, variable and intermediate result must be finite; overflow/recursion is a clean error (in a batch: an in-band `ok:false`, nothing applied).
-- **`execute_batch(variables=…, ops_path=…, ops_sha256=…)`** — numeric op args may be expressions over `variables` (resolved before pre-flight, so every backend receives plain numbers); `ops_path` loads the op list from an ABSOLUTE, local `.json` file (no UNC / `\\?\` / `\\.\` / `\??\`; a list or `{"ops": [...]}`, ≤5 MB; exactly one of `ops`/`ops_path`). The approver sees only the path, so every result from an `ops_path` call (success or failure) carries `ops_loaded: {path, sha256, count, tools}`. `ops_sha256` (only together with `ops_path`) pins the approved bytes: if the file's sha256 differs, the call returns `{ok:false, error, applied:0, ops_loaded}` before the ops' expressions are resolved, before pre-flight and before any SolidWorks call — nothing runs; re-preview and re-approve. The summary includes `volume_mm3` (or `sketch_open` when a sketch is still open); `verify="none"` skips all the summary reads, the mass read included.
+- **`execute_batch(variables=…, ops_path=…, ops_sha256=…)`** — numeric op args may be expressions over `variables` (resolved before pre-flight, so every backend receives plain numbers); `ops_path` loads the op list from an ABSOLUTE, local `.json` file (no UNC / `\\?\` / `\\.\` / `\??\`; a list or `{"ops": [...]}`, ≤5 MB; exactly one of `ops`/`ops_path`). The approver sees only the path, so every result from an `ops_path` call (success or failure) carries `ops_loaded: {path, sha256, count, tools}`. `ops_sha256` (only together with `ops_path`) pins the approved bytes: if the file's sha256 differs, the call returns `{ok:false, error, applied:0, ops_loaded}` before the ops' expressions are resolved, before pre-flight and before any SOLIDWORKS call — nothing runs; re-preview and re-approve. The summary includes `volume_mm3` (or `sketch_open` when a sketch is still open); `verify="none"` skips all the summary reads, the mass read included.
 - **`create_circle(circles=[[cx, cy, r], …])`** — several circles in one call/sketch; validated before drawing (a non-finite center/radius or a non-positive radius is rejected before the backend — single-circle calls too); a partial failure says how many landed and why.
 - **`new_part(material=…)`** — applies the material right after creation via the alias-aware path; on failure the part still exists and the result carries `material_error`.
 
@@ -54,32 +60,27 @@ Tools that replace throwaway scripts while a part is being built:
 
 ### Units
 
-- **Lengths**: millimeters (mm) at the Protocol surface. Conversion to meters happens *only* inside `WinComSolidWorksClient` via `_M_PER_MM = 0.001` (`solidworks.py:71`).
-- **Angles**: degrees at the Protocol surface. Conversion to radians happens at the COM boundary. The set of dimension parameters that are stored as angles by SolidWorks is `_ANGLE_DIM_PARAMS` (`solidworks.py:106`): `(Revolution, D1)`, `(CutRevolve, D1)`, `(Chamfer, D2)`, `(Extrusion, D2)`, `(Cut-Extrude, D2)`.
+- **Lengths**: millimeters (mm) at the Protocol surface. Conversion to meters happens *only* inside `WinComSolidWorksClient` via `_M_PER_MM = 0.001`.
+- **Angles**: degrees at the Protocol surface. Conversion to radians happens at the COM boundary. The set of dimension parameters that are stored as angles by SOLIDWORKS is `_ANGLE_DIM_PARAMS`: `(Revolution, D1)`, `(CutRevolve, D1)`, `(Chamfer, D2)`, `(Extrusion, D2)`, `(Cut-Extrude, D2)`.
 
-### Plane names — SolidWorks UI-locale aliases
+### Plane names — SOLIDWORKS UI-locale aliases
 
-Tools that accept plane names (`create_sketch`, `create_reference_plane`, `mirror_feature`, `build_rectangular_pocket`, `build_flange_boss`, `add_bolt_circle`) take the English aliases `front`, `top` and `right`. These are found by their place in the feature tree, so they work in every UI language; the plane's own name, as SolidWorks shows it, works too.
+Tools that accept plane names (`create_sketch`, `create_reference_plane`, `mirror_feature`, `build_rectangular_pocket`, `build_flange_boss`, `add_bolt_circle`) take the English aliases `front`, `top` and `right`. These are found by their place in the feature tree, so they work in every UI language; the plane's own name, as SOLIDWORKS shows it, works too.
 
 User-created reference planes return as `Plane1`, `Plane2`, … (or that install's word for it) and are accepted everywhere a default-plane name is.
 
 ### Sketch primitive center coords — dual input
 
-`create_circle` and `create_arc` accept either the short form (`cx_mm`, `cy_mm` — historical) or the long form (`center_x_mm`, `center_y_mm` — matches the composites: `add_bolt_circle`, `build_rectangular_pocket`, `build_flange_boss`, `build_threaded_boss`). The long form is kwarg-only. Pass one name per axis; passing both raises `ValueError`. The Mock / WinCom layer still receives the canonical `cx_mm`/`cy_mm` — the alias is resolved in the server wrapper only.
+`create_circle` and `create_arc` accept either the short form (`cx_mm`, `cy_mm` — historical) or the long form (`center_x_mm`, `center_y_mm` — matches the composites: `add_bolt_circle`, `build_rectangular_pocket`, `build_flange_boss`, `build_threaded_boss`). The long form is kwarg-only. Pass one name per axis; passing both raises `ValueError`. 
 
 | Short (positional or kwarg) | Long (kwarg-only alias) |
 |---|---|
 | `cx_mm` | `center_x_mm` |
 | `cy_mm` | `center_y_mm` |
 
-```python
-create_circle(0, 0, 4.25)                                  # short, positional
-create_circle(center_x_mm=0, center_y_mm=0, radius_mm=4.25)  # long
-```
-
 ### View names for `capture_views` — aliases
 
-`capture_views` accepts both short and long spellings of the standard SolidWorks views. The captured PNG basename echoes the user-passed key, so `views=["isometric"]` writes `isometric.png` (same camera as `iso.png`; the alias only affects the lookup).
+`capture_views` accepts both short and long spellings of the standard SOLIDWORKS views. The captured PNG basename echoes the user-passed key, so `views=["isometric"]` writes `isometric.png` (same camera as `iso.png`; the alias only affects the lookup).
 
 | Short | Long |
 |---|---|
@@ -93,7 +94,7 @@ The default-views tuple stays `("iso", "front", "top", "right")` — adding alia
 
 ### Localized SOLIDWORKS identifiers
 
-SOLIDWORKS names features in the language of its UI. The examples here use the
+SOLIDWORKS names features in the language of its UI. This reference uses the
 English names (`Boss-Extrude1`, `Cut-Extrude1`, `Fillet1`, `Chamfer1`, `Sketch1`,
 `Plane1`, `Axis1`, `Mirror1`); another install returns its own. Pass returned
 names back verbatim; do not translate or synthesize them.
@@ -103,29 +104,25 @@ names back verbatim; do not translate or synthesize them.
 Errors are plain English. User-visible errors describe the SOLIDWORKS UI
 operation rather than exposing raw COM method names.
 
-Example:
-
-```
-Could not save 'Part1' to 'C:\bogus\path.SLDPRT'. Check: the extension matches the doc type (.SLDPRT/.SLDASM/.SLDDRW), the folder is writable, and the file isn't open elsewhere.
-```
-
-An in-band batch runtime failure (`execute_batch`'s rolled-back `{ok: false, error: …}`) carries the error as `{"type": <exception type>, "message": <English text>}` — the same shape on every backend (mock, COM, add-in). A pre-flight or `ops_sha256` refusal (nothing applied) carries `error` as a plain English string.
+An in-band batch runtime failure (`execute_batch`'s rolled-back `{ok: false, error: …}`) carries the error as `{"type": <exception type>, "message": <English text>}` — the same shape on every backend. A pre-flight or `ops_sha256` refusal (nothing applied) carries `error` as a plain English string.
 
 ### Mutation receipt (default ON) — `SOLIDWORKS_HARNESS_RECEIPT`
 
 By default the core part-geometry mutators — `extrude_sketch`/`extrude_cut`, `revolve_sketch`/`revolve_cut`, `sweep_sketch`/`sweep_cut`, `fillet`, `chamfer`, `shell_part`, `hole_wizard`, `linear_pattern`, `circular_pattern`, `mirror_feature` — append a `"receipt": {"feature_count": <n>}` block to their result dict. Set `SOLIDWORKS_HARNESS_RECEIPT=0` to disable. The count is read from live state (`get_active_part_info`) **after** the mutation, server-side, providing an independent per-step readback.
 
 - **The receipt IS the per-step readback.** A mid-build `get_active_part_info` call after each mutator is now redundant — check `receipt.feature_count` moved as expected and continue. Reserve separate reads for anomalies (missing receipt, unexpected count) and keep the mandatory END-of-build `verify_build_report`/render, which independently re-reads everything.
-- **`feature_count` only.** The mock bbox is a constant and a value edit (`modify_dimension`) leaves the envelope unchanged, so size carries no signal — `modify_dimension` is deliberately NOT stamped.
+- **`feature_count` only.** `modify_dimension` returns no receipt, because it does not change the count.
 - **Best-effort.** A read failure, or an active *assembly* (no part), simply yields no `receipt` and never breaks the mutation it reports — a missing receipt means read the state yourself, not that the mutation failed.
 
 For genuine multi-op work, prefer `execute_batch` / `build_part_dsl` (one round-trip + all-or-nothing rollback) or `run_feature_plan` (one deferred-rebuild pass; a failed step stops the plan and leaves the earlier steps in place, no rollback) over N separate mutator calls — it is faster and removes the multi-call cancel-and-fabricate surface.
 
-**`execute_batch` result shape.**
-- **Pre-flight:** every op is validated (allow-list + args bound to its Protocol signature) before any SolidWorks call; a bad op returns `{ok:false, failed_index, failed_tool, failed_op, error, applied:0}` with nothing applied (`error` is a plain string here). An edge `selector` with `scope` `'new'`/`'last_feature'` passes only when the batch runs in the add-in; the mock/COM loops reject it here. A batch may not change a sketch that existed before it (the rollback deletes only what the batch created): `edit_sketch` is refused, and a drawing op (lines, circles, sketch dimensions/relations...) must come after a `create_sketch` / `create_sketch_on_face` in the same batch. Change an existing sketch with single calls.
-- **`detail="summary"` (default):** `{ok, count, created:[feature names, in op order], rebuilt, summary?, reads?, selector_matched?, notes?}` — `summary` is the cheap post-build feature count + bbox (`verify="summary"`), `reads` the results of read ops in the batch, `notes` per-op signals such as `closed_prior_sketch` / `warning`. `detail="full"` adds `results:[{index, tool, result}]` per op.
-- **On failure (both modes):** everything the batch did is rolled back and the tree re-read: `{ok:false, failed_index, failed_tool, failed_op, error, rolled_back, rollback_removed, rollback_leftover, features_remaining, sketch_state_after_rollback?, leftover_features?, missing_features?, rebuilt}`. `rolled_back` is true only when the re-read tree matches the pre-batch names; `missing_features` (every backend) lists pre-batch features absent after the rollback — pre-batch work was lost: re-read the part, name the lost features to the designer and wait for their go (no corrective attempt). `rolled_back: false` alone means the pre-batch state is unverified (e.g. the tree could not be re-read): re-read before anything else. `sketch_state_after_rollback: {active, name}` is the sketch state re-read AFTER the rollback (omitted, never guessed, when that read fails). `error` is `{type, message}` (see Error message format). A `sketch_state:` note inside `error.message` was read at the failure, BEFORE the rollback removed that sketch — the message says so — so act on `sketch_state_after_rollback`, not on the note. Summary mode reports `applied:N` (plus the applied ops' `notes` / `selector_matched`); full mode `applied_before_failure:[...]`.
+### `execute_batch(ops=None, rebuild=True, verify="summary", detail="summary", variables=None, ops_path=None, ops_sha256=None)`
 
+Runs an ordered list of tool calls in one pass, with one rebuild at the end. If a step fails, everything the batch did is rolled back.
+
+- **Pre-flight:** every op is validated (allow-list + args bound to its Protocol signature) before any SOLIDWORKS call; a bad op returns `{ok:false, failed_index, failed_tool, failed_op, error, applied:0}` with nothing applied (`error` is a plain string here). An edge `selector` with `scope` `'new'`/`'last_feature'` passes only when the batch runs in the add-in; the COM backend rejects it here. A batch may not change a sketch that existed before it (the rollback deletes only what the batch created): `edit_sketch` is refused, and a drawing op (lines, circles, sketch dimensions/relations...) must come after a `create_sketch` / `create_sketch_on_face` in the same batch. Change an existing sketch with single calls.
+- **`detail="summary"` (default):** `{ok, count, created:[feature names, in op order], rebuilt, summary?, reads?, selector_matched?, notes?}` — `summary` is the cheap post-build feature count + bbox (`verify="summary"`), `reads` the results of read ops in the batch, `notes` per-op signals such as `closed_prior_sketch` / `warning`. `detail="full"` adds `results:[{index, tool, result}]` per op.
+- **On failure (both modes):** everything the batch did is rolled back and the tree re-read: `{ok:false, failed_index, failed_tool, failed_op, error, rolled_back, rollback_removed, rollback_leftover, features_remaining, sketch_state_after_rollback?, leftover_features?, missing_features?, rebuilt}`. `rolled_back` is true only when the re-read tree matches the pre-batch names; `missing_features` (every backend) lists pre-batch features absent after the rollback — pre-batch work was lost: re-read the part, name the lost features to the user and wait for their decision (no corrective attempt). `rolled_back: false` alone means the pre-batch state is unverified (e.g. the tree could not be re-read): re-read before anything else. `sketch_state_after_rollback: {active, name}` is the sketch state re-read AFTER the rollback (omitted, never guessed, when that read fails). `error` is `{type, message}` (see Error message format). A `sketch_state:` note inside `error.message` was read at the failure, BEFORE the rollback removed that sketch — the message says so — so act on `sketch_state_after_rollback`, not on the note. Summary mode reports `applied:N` (plus the applied ops' `notes` / `selector_matched`); full mode `applied_before_failure:[...]`.
 
 ---
 
@@ -144,7 +141,7 @@ For genuine multi-op work, prefer `execute_batch` / `build_part_dsl` (one round-
 
 **Common workflow:** Call to confirm the live tool surface or an exact tool name. Names only by design — full descriptions already ship with every `tools/list`, so echoing summaries here would duplicate context the agent has already paid for.
 
-**Implementation note:** built on FastMCP's private `mcp._tool_manager.list_tools()` API, wrapped in `try/except` so a FastMCP refactor degrades to an empty catalog rather than crashing server import (`server.py:2200`).
+**Implementation note:** built on FastMCP's private `mcp._tool_manager.list_tools()` API, wrapped in `try/except` so a FastMCP refactor degrades to an empty catalog rather than crashing server import.
 
 ### `verify_setup() -> dict`
 
@@ -156,10 +153,10 @@ For genuine multi-op work, prefer `execute_batch` / `build_part_dsl` (one round-
 ```
 {
   "ok": bool,                  # overall pass/fail (Active document is a soft warning)
-  "summary": str,              # one-line status (currently bilingual in some paths)
+  "summary": str,              # one-line status
   "checks": [
     {"name": "MCP server",            "ok": bool, "detail": str},
-    {"name": "SolidWorks connection", "ok": bool, "detail": str},
+    {"name": "SOLIDWORKS connection", "ok": bool, "detail": str},
     {"name": "Active document",       "ok": bool, "detail": str},
   ],
 }
@@ -179,9 +176,7 @@ For genuine multi-op work, prefer `execute_batch` / `build_part_dsl` (one round-
 
 **Returns:** `{"assembly_plans": [...], "feature_plans": [...], "batch_jobs": [...], "macro_jobs": [...]}`. Returned dicts are deep copies; mutating them doesn't affect the registry.
 
-**Common workflow:** when the LLM forgets an `assembly_plan_id`, or for end-of-session review.
-
-> The standalone part-plan tool `propose_part_plan` is retired. Planning confidence now lives in the plan runners (`run_assembly_plan` / `run_feature_plan` gate on a 0–10 score); see [`DESIGN_GUIDE.md`](DESIGN_GUIDE.md).
+**Common workflow:** find a plan ID again, or review a session at the end.
 
 ---
 
@@ -189,7 +184,7 @@ For genuine multi-op work, prefer `execute_batch` / `build_part_dsl` (one round-
 
 ### `get_active_part_info() -> dict`
 
-> "Return metadata about the currently active SolidWorks part." (`server.py:105`)
+> "Return metadata about the currently active SOLIDWORKS part."
 
 **Returns:**
 ```
@@ -209,25 +204,20 @@ For genuine multi-op work, prefer `execute_batch` / `build_part_dsl` (one round-
 
 ### `modify_dimension(feature_name: str, dimension_name: str, new_value_mm: float) -> dict`
 
-> "Change a single dimension on a feature in the active part or assembly." (`server.py:130`)
+> "Change a single dimension on a feature in the active part or assembly."
 
 **Args:**
-- `feature_name`: exact name (e.g. `"Boss-Extrude1"`); with an assembly active, a MATE name (e.g. `"Distancia1"`) — distance/angle mate values are editable post-hoc (no more suppress + recreate).
+- `feature_name`: exact name (e.g. `"Boss-Extrude1"`); with an assembly active, a MATE name — distance/angle mate values are editable post-hoc (no more suppress + recreate).
 - `dimension_name`: exact name (e.g. `"D1"`).
 - `new_value_mm`: **mm** for length dims; **degrees** for angle dims (see `_ANGLE_DIM_PARAMS` in conventions above).
 
 **Returns:** updated feature state — `{name, type, dimensions}`.
 
 **Gotchas:**
-- **Cannot resize sketch geometry post-hoc.** Sketch primitives don't add driving dimensions, so circle OD / rectangle width / slot length / line endpoints are NOT modifiable. Only feature-level parametric dims (extrude depth, fillet radius, chamfer distance/angle, revolve angle) work. This behavior is documented inline on every sketch primitive (`server.py:737` etc.).
-- For "make it bigger to 150 mm" requests on a sketch primitive, rebuild the part from scratch.
+- **Cannot resize sketch geometry post-hoc.** Sketch primitives don't add driving dimensions, so circle OD / rectangle width / slot length / line endpoints are NOT modifiable. Only feature-level parametric dims (extrude depth, fillet radius, chamfer distance/angle, revolve angle) work. This behavior is documented inline on every sketch primitive.
+- To resize a sketch primitive, rebuild the feature that uses it.
 
 **Related:** `build_variant_family` (one call replaces N `modify_dimension` calls when building a configuration family).
-
-**Example:**
-```python
-client.modify_dimension("Boss-Extrude1", "D1", 30.0)
-```
 
 ### `list_dimensions() -> dict`
 
@@ -235,7 +225,7 @@ client.modify_dimension("Boss-Extrude1", "D1", 30.0)
 
 **Returns:** `{count, dimensions: [{path, owner, owner_type, name, value, units("mm"|"deg")}]}` — feature dims AND sketch dims, with `path` like `"D1@Boss-Extrude1"`. With an ASSEMBLY active: the mates' D1 values (`owner_type` `"mate_distance"`/`"mate_angle"`); component-internal dims are not reachable from the assembly doc — open the part for those.
 
-**Common workflow (conversational editing):** "make it 5 mm longer" → `list_dimensions` → match the SPOKEN value against listed values (the 80 mm length → the dim whose value is 80) → `modify_dimension(owner, name, new_value)` verbatim. On a value tie, disambiguate by `owner_type` or ask.
+**Common workflow (conversational editing):** `list_dimensions` → match the value the user gave against the listed values → `modify_dimension(owner, name, new_value)` verbatim. On a value tie, disambiguate by `owner_type` or ask.
 
 **Gotchas:**
 - COM enumeration is a probe (`Parameter("Dn@owner")` — late binding can't iterate display dims): user-RENAMED dims outside `D1..Dn` don't appear, and a user-added ANGULAR sketch dim is reported as a length in mm (`_ANGLE_DIM_PARAMS` only covers known feature dims).
@@ -245,7 +235,7 @@ client.modify_dimension("Boss-Extrude1", "D1", 30.0)
 
 ### `get_active_assembly_info() -> dict`
 
-> "Return metadata about the currently active SolidWorks assembly." (`server.py:152`)
+> "Return metadata about the currently active SOLIDWORKS assembly."
 
 **Returns:**
 ```
@@ -268,7 +258,7 @@ client.modify_dimension("Boss-Extrude1", "D1", 30.0)
 
 ### `list_materials(query=None, database_path=None, limit=200) -> dict`
 
-> "List the EXACT material names available on this SolidWorks install."
+> "List the EXACT material names available on this SOLIDWORKS install."
 
 Read-only; needs no open document. Material names depend on the UI language, so look a name up here and pass it verbatim to `set_material`. `query` is a case- and accent-insensitive substring of the material or class name. `truncated: true` means more matched than `limit`: narrow the query.
 
@@ -278,23 +268,16 @@ Read-only; needs no open document. Material names depend on the UI language, so 
 
 ### `insert_component(file_path: str, x_mm: float = 0.0, y_mm: float = 0.0, z_mm: float = 0.0, config_name: str = "") -> dict`
 
-> "Insert a part or sub-assembly into the active assembly at the given XYZ." (`server.py:190`)
+> "Insert a part or sub-assembly into the active assembly at the given XYZ."
 
 **Args:**
 - `file_path`: absolute path to `.sldprt` or `.sldasm`.
 - `x_mm`, `y_mm`, `z_mm`: insertion point in mm (assembly frame).
 - `config_name`: source-document configuration. Empty string means use the source's currently-active configuration.
 
-**Returns:** `{name, path, suppressed}` — `name` is the new instance name SW assigned (e.g., `"bracket_L-1"`).
+**Returns:** `{name, path, suppressed}` — `name` is the new instance name SW assigned.
 
 **Common workflow:** Insert two parts → mate them with `add_concentric_mate` / `add_coincident_mate` / `stack_components`.
-
-**Example:**
-```python
-c1 = client.insert_component("C:/parts/bracket_L.sldprt")
-c2 = client.insert_component("C:/parts/bracket_L.sldprt")
-# c1.name == "bracket_L-1", c2.name == "bracket_L-2"
-```
 
 ### `move_component(component_name: str, origin_mm: list[float], rotation_rows: list[float] | None = None) -> dict`
 
@@ -323,7 +306,7 @@ c2 = client.insert_component("C:/parts/bracket_L.sldprt")
 
 **Returns:** `{component, pose_before, mates, pose_after, pose_held, note}` — **`pose_held=False` is a stop-and-fix signal**: a mate pulled the component off the target pose (wrong branch or conflict).
 
-**Recipe notes (from the chain-link build):**
+**Notes:**
 - Prefer coincident mates to a reference plane created ~on the flush face (offset 0.001 — offset 0 is rejected) over distance mates to a midplane (both sides measure the same).
 - Axis↔axis coaxiality is a **coincident** mate (concentric is invalid for two axes); the axis mate's `align` flag owns the component's axial direction.
 - A wrong-branch mate keeps its branch BAKED IN — suppress it and create a fresh mate at the correct pose; re-solving the old one snaps back to the wrong branch.
@@ -336,11 +319,11 @@ c2 = client.insert_component("C:/parts/bracket_L.sldprt")
 - `component_name`: SW instance name from `get_active_assembly_info`.
 - `state`: `"suppressed"` | `"resolved"` (default) | `"lightweight"`.
 - `config_scope`: `"this"` (active config — fast), `"all"`, or `"specific"`.
-- `config_names`: required when `config_scope="specific"`; e.g. `["Standard", "HeavyDuty"]`.
+- `config_names`: required when `config_scope="specific"`.
 
 **Returns:** `{name, path, suppressed, state}` for the active configuration.
 
-**Common workflow:** Configuration-variant BOM prep ("hide the bolts the Base configuration doesn't use"), or `"lightweight"` for big assemblies with hundreds of fasteners.
+**Common workflow:** Preparing the BOM of a configuration, or `"lightweight"` for large assemblies.
 
 ### `set_components_suppression(component_names: list[str], state: str = "suppressed", config_scope: str = "this", config_names: list[str] | None = None) -> dict`
 
@@ -356,7 +339,7 @@ c2 = client.insert_component("C:/parts/bracket_L.sldprt")
 
 ## 4. Mates
 
-All entity-name-based mates take **locale-sensitive** entity strings (e.g. `"Face<1>@bracket_L-1@assy"` on an English install). Copy verbatim from `get_active_assembly_info`. The `_mate_to_dict` helper (`server.py:2296`) is the shared response shape.
+All entity-name-based mates take **locale-sensitive** entity strings (`"Face<n>@<component>@<assembly>"` on an English install). Copy verbatim from `get_active_assembly_info`. The `_mate_to_dict` helper is the shared response shape.
 
 ### `add_concentric_mate(component1_name, entity1_id, component2_name, entity2_id, align="ALIGNED") -> dict`
 
@@ -369,8 +352,6 @@ All entity-name-based mates take **locale-sensitive** entity strings (e.g. `"Fac
 
 **Returns:** `{name, type: "concentric", components, distance_mm: None, suppressed: bool}`.
 
-**Common workflow:** Bolt + sleeve, sleeve + shaft, two bearings in a housing.
-
 **Related:** `add_mate_by_face_position` (no entity-name copy needed for box-style components), `stack_components` (3 mates in one call).
 
 ### `add_coincident_mate(component1_name, entity1_id, component2_name, entity2_id, align="ALIGNED") -> dict`
@@ -378,8 +359,6 @@ All entity-name-based mates take **locale-sensitive** entity strings (e.g. `"Fac
 > Add a coincident mate between two planar entities.
 
 Same arg shape as `add_concentric_mate`. Returns mate dict with `type="coincident"`.
-
-**Common workflow:** Flange-to-plate face contact, sub-assembly base plane against parent assembly's mounting plane.
 
 **Related:** `add_mate_by_face_position`, `stack_components`.
 
@@ -391,16 +370,20 @@ Same arg shape as `add_concentric_mate`. Returns mate dict with `type="coinciden
 
 **Returns:** mate dict, `type="distance"`, `distance_mm` populated.
 
-**Common workflow:** Parallel-plate separation, bearing-to-bearing distance on a shaft, controlled gap between components.
-
 **Related:** `add_mate_by_face_position` (with `mate_type="distance"`), `stack_components`.
+
+### `add_angle_mate(component1_name, entity1_id, component2_name, entity2_id, angle_deg, align="ALIGNED")`
+
+> Hold a fixed angle between two planar entities or axes.
+
+**Gotchas:** Not for two concentric cylinders. Angle mates have two solutions: pose the component first, or use `place_and_mate`. If both entities are already coplanar, SOLIDWORKS may reject the mate as over-defined.
 
 ### `add_mate_by_face_position(component1_name, face1_position, component2_name, face2_position, mate_type="coincident", distance_mm=0.0, align="ANTIALIGNED") -> dict`
 
 > Mate two components by face position — convenience wrapper avoiding locale-sensitive entity-name handling.
 
 **Args:**
-- `face1_position`, `face2_position`: one of `"top"`, `"bottom"`, `"left"`, `"right"`, `"front"`, `"back"`. Resolved per the component's local frame: top=+Y, bottom=-Y, right=+X, left=-X, back=+Z, front=-Z (`solidworks.py:351`).
+- `face1_position`, `face2_position`: one of `"top"`, `"bottom"`, `"left"`, `"right"`, `"front"`, `"back"`. Resolved per the component's local frame: top=+Y, bottom=-Y, right=+X, left=-X, back=+Z, front=-Z.
 - `mate_type`: `"coincident"` or `"distance"`.
 - `distance_mm`: required for `"distance"`, ignored otherwise.
 - `align`: default `"ANTIALIGNED"` because that's the typical stacking intent (face normals opposite → parts touch).
@@ -408,15 +391,6 @@ Same arg shape as `add_concentric_mate`. Returns mate dict with `type="coinciden
 **Returns:** mate dict.
 
 **Gotchas:** Face position is interpreted in each component's LOCAL frame — assumes box-style geometry at default orientation. Rotated components in the assembly are not supported.
-
-**Example** (`server.py:464`):
-```python
-add_mate_by_face_position(
-    "Part1-5", "top",
-    "Part1-6", "bottom",
-    mate_type="coincident",
-)
-```
 
 ### `stack_components(component1_name, face1_position, component2_name, face2_position) -> dict`
 
@@ -429,18 +403,12 @@ add_mate_by_face_position(
 
 **Common workflow:** Apply after two `insert_component` calls. A single touching-faces mate alone leaves two free axes — `stack_components` produces full positioning in one call.
 
-**Example** (`server.py:511`):
-```python
-stack_components("Part1-A", "bottom", "Part1-B", "top")
-# A's bottom touches B's top, X & Z positions match.
-```
-
 ### Assembly plan (structured workflow)
 
 The data-driven form of the SKELETON → INSERT+MATE → VERIFY loop (the assembly analog of `record_drawing_spec` → `run_feature_plan`; see DESIGN_GUIDE.md):
 
 ```text
-record_assembly_plan -> show plan to designer -> run_assembly_plan
+record_assembly_plan -> review the plan -> run_assembly_plan
 ```
 
 #### `record_assembly_plan(intent, skeleton, components, save_path="", use_active_assembly=True, assumptions=None, confidence=None) -> dict`
@@ -453,7 +421,7 @@ record_assembly_plan -> show plan to designer -> run_assembly_plan
 - `save_path`: optional `.SLDASM` saved at the end — only on verified success.
 - `use_active_assembly`: `False` → `new_assembly` runs first.
 
-**Placeholders:** instance names (`"plate-1"`) are unknowable at record time. Use `'<this>'` (the component being inserted by this entry) and `'<skeleton>'` in mate params — including inside entity-name strings (`"Face<1>@<this>@assy"`); they are substituted with the live `insert_component` names at execution.
+**Placeholders:** instance names are unknowable at record time. Use `'<this>'` (the component being inserted by this entry) and `'<skeleton>'` in mate params — including inside entity-name strings (`"Face<1>@<this>@assy"`); they are substituted with the live `insert_component` names at execution.
 
 **Record-time gates** (returned, enforced by `run_assembly_plan`): components with empty `mates` → `unmated_components`; `<required>` sentinels or empty `file_path` always block. Advisory warnings: raw entity-name mates (locale-sensitive — prefer position/composite mates), bare `add_distance_mate`/`add_angle_mate` (bistable — wrap in `place_and_mate`), a mate whose params never reference `'<this>'`.
 
@@ -469,22 +437,6 @@ record_assembly_plan -> show plan to designer -> run_assembly_plan
 - **Failure = stop-and-report, no deletion.** Returns `{ok: False, failed_at, inserted_components, mates_created, rolled_back: False, mitigation}` — the suggested mitigation is `set_component_suppression` (reversible); the plan never auto-suppresses.
 - **Final gate:** `mate_count ≥ component_count − 1` AND no inserted non-skeleton component absent from every mate. Save runs only if this passes and `save_path` was set.
 
-**Example — one plate stacked on a base, saved:**
-```python
-rec = record_assembly_plan(
-    intent="plate on base",
-    skeleton={"file_path": "C:/lib/base.sldprt"},
-    components=[{
-        "file_path": "C:/lib/plate.sldprt",
-        "mates": [{"tool": "stack_components", "params": {
-            "component1_name": "<this>", "face1_position": "bottom",
-            "component2_name": "<skeleton>", "face2_position": "top"}}],
-    }],
-    save_path="C:/lib/stack.sldasm",
-)
-run_assembly_plan(rec["assembly_plan_id"])
-```
-
 ---
 
 ### `verify_assembly_report(expected_component_count=None, expected_size_mm=None, include_interference=True, capture_view_names=None) -> dict`
@@ -497,13 +449,13 @@ The assembly counterpart of `verify_build_report`. Every active component that i
 
 ## Batch automation lane (cross-file)
 
-The third instance of the record→review→run workflow (after FeaturePlan and AssemblyPlan): one deterministic verb runs over a fileset. Review the resolved verb, scope, and before/after preview before execution.
+One operation runs over a set of files. Review the resolved verb, scope, and before/after preview before execution.
 
 ```text
 record_batch_job (dry-run preview) -> review the diff -> run_batch_job (apply + manifest)
 ```
 
-**Verbs** (`operation.verb`, ROI order; the AI picks verb + args + scope, never code):
+**Verbs** (`operation.verb`; a job names a verb, its values and the files, never code):
 
 | Verb | Tier | Targets | Effect |
 |---|---|---|---|
@@ -513,7 +465,7 @@ record_batch_job (dry-run preview) -> review the diff -> run_batch_job (apply + 
 | `check_interference` | 4 | assembly | interference detection (read-only) |
 | `get_bom` | 5 | assembly | top-level BOM rollup → `<stem>_bom.csv` sidecar |
 
-> COM legs for all verbs are **host-unverified** unless explicitly noted; mock tests do not prove live SOLIDWORKS behavior. Manifests (`solidworks_harness_batch_manifest_*.json`) and BOM CSVs are written inside the target folder and are gitignored.
+> COM legs for all verbs are **host-unverified** unless explicitly noted. Manifests (`solidworks_harness_batch_manifest_*.json`) and BOM CSVs are written inside the target folder and are gitignored.
 
 #### `record_batch_job(intent, fileset, operation, save_after=True, continue_on_error=True, out_dir="", confidence=None, preview_cap=200) -> dict`
 
@@ -521,7 +473,7 @@ record_batch_job (dry-run preview) -> review the diff -> run_batch_job (apply + 
 
 **Args:**
 - `fileset`: `{root, glob?, recurse?, paths?, exclude?, confidence?}` — a folder (+filter) or an explicit `paths` list. Scope resolution reads path-metadata only (no geometry transmitted). `glob` overrides the verb's default extension filter; otherwise the verb chooses (`get_bom`/`check_interference` → `.sldasm` only).
-- `operation`: `{verb, params}` — e.g. `{"verb":"set_custom_property","params":{"name":"Supplier","value":"Example Co."}}`.
+- `operation`: `{verb, params}`; `params` depends on the verb (table above).
 - `save_after`: save each file after a source-mutating verb (`set_custom_property`). Export/health/BOM never re-save the source.
 - `continue_on_error`: when `True`, record failures and continue with the remaining files.
 - `out_dir`: shared output directory for exports, BOM output, and the manifest; an empty string writes beside the source.
@@ -536,20 +488,8 @@ record_batch_job (dry-run preview) -> review the diff -> run_batch_job (apply + 
 
 - **This call (approved in the MCP client) is the human approval of the whole batch.**
 - **Three-tier gates** (mirroring `run_assembly_plan`): (1) `go_recommendation='partial_or_handback'` blocks unless `override_low_confidence=True`; (2) advisory `risky` warnings block unless `override_warnings=True` (independent flag — forcing one does not clear the other); (3) empty fileset, a fileset that resolves to **0 files at run time** (`blocked:"empty_match"`), or unresolved `<required>` always refuses.
-- **Per-file isolation:** `continue_on_error=True` (default) means one bad file (read-only, missing ref) never aborts the batch — it gets a `status:"error"` row and the run continues. **Every skipped/failed file appears in the manifest** — silent truncation is the cardinal sin.
+- **Per-file isolation:** `continue_on_error=True` (default) means one bad file (read-only, missing ref) never aborts the batch — it gets a `status:"error"` row and the run continues. **Every skipped/failed file appears in the manifest**.
 - **No deletion** (deferred by design). Returns `{ok, batch_job_id, verb, matched_files, changed, skipped, inspected, failed, manifest, failures, log_path, warnings}`; `ok` is True iff every file succeeded.
-
-**Example — update a property across a folder, with review:**
-```python
-rec = record_batch_job(
-    intent="Update the Supplier property across the parts folder",
-    fileset={"root": "C:/parts/library", "recurse": True},
-    operation={"verb": "set_custom_property",
-               "params": {"name": "Supplier", "value": "Example Co."}},
-)
-# inspect rec["preview"]: each file's old -> new "Supplier" value
-run_batch_job(rec["batch_job_id"])   # applies; returns the per-file manifest
-```
 
 ---
 
@@ -560,7 +500,7 @@ run_batch_job(rec["batch_job_id"])   # applies; returns the per-file manifest
 > this optional lane only when no deterministic tool fits, and test reviewed source
 > against copied fixtures first.
 
-The fourth record→review→run workflow stores VBA source for explicit review before execution. Source review is required, but it is not a sandbox or a guarantee of safety.
+A macro job stores VBA source for review before it runs. Source review is required, but it is not a sandbox or a guarantee of safety.
 
 ```text
 record_macro_job (advisory, returns source) -> review the .swb -> run_macro_job (RunMacro2)
@@ -570,7 +510,7 @@ record_macro_job (advisory, returns source) -> review the .swb -> run_macro_job 
 
 > Record VBA source for review without executing it.
 
-- `generated_source`: the full VBA body (a `Sub main`, unless `proc_name`). **`.swb` plain-text VBA7 only** — the only format an AI can author by writing a string (`.swp` is binary, `.dll` needs a compiler).
+- `generated_source`: the full VBA body (a `Sub main`, unless `proc_name`). **`.swb` plain-text VBA7 only** (`.swp` is binary and `.dll` needs a compiler).
 - `provenance`: `{source_kind?: authored|template|recorded, template_id?, generated_by?, notes?}` — audit metadata.
 - **Returns:** `{macro_job_id, source_preview, line_count, proc_name, warnings, risky, exfil_signals, go_recommendation}`. A `<required>` anywhere in the source blocks the run.
 
@@ -584,17 +524,6 @@ record_macro_job (advisory, returns source) -> review the .swb -> run_macro_job 
 - **Execution behavior:** the runner creates a temporary `.swb`, appends the source to the configured audit log (`SOLIDWORKS_HARNESS_MACRO_AUDIT_LOG`) when possible, discovers the entry point via `GetMacroMethods`, invokes `RunMacro2(...UnloadAfterRun)`, attempts a rebuild, and deletes the temporary file. These controls provide review and traceability; they do not restrict what the macro can do or undo its effects. **COM leg host-unverified** — probe the `RunMacro2` DISPID on a Windows + SOLIDWORKS host first.
 - **Returns:** `{ok, macro_job_id, ran, run_error, rebuilt, audit_log, audit_recorded, warnings}`. A caught runner error also adds `message` and returns `ran=False`.
 
-**Example — recording a macro that has already been reviewed:**
-```python
-rec = record_macro_job(
-    intent="Append -HEAVY to a part number when mass exceeds 2 kg",
-    generated_source='Dim swApp As Object\nSub main()\n    Set swApp = Application.SldWorks\n    ' ...VBA... '\nEnd Sub',
-    provenance={"source_kind": "authored", "generated_by": "operator"},
-)
-# Review the full source, paths, and effects before running against copied fixtures.
-run_macro_job(rec["macro_job_id"], override_warnings=True)
-```
-
 ---
 
 ## 5. Mate Suppression
@@ -604,26 +533,17 @@ run_macro_job(rec["macro_job_id"], override_warnings=True)
 > Suppress or resume a mate by name.
 
 **Args:**
-- `mate_name`: SW-assigned name from `get_active_assembly_info` (e.g., `"Coincidente7"`).
+- `mate_name`: SW-assigned name from `get_active_assembly_info`.
 - `suppressed`: `True` to suppress, `False` to resume.
 
 **Returns:** mate dict with new `suppressed` state.
 
-**Common workflow — cascade-aware resume:** SolidWorks auto-suppresses mates that reference a suppressed component, but does NOT always auto-restore them when the component resumes. They linger as yellow-icon orphans the LLM can't see unless it queries. Pattern (from the inline workflow at `server.py:404`):
+**Common workflow — cascade-aware resume:** SOLIDWORKS auto-suppresses mates that reference a suppressed component, but does NOT always auto-restore them when the component resumes. They stay suppressed and are easy to miss. To restore them:
 
-```python
-# 1. snapshot mates BEFORE suppressing the component
-before = {m["name"] for m in get_active_assembly_info()["mates"] if m["suppressed"]}
-
-# 2. suppress component, do work, resume
-
-# 3. snapshot AFTER
-after = {m["name"] for m in get_active_assembly_info()["mates"] if m["suppressed"]}
-
-# 4. orphans = after - before. Restore each:
-for orphan in (after - before):
-    set_mate_suppression(orphan, suppressed=False)
-```
+1. Before suppressing the component, note which mates `get_active_assembly_info` reports as suppressed.
+2. Suppress the component, do the work, and resume it.
+3. Read the mates again. Any mate suppressed now but not in step 1 is an orphan.
+4. Resume each orphan with `set_mate_suppression(name, suppressed=False)`.
 
 ---
 
@@ -674,8 +594,8 @@ The switch triggers a rebuild — suppressions and dimension values defined for 
 > Create a configuration family by varying one dimension.
 
 **Args:**
-- `feature_name`: feature carrying the dim (e.g., `"Boss-Extrude1"`).
-- `dimension_name`: dim on that feature (e.g., `"D1"`).
+- `feature_name`: feature carrying the dimension.
+- `dimension_name`: dimension on that feature.
 - `variants`: dict mapping config name → mm value. Non-empty, all values > 0.
 - `parent_config`: optional parent.
 - `activate_at_end`: optional config name (must be in `variants`) to leave active after the call.
@@ -692,17 +612,16 @@ The switch triggers a rebuild — suppressions and dimension values defined for 
 **Composes:** pre-flight feature/dim check → loop over variants → `create_configuration` + `activate_configuration` + `modify_dimension` per variant → optional final `activate_configuration` → best-effort save.
 
 **Gotchas:**
-- Pre-flight verifies the feature + dimension exist before any config creation. If the loop fails partway, the raised error includes partial-state info: `"build_variant_family failed after creating: ['Short']"`. Auto-rollback is not attempted; cleanup is via `delete_configuration`.
+- Pre-flight verifies the feature + dimension exist before any config creation. If the loop fails partway, the raised error includes partial-state info (which configurations were created). Auto-rollback is not attempted; cleanup is via `delete_configuration`.
 - Save is best-effort: a never-saved part can't be saved silently — `save_status` surfaces the reason rather than failing the composite.
 
-**Example** (`server.py:1903`):
-```python
-build_variant_family(
-    "Boss-Extrude1", "D1",
-    {"Short": 80.0, "Medium": 120.0, "Long": 160.0},
-    activate_at_end="Medium",
-)
-```
+### `add_global_variable(name, value, units="mm")` · `set_global_variable(name, new_value, units=None)`
+
+> Create, or change, a named value that dimensions can follow.
+
+`units` is `"mm"`, `"deg"` or `"raw"`. Every dimension linked to the variable rebuilds when it changes.
+
+**Limit:** the tools do not link a dimension to a variable. Do that once in the SOLIDWORKS equation editor.
 
 ---
 
@@ -712,10 +631,10 @@ All sketch primitives require active sketch mode (entered via `create_sketch` or
 
 ### `create_sketch(plane_name: str) -> dict`
 
-> "Start a new sketch on a named reference plane." (`server.py:700`)
+> "Start a new sketch on a named reference plane."
 
 **Args:**
-- `plane_name`: English `"front"` / `"top"` / `"right"` (lowercase) OR the plane's name in your SolidWorks UI language; matching is case-insensitive. Also accepts the `"Plane1"`-style names `create_reference_plane` returns.
+- `plane_name`: English `"front"` / `"top"` / `"right"` (lowercase) OR the plane's name in your SOLIDWORKS UI language; matching is case-insensitive. Also accepts the `"Plane1"`-style names `create_reference_plane` returns.
 
 **Returns:** `{name: "Sketch<n>", plane: str}` — sketch is left in EDIT mode.
 
@@ -745,37 +664,19 @@ Read this BEFORE drawing geometry whose world position matters. **Don't assume s
 **Common workflow:** `list_faces` → pick the right face → `create_sketch_on_face` → **inspect `sketch_axis_mapping`** → translate desired world coords to sketch coords → primitive(s) → `extrude_sketch` (with `reverse_direction=True` for raised features) or `extrude_cut`.
 
 **Important gotcha 1 — extrude direction:**
-After this call, the next `extrude_sketch` defaults to extruding **INTO the body** (toward the inward normal — the cut/pocket case). For raised features (hubs, bosses, salientes), pass `reverse_direction=True`.
+After this call, the next `extrude_sketch` defaults to extruding **INTO the body** (toward the inward normal — the cut/pocket case). For raised features (hubs, bosses), pass `reverse_direction=True`.
 
-**LOAD-BEARING gotcha 2 — Y-normal sketch axis flips world Z**:
-For a face with normal `+Y` or `-Y`, sketch +Y maps to world `∓Z` (opposite sign of the face normal's Y component) — a positive sketch-Y on a +Y face lands at *negative* world Z, the opposite of the naive assumption. **Read `sketch_axis_mapping` from the response and translate explicitly** rather than guessing the axis convention. Example for a +Y face at world (0, 5, 15.5):
-```
-sketch_x_world_direction = [1, 0, 0]
-sketch_y_world_direction = [0, 0, -1]   ← NOTE: negative Z
-sketch_origin_world_mm  = [0, 5, 0]
-```
-To draw geometry at world Z=+28 on this face, use sketch Y = **-28** (NOT +28).
+**Important gotcha 2 — Y-normal sketch axis flips world Z**:
+For a face with normal `+Y` or `-Y`, sketch +Y maps to world `∓Z` (opposite sign of the face normal's Y component) — a positive sketch-Y on a +Y face lands at *negative* world Z, the opposite of the naive assumption. **Read `sketch_axis_mapping` from the response and translate explicitly** rather than guessing the axis convention.
 
 **Failure modes:**
 - Centroid doesn't match any face within 0.01 mm → raises with hint to re-run `list_faces`.
 - Centroid matches multiple faces → raises listing candidates; tighten the coordinate.
 - Face hidden / view occluded → reorient SW view and retry.
 
-**Example** (`server.py:1407`):
-```python
-faces = list_faces()
-top = max(
-    (f for f in faces if f["normal"] and f["normal"][2] > 0.9),
-    key=lambda f: f["centroid_mm"][2],
-)
-create_sketch_on_face(top["centroid_mm"])
-create_circle(25, 25, 5)
-extrude_cut(end_condition="through_all")
-```
-
 ### `create_rectangle(x1_mm, y1_mm, x2_mm, y2_mm) -> dict`
 
-> "Draw a corner-defined rectangle on the active sketch." (`server.py:722`)
+> "Draw a corner-defined rectangle on the active sketch."
 
 **Args:** two opposite corners in mm (sketch-local frame).
 
@@ -785,11 +686,9 @@ extrude_cut(end_condition="through_all")
 
 **Related:** `build_rectangular_pocket` (sketch + cut in one call).
 
-**Example:** `create_rectangle(0, 0, 50, 30)` — 50 × 30 mm rectangle from origin.
-
 ### `create_line(x1_mm, y1_mm, x2_mm, y2_mm) -> dict`
 
-> "Draw a line on the active sketch." (`server.py:756`)
+> "Draw a line on the active sketch."
 
 **Returns:** `{x1, y1, x2, y2, length_mm}`.
 
@@ -797,31 +696,35 @@ extrude_cut(end_condition="through_all")
 
 **Gotcha:** Sketch is not parametric.
 
-### `create_circle(cx_mm, cy_mm, radius_mm) -> dict`
+### `create_circle(cx_mm=None, cy_mm=None, radius_mm=0.0, center_x_mm=None, center_y_mm=None, circles=None)`
 
-> "Draw a circle on the active sketch." (`server.py:780`)
+> "Draw a circle on the active sketch."
 
 **Args:** center + radius (mm). Radius must be positive. Center can be passed either as `cx_mm`/`cy_mm` (short, positional or kwarg) or as `center_x_mm`/`center_y_mm` (kwarg-only alias). See "Sketch primitive center coords — dual input" above.
 
 **Returns:** `{cx, cy, radius_mm, diameter_mm}`.
 
-**Common workflow:** Bolt holes, bearing bores, fillet circles. Followed by `extrude_cut` for holes, `extrude_sketch` for bosses.
+**Common workflow:** Followed by `extrude_cut` for holes, `extrude_sketch` for bosses.
 
 **Gotcha:** Sketch is not parametric — diameter cannot be edited post-hoc.
 
 **Related:** `add_bolt_circle` (one call for N holes on a bolt circle), `build_flange_boss` (cylindrical boss with optional through-bore).
 
-**Example:** `create_circle(0, 0, 4.25)` — 8.5 mm M8 medium clearance hole at origin (per ISO 273).
+### `create_arc(cx_mm=None, cy_mm=None, radius_mm=0.0, start_angle_deg=0.0, end_angle_deg=0.0, direction="ccw", center_x_mm=None, center_y_mm=None)`
+
+> Draw an arc from its center, radius and start and end angles.
+
+Angles are measured counterclockwise from the sketch's +X axis. `direction` is `"ccw"`, `"cw"` or `"minor"` (the one under 180°). Use `"minor"` for corner rounds: on the top and right planes one sketch axis is mirrored, so clockwise and counterclockwise swap.
+
+**Returns:** the inputs plus start and end points, sweep angle and arc length.
 
 ### `create_slot(x1_mm, y1_mm, x2_mm, y2_mm, width_mm) -> dict`
 
-> "Draw a straight slot on the active sketch." (`server.py:817`)
+> "Draw a straight slot on the active sketch."
 
 **Args:** center-line endpoints + slot width (round end-cap diameter). All in mm.
 
 **Returns:** `{x1, y1, x2, y2, width_mm, length_mm}`.
-
-**Common workflow:** Adjustable bolt slots in stamped brackets — typically 1× through 2× the bolt clearance diameter for ±tolerance.
 
 **Gotcha:** Sketch is not parametric.
 
@@ -833,9 +736,23 @@ extrude_cut(end_condition="through_all")
 
 **Returns:** `{sketch_name, line1_*, line2_*, z_mm, radius_mm, type:"round"}`.
 
-**Common workflow:** CSWA Tool Block rounded corners — cleaner/exacter than a manual `create_arc`. Pairs with `add_sketch_chamfer` (angled cut).
+**Common workflow:** More exact than a manual `create_arc`. Pairs with `add_sketch_chamfer` (angled cut).
 
 **Gotchas:** Sketch must be in EDIT mode; the two lines must be ADJACENT. No rebuild — locked in on the next sketch-exit op. If `CreateFillet` isn't reachable via late binding, raises (fall back to `create_arc`). **A FAILED CreateFillet can still mutate the sketch** (a profile line can end up displaced by ~the radius), and a later fillet on the corrupted corner then fails as "non-adjacent" — after any failure here, do NOT keep stacking sketch fillets: extrude and check the real extents with `list_edges`/bbox, and prefer the 3D `fillet` on the extruded corner edges (one call, all corners) as the robust route.
+
+### `add_sketch_chamfer(line1_x_mm, line1_y_mm, line2_x_mm, line2_y_mm, distance_mm, z_mm=0.0)`
+
+> Cut a sketch corner between two adjacent lines at 45°.
+
+Takes a point on each line, like `add_sketch_fillet`. **Gotcha:** the SOLIDWORKS call is not available on every installation; if it fails, draw the chamfer with `create_line`.
+
+### `add_sketch_dimension(entity_x_mm, entity_y_mm, value_mm, text_offset_x_mm=20.0, text_offset_y_mm=10.0, entity_z_mm=0.0)`
+
+> Add a driving dimension to the sketch entity at a point.
+
+SOLIDWORKS picks the type from the entity: a line gives a length, a circle a diameter. The sketch must be in edit mode, so call it before the extrude or cut.
+
+**Returns:** the dimension's full name, for `modify_dimension`.
 
 ### `add_sketch_relation(relation: str, entity_points_mm: list[list[float]]) -> dict`
 
@@ -847,7 +764,7 @@ extrude_cut(end_condition="through_all")
 
 **Returns:** `{relation, constraint (sg* string), sketch_name, points}`.
 
-**Common workflow:** After drawing an outline, lock the flat edges with `horizontal`/`vertical` and add driving `add_sketch_dimension` dimensions until the sketch is fully defined — then A/B/C are parametric and a change is one `modify_dimension` call (no rebuild).
+**Common workflow:** After drawing an outline, lock the flat edges with `horizontal`/`vertical` and add driving `add_sketch_dimension` dimensions until the sketch is fully defined. A later change is then one `modify_dimension` call.
 
 **Gotchas:** Sketch must be in EDIT mode. No rebuild — locked in on the next sketch-exit op. Coordinate-pick selects segments (bare endpoint-to-endpoint coincidence is not v1).
 
@@ -855,7 +772,7 @@ extrude_cut(end_condition="through_all")
 
 > Re-enter an existing sketch's edit mode without rebuilding the part.
 
-**Args:** `sketch_name` — exact name, e.g. `"Sketch1"`.
+**Args:** `sketch_name` — exact name.
 
 **Returns:** `{name, editing: True}` — the sketch is left OPEN.
 
@@ -886,13 +803,13 @@ For outlines that are not lines and arcs. To close a profile, end it with lines 
 
 **Returns:** `{name, parent_plane, offset_mm}`, or `{name, points_mm}` in points mode.
 
-**Drawing on an angled plane:** `create_sketch(<plane>)` returns `sketch_axis_mapping` (sketch origin and x/y directions in the model). Convert model points with it; the axes are SolidWorks' choice.
+**Drawing on an angled plane:** `create_sketch(<plane>)` returns `sketch_axis_mapping` (sketch origin and x/y directions in the model). Convert model points with it; the axes are SOLIDWORKS' choice.
 
 **Common workflow:** Anchor a sketch at a non-default position before `create_sketch` on the new plane name.
 
 ### `create_reference_axis(reference_name: str, reference_2: str | None = None) -> dict`
 
-> "Create a reference axis at the intersection of two planes — or, where supported, from a single feature reference." (`server.py:876`)
+> "Create a reference axis at the intersection of two planes — or, where supported, from a single feature reference."
 
 **Args:**
 - `reference_name`: first entity (typically a plane name).
@@ -904,19 +821,13 @@ For outlines that are not lines and arcs. To close a profile, end it with lines 
 
 **Gotchas:** Two-plane intersection is verified live for default-plane combos. Single-reference mode is limited — refplane / refaxis names work, but face/edge names like `"Face<n>@Part1"` don't resolve in part-doc context.
 
-**Example:**
-```python
-axis = create_reference_axis("front", reference_2="top")
-circular_pattern(["Cut-Extrude1"], axis["name"], count=6)
-```
-
 ---
 
 ## 9. Features
 
 ### `extrude_sketch(depth_mm: float, end_condition: str = "blind", reverse_direction: bool = False, merge: bool = True, draft_deg: float = 0.0, start_offset_mm: float = 0.0) -> dict`
 
-> "Exit the active sketch and extrude it as a boss (solid) feature." (`server.py:1078`)
+> "Exit the active sketch and extrude it as a boss (solid) feature."
 
 **Args:**
 - `depth_mm`: positive mm.
@@ -928,36 +839,27 @@ circular_pattern(["Cut-Extrude1"], axis["name"], count=6)
 
 **Returns:** `{name: "Boss-Extrude<n>", type: "boss_extrude", dimensions}`.
 
-**LOAD-BEARING gotchas:**
+**Important:**
 - After `create_sketch_on_face`, default direction is INTO the body. For raised features pass `reverse_direction=True`.
 - `merge=False` is required for back-to-back stacked extrudes that share a face — without it, SW fuses them into one body.
 - Active sketch must contain a closed profile; empty/open/self-intersecting sketches fail.
 
 **Related:** `build_flange_boss` (sketch + extrude in one call). `revolve_sketch`, `sweep_sketch`, and `shell_part` ship as primitives — use them directly instead of approximating with stacked extrudes.
 
-**Example — back-to-back blocks:**
-```python
-create_sketch("front"); create_rectangle(0, 0, 30, 30)
-extrude_sketch(20.0)                                       # body in +Z
-
-create_sketch("front"); create_rectangle(0, 0, 30, 30)
-extrude_sketch(20.0, reverse_direction=True, merge=False)  # body in -Z, separate
-```
-
 ### `extrude_cut(depth_mm=0.0, end_condition="blind", reference_name=None, target_bodies=None, offset_reverse=False, reverse_direction=False, start_condition="sketch_plane", start_offset_mm=0.0, start_flip=False, draft_deg=0.0) -> dict`
 
-> "Exit the active sketch and cut (subtract) material from the part." (`server.py:1148`)
+> "Exit the active sketch and cut (subtract) material from the part."
 
-**The most complex tool in the surface.** Mirrors the SolidWorks Cut-Extrude → Direction 1 UI panel.
+**The most complex tool in the surface.** Mirrors the SOLIDWORKS Cut-Extrude → Direction 1 UI panel.
 
 **Args:**
 - `depth_mm`: positive for `"blind"` / `"mid_plane"` / `"offset_from_surface"`; ignored for the others (pass `0.0`).
-  - For `"mid_plane"`, `depth_mm` is the **TOTAL** depth, split equally per side. `depth_mm=20` cuts 10 mm on each side, NOT 20 mm on each side.
+  - For `"mid_plane"`, `depth_mm` is the **TOTAL** depth, split equally per side.
 - `end_condition`: one of:
   - `"blind"` — fixed depth on ONE side of the sketch plane (default).
   - `"through_all"` — through everything on ONE side. Useful when you don't know the body thickness.
   - `"through_all_both"` — through everything on BOTH sides. Use when the sketch sits in the middle of a body.
-  - `"mid_plane"` — symmetric about the sketch plane. Common for keyways, oil grooves, symmetric lightening pockets.
+  - `"mid_plane"` — symmetric about the sketch plane.
   - `"up_to_next"` — cut up to the next surface that intersects the cut profile. No depth/reference required.
   - `"up_to_surface"` — cut up to a named face. Requires `reference_name`.
   - `"offset_from_surface"` — cut up to an offset distance past a named face. Requires `reference_name` AND positive `depth_mm`.
@@ -977,20 +879,40 @@ extrude_sketch(20.0, reverse_direction=True, merge=False)  # body in -Z, separat
 
 **Related:** `build_rectangular_pocket` (one-call rectangular pocket), `add_bolt_circle` (one-call N holes on a circle), `linear_pattern` (parametric repeat of an existing seed cut).
 
-**Examples:**
-```python
-# M8 clearance hole through 5 mm bracket:
-create_sketch("front")
-create_circle(25, 15, 4.25)
-extrude_cut(5.0, "blind")
+### `revolve_sketch(axis_name, angle_deg=360.0, reverse_direction=False, merge=True)` · `revolve_cut(axis_name, angle_deg=360.0, reverse_direction=False)`
 
-# Symmetric 10 mm groove (5 mm each side of the sketch plane):
-create_sketch("right"); create_rectangle(0, -2, 50, 2)
-extrude_cut(10.0, "mid_plane")
+> Add, or remove, material by turning a closed profile around an axis.
 
-# In a 2-body part, cut a hole only through the upper boss:
-extrude_cut(end_condition="through_all", target_bodies=["Boss-Extrude2"])
-```
+- `axis_name`: `"x"`, `"y"` or `"z"` through the part origin, or a name from `create_reference_axis`. The profile must not cross it.
+- `D1` is the angle, not a length.
+
+### `sweep_sketch(profile_sketch_name, path_sketch_name, merge=True)` · `sweep_cut(profile_sketch_name, path_sketch_name)`
+
+> Add, or remove, material by moving a closed profile along a path.
+
+The profile and the path are two separate sketches that already exist. Twist, guide curves and thin features are not available.
+
+### `shell_part(thickness_mm, face_centroids_mm=None, outward=False, selector=None)`
+
+> Hollow the body to a wall thickness.
+
+`face_centroids_mm` or `selector` names the faces to leave open; with neither, the shell is closed. **Gotcha:** shelling moves faces, so do it after everything that is anchored to a face.
+
+### `hole_wizard(hole_type, size, face_centroid_mm, end_condition="blind", depth_mm=0.0, thread_class="6H", positions_mm=None)`
+
+> Drill standard ISO metric holes on a planar face.
+
+- `hole_type`: `"tap"` (M2–M12), `"counterbore"`, `"counterbore_pan"` or `"countersink"` (M2–M10).
+- `positions_mm`: hole centers as `[x, y, z]` in part coordinates, on that face. All of them become one feature. Without it, one hole goes at the face centroid.
+- `depth_mm`: the full depth, including the head recess.
+
+**Requires** the SOLIDWORKS Toolbox add-in. Without it, use `add_drill_pattern`.
+
+### `set_material(name, database_path=None)`
+
+> Set the material of the active part.
+
+Use the exact name from `list_materials`. Mass is meaningful only once a material is set.
 
 ### `loft_sketches(profile_sketch_names: list[str], guide_sketch_names=None, cut=False, merge=True) -> dict`
 
@@ -998,10 +920,10 @@ Loft (blend) through closed profile sketches, in order; each on its own plane, o
 
 ### Sheet metal: `sheet_metal_base(thickness_mm, bend_radius_mm, k_factor=0.5, reverse_direction=False)`, `sheet_metal_bend(angle_deg, radius_mm, fixed_point_mm, k_factor=0.5, reverse_direction=False)`
 
-For parts drawn as a flat pattern: one sketch with the whole outline and its holes → `sheet_metal_base` → `create_sketch_on_face` + the bend centre line → `sheet_metal_bend`. Tabs round one base with the same angle, radius and direction fold together: all their lines in one sketch, one call. SolidWorks applies the bend allowance from the K-factor.
+For parts drawn as a flat pattern: one sketch with the whole outline and its holes → `sheet_metal_base` → `create_sketch_on_face` + the bend centre line → `sheet_metal_bend`. Tabs round one base with the same angle, radius and direction fold together: all their lines in one sketch, one call. SOLIDWORKS applies the bend allowance from the K-factor.
 
 - `angle_deg` is how far the tab turns from flat (below 180). It folds towards the sketched face's outward normal; `reverse_direction=True` folds away.
-- `fixed_point_mm` is a point on the sketched face on the side that stays, well inside the material. SolidWorks silently folds the other side for a point in a hole or on an edge; the tool detects that, removes the bend and raises.
+- `fixed_point_mm` is a point on the sketched face on the side that stays, well inside the material. SOLIDWORKS silently folds the other side for a point in a hole or on an edge; the tool detects that, removes the bend and raises.
 - A bend too close to a corner or cut-out is refused: build that tab from its folded profile instead.
 
 ### Direct editing: `move_faces`, `delete_faces`, `combine_bodies`, `move_body`
@@ -1012,7 +934,7 @@ For bodies without a feature history (an imported STEP). On a part with its own 
 - `delete_faces(selector | face_indices)`: removes a hole, boss, groove, fillet or chamfer and extends the neighbours to close the gap. Select ALL faces of the feature in one call.
 - `combine_bodies("add" | "subtract" | "common", [main, *others])`; `move_body(name, translate_mm, rotate_axis, rotate_deg, rotate_point_mm, copies)`: `copies=N` keeps the original and adds N, each one more step along.
 - Face `selector.filter`: `geom`, `normal_axis`, `axis` + `at_mm`/`tol_mm` or `min_mm`/`max_mm`, `radius_mm`/`radius_tol_mm`, `within_mm` (`[x0,y0,z0,x1,y1,z1]`, the whole face inside), `min_area_mm2`/`max_area_mm2`, `body`. Imported bores are often two half-cylinders: a filter by radius and region takes both; coaxial faces share a centroid, so prefer it to centroids.
-- Each edit is verified on the geometry (SolidWorks can add a move that moves nothing and report success); an edit without effect is removed and raises.
+- Each edit is verified on the geometry (SOLIDWORKS can add a move that moves nothing and report success); an edit without effect is removed and raises.
 
 ### `chamfer(edge_midpoints_mm=None, distance_mm=0.0, angle_deg=45.0, flip=False, edge_indices=None, edge_circles=None, selector=None, skip_refused=False) -> dict`
 
@@ -1021,7 +943,7 @@ For bodies without a feature history (an imported STEP). On a part with its own 
 **Args:**
 - `edge_midpoints_mm`: list of `[x, y, z]` for LINE edges with known midpoint. Get from `list_edges()` `e["midpoint_mm"]`.
 - `edge_indices`: list of `{"body_name": str, "index": int}` — required for closed-loop circular edges (their `midpoint_mm` is `None`).
-- `distance_mm`: chamfer leg length. Must be > 0. Typical 0.3–0.5 mm deburr, 1–2 mm bolt-hole lead-ins.
+- `distance_mm`: chamfer leg length. Must be > 0.
 - `angle_deg`: must be in (0, 90). Default 45°.
 - `flip`: measure angle from the OTHER adjacent face.
 
@@ -1042,11 +964,11 @@ For bodies without a feature history (an imported STEP). On a part with its own 
 
 **Args:**
 - `edge_midpoints_mm` / `edge_indices`: same dual-addressing as `chamfer`.
-- `radius_mm`: must be > 0. Typical 0.5–1 mm machined-edge softening, 2–5 mm cast transitions, R = 0.5–1.5 × wall_thickness for plastic ribs.
+- `radius_mm`: must be > 0.
 - `tangent_propagation`: `True` (default) propagates fillet along tangent-continuous neighbors.
-- `skip_refused` (also on `chamfer`): SolidWorks refuses a whole set over one bad edge. `True` does every edge it accepts and names the refused ones in `note`; `False` (default) is all or nothing.
+- `skip_refused` (also on `chamfer`): SOLIDWORKS refuses a whole set over one bad edge. `True` does every edge it accepts and names the refused ones in `note`; `False` (default) is all or nothing.
 
-**All edges of one radius go in ONE call.** Every feature rebuilds the part: 32 edges took 1.6 s together and 32 s one by one.
+**All edges of one radius go in ONE call.** Every feature rebuilds the part, so one call per edge is much slower.
 
 **Returns:** `{name: "Fillet<n>", type: "fillet", dimensions: {R1}}`.
 
@@ -1056,28 +978,22 @@ For bodies without a feature history (an imported STEP). On a part with its own 
 
 ### `linear_pattern(feature_names: list[str], direction_reference: str, spacing_mm: float, count: int, reverse=False) -> dict`
 
-> "Pattern features in a single straight line." (`server.py:925`)
+> "Pattern features in a single straight line."
 
 **Args:**
 - `feature_names`: exact names from `get_active_part_info`. Validated up-front.
 - `direction_reference`: entity defining direction — `Axis1`-style axis, linear edge, or sketch-line name. Locale-sensitive.
 - `spacing_mm`: positive mm between consecutive instances.
-- `count`: total instances **including** the original (≥ 2). 5 holes = `count=5`.
+- `count`: total instances **including** the original (≥ 2).
 - `reverse`: flip pattern direction.
 
 **Returns:** `{name: "LPattern<n>", type: "linear_pattern", dimensions: {D1: spacing, Num: count}}`.
 
-**Common workflow:** Hole rows, fin arrays, bolt grids. Single-direction in v1; rectangular grid is deferred.
-
-**Example:**
-```python
-axis = create_reference_axis("Edge<1>@Part1")
-linear_pattern(["Cut-Extrude1"], axis["name"], spacing_mm=15.0, count=5)
-```
+**Limit:** Single-direction in v1; rectangular grid is deferred.
 
 ### `mirror_feature(feature_names: list[str], mirror_plane: str, geometry_pattern=True) -> dict`
 
-> "Mirror features about a plane or planar face." (`server.py:973`)
+> "Mirror features about a plane or planar face."
 
 **Args:**
 - `feature_names`: exact names from `get_active_part_info`.
@@ -1086,37 +1002,49 @@ linear_pattern(["Cut-Extrude1"], axis["name"], spacing_mm=15.0, count=5)
 
 **Returns:** `{name: "Mirror<n>", type: "mirror_feature"}`.
 
-**Common workflow:** Mirror half-modeled symmetric brackets, mirrored mounting bosses.
-
 ### `circular_pattern(feature_names: list[str], axis_name: str, count: int, total_angle_deg=360.0, equal_spacing=True, reverse=False) -> dict`
 
-> "Circular pattern — repeat features around an axis." (`server.py:1023`)
+> "Circular pattern — repeat features around an axis."
 
 **Args:**
 - `axis_name`: `Axis<n>`-style name from `create_reference_axis`.
-- `count`: total instances **including** the original (≥ 2). 6 holes = `count=6`.
+- `count`: total instances **including** the original (≥ 2).
 - `total_angle_deg`: total angular span in degrees (default 360). Validated to (0, 360].
 - `equal_spacing`: `True` (default) divides span equally; `False` = angle BETWEEN consecutive instances.
 
 **Returns:** `{name: "CirPattern<n>", type: "circular_pattern", dimensions: {Num, Angle}}`.
 
-**Common workflow:** Always preceded by `create_reference_axis`. Bolt circles, fan blades, gear-tooth blanks, dial markings.
-
-**Example:**
-```python
-axis = create_reference_axis("Face<3>@Cut-Extrude1")
-circular_pattern(["Cut-Extrude2"], axis["name"], count=6)
-
-# Partial arc — 3 ribs over the top half (180°):
-circular_pattern(
-    ["Boss-Extrude1"], "Axis1",
-    count=3, total_angle_deg=180.0,
-)
-```
+**Common workflow:** Always preceded by `create_reference_axis`.
 
 ---
 
 ## 10. Inspection
+
+### `verify_build_report(drawing_spec_id=None, expected_size_mm=None, expected_mass_g=None, mass_tolerance_pct=2.0, expected_volume_mm3=None, expected_feature_count=None, size_tolerance_mm=None, capture_view_names=None, notes=None, compact=True)`
+
+> The final check of a part. Read-only.
+
+Compares the size, mass and feature count you give with the model; every one you give must match for a `PASS`. With no expected value, or only a volume, the verdict is `NOT_CHECKED`, which is not a pass. See [Reading a verification report](#reading-a-verification-report).
+
+**Limit:** sizes are compared in any order, and the position of a feature is not checked. Compare the hole list and an image with the source.
+
+### `verify_against_spec(expected_size_mm, tolerance_mm=0.5, tolerance_pct=1.0, expected_volume_mm3=None, match_by="sorted")`
+
+> Compare only the overall size with expected values. Read-only.
+
+`match_by="sorted"` ignores orientation; `"positional"` does not. It cannot see a feature in the wrong place.
+
+### `get_mass_properties()`
+
+> Mass, volume, surface area, center of mass, density and moments of inertia of the active part or assembly. Read-only.
+
+**Gotcha:** `sketch_open: true` means a sketch is still being edited; exit it and read again. Without a material the mass is 0.
+
+### `describe_feature(feature_name)`
+
+> Read one feature's type, depth and whether it goes through. Read-only.
+
+Over COM, `through` and `depth_mm` may be `None`, which means unknown. The add-in reads them.
 
 ### `list_edges(body_name: str | None = None, selector=None) -> list[dict]`
 
@@ -1135,7 +1063,7 @@ circular_pattern(
 }
 ```
 
-**Common workflow:** Pre-fillet/pre-chamfer enumeration. The LLM enumerates → reasons spatially ("the four top edges have z=10 mm") → passes midpoints to `fillet` / `chamfer`.
+**Common workflow:** Pre-fillet/pre-chamfer enumeration. List the edges, choose by position, and pass the midpoints to `fillet` / `chamfer`.
 
 **Gotcha:** Edges can't be selected by name string in part-doc context — coordinate matching is the only durable address. Use returned midpoints verbatim.
 
@@ -1161,19 +1089,9 @@ circular_pattern(
 
 **Token economy (server-side):** keys that are structurally N/A for the face type (`normal` on non-planar, `radius_mm`/`axis` on non-cylindrical) are omitted — use `.get()`. On the applicable type an explicit `None` survives and means "SW didn't expose it". All mm floats in geometry reads are rounded to 6 decimals at the tool boundary.
 
-**Common workflow:** Pre-`create_sketch_on_face` enumeration. The LLM enumerates → reasons spatially ("the top face has the largest +Z normal") → passes the centroid to `create_sketch_on_face`.
+**Common workflow:** Pre-`create_sketch_on_face` enumeration. List the faces, choose by position, and pass the centroid to `create_sketch_on_face`.
 
 **Gotcha:** Per-body face ordering depends on SW's internal topology and is NOT durable across rebuilds. Re-run `list_faces` immediately before `create_sketch_on_face`.
-
-**Example:**
-```python
-faces = list_faces()
-top = max(
-    (f for f in faces if f["normal"] and f["normal"][2] > 0.9),
-    key=lambda f: f["centroid_mm"][2],
-)
-# top["centroid_mm"] = [25.0, 25.0, 20.0] for a 50×50×20 block
-```
 
 ### `get_feature_inventory() -> dict`
 
@@ -1198,7 +1116,7 @@ This is the whole-tree version of `describe_feature`: instead of asking about on
       "diameter_mm": float | None,
       "radius_mm": float | None,
       "occluded": bool,                  # true -> an iso render can't verify it
-      "sources": {"dims", "through", "diameter"},  # 'feature' | 'geometry' | 'addin' | 'mock' | 'com_feature_dims' | None
+      "sources": {"dims", "through", "diameter"},  # 'feature' | 'geometry' | 'addin' | 'com_feature_dims' | None
       "unverified": [str, ...]           # data that's unknown, e.g. ["through"]
     }, ...
   ],
@@ -1207,18 +1125,16 @@ This is the whole-tree version of `describe_feature`: instead of asking about on
 }
 ```
 
-**Source legend.** Each datum is tagged so you know how much to trust it: `feature` = read from the feature's own dims; `geometry` = inferred from a matching cylindrical face (no exact face↔feature join — advisory); `addin` = the in-process add-in's real feature definition; `com_feature_dims`/`mock` = the degraded path. `through=None` over the COM driver is genuine unknown, not "blind" — never assume.
+**Source legend.** Each datum is tagged so you know how much to trust it: `feature` = read from the feature's own dims; `geometry` = inferred from a matching cylindrical face (no exact face↔feature join — advisory); `addin` = the in-process add-in's real feature definition; `com_feature_dims` = the degraded path. `through=None` over the COM driver is genuine unknown, not "blind" — never assume.
 
 **`occluded` / UNVERIFIED-by-render.** A cut whose surfaces sit inside the body silhouette can't be confirmed by `capture_views` — every iso projection hides it. The inventory flags it `occluded:true`; verify it deterministically (`list_faces` radius + Z-band, or `verify_build_report`'s `occluded_features`) and label anything a render can't see **UNVERIFIED-by-render**. A true section render (`capture_views` `section`) is UNVERIFIED on the pywin32 binding — don't claim it succeeded.
 
-**Modify-gate recipe (the inventory is a contract):**
-```python
-before = get_feature_inventory()        # 1. read EVERY feature
-# 2. enumerate them in chat; name exactly which one(s) change
-extrude_cut(...)                         # 3. change one thing, one mutator per message
-after = get_feature_inventory()          # 4. re-read and reconcile
-assert after["feature_count"] == before["feature_count"] + 1   # others survived
-```
+**Modify gate (the inventory is a contract):**
+
+1. Read every feature with `get_feature_inventory`.
+2. List them and name exactly which ones change.
+3. Change one thing, with one mutator per message.
+4. Read the inventory again and confirm that every other feature survived.
 
 ### `get_bounding_box() -> dict`
 
@@ -1235,8 +1151,6 @@ assert after["feature_count"] == before["feature_count"] + 1   # others survived
 ```
 
 **Common workflow:** Cheap non-visual verification after a build — confirm overall dimensions match intent BEFORE trusting the feature tree. Also: stock/billet selection, nesting envelope. Unions every solid body (multi-body safe).
-
-**Example:** `assert abs(get_bounding_box()["size_mm"][0] - 100) < 0.5` — sanity-check a 100 mm plate.
 
 ### `capture_views(views=None, with_dims=False, section=None) -> list`
 
@@ -1263,18 +1177,11 @@ configuration before capturing sensitive documents.
 
 **Time economy (COM path):** each view sleeps a render-settle before SaveAs (default 1.0 s — below that, views come out aliased/duplicated on SW 2026). `SOLIDWORKS_HARNESS_VIEW_SETTLE_SEC` overrides; lower it ONLY if every requested view still renders distinct. (The in-process add-in path has its own compiled 450 ms settle.)
 
-**Example:**
-```python
-extrude_sketch(25.0)
-capture_views(views=["iso", "front"])   # eyeball it
-get_bounding_box()                       # confirm extents numerically
-```
-
 ---
 
 ## 11. Composites — one-call helpers
 
-Composites live ONLY in `server.py` (no Protocol method, no Mock/WinCom impl). They call `client.<primitive>(...)` repeatedly. ALL inputs are validated UP FRONT before any state change. Args are user-intent (e.g. `center_x_mm` + `width_mm`), not SW-API form (corner-to-corner).
+Composites combine several basic tools in one call. ALL inputs are validated UP FRONT before any state change. Args are user-intent (e.g. `center_x_mm` + `width_mm`), not SW-API form (corner-to-corner).
 
 ### `build_closed_profile(plane: str, segments: list[dict], close=True, name_hint=None, exact=True, variables=None) -> dict`
 
@@ -1284,13 +1191,51 @@ Composites live ONLY in `server.py` (no Protocol method, no Mock/WinCom impl). T
 - `plane`: sketch plane (English aliases, localized UI names, or a reference-plane name).
 - `segments`: ordered loop; each item is `{"type":"line","x1","y1","x2","y2"}` or `{"type":"arc","cx","cy","radius_mm","start_angle_deg","end_angle_deg","direction"}`. Each segment's end must meet the next segment's start.
 - `close`: if True (default), auto-add a closing line from the last endpoint to the first start when there's a gap; if False and the loop is open, raises.
-- `exact`: if True (**default**), draw the loop in SolidWorks' exact mode (`ISketchManager.AddToDB`) — segments land at their exact input coordinates with NO automatic-relation inference, so a complex profile does NOT drift 1–3 mm (and mass several %) as SW relaxes inferred relations. Pass False only to let SW infer H/V/tangent relations for later parametric editing (and accept the drift). Verified: a true-arc Tool Block builds at the exact bbox/mass instead of drifting by mm and grams.
+- `exact`: if True (**default**), draw the loop in SOLIDWORKS' exact mode (`ISketchManager.AddToDB`) — segments land at their exact input coordinates with NO automatic-relation inference, so a complex profile does NOT drift 1–3 mm (and mass several %) as SW relaxes inferred relations. Pass False only to let SW infer H/V/tangent relations for later parametric editing (and accept the drift).
 
 **Returns:** `{sketch_name, plane, segment_count, closed, exact, vertices}` — the sketch is left OPEN (add relations/dimensions, then `extrude_sketch`).
 
 **Common workflow:** closed outline in one call → `add_sketch_relation` / `add_sketch_dimension` / `add_sketch_fillet` → `extrude_sketch`.
 
 **Gotchas:** Validates the whole loop UP-FRONT (chaining + closure) before any SW call — an open loop raises naming the offending segment, so the part is never half-drawn. Call-count atomic, NOT SW-transactional.
+
+### `build_extruded_closed_profile(segments, depth_mm, plane="front", end_condition="blind", reverse_direction=False, merge=True, exact=True, variables=None)` · `build_revolved_profile(segments, plane="front", axis_reference_1="front", axis_reference_2="top", angle_deg=360.0, reverse_direction=False, merge=True, exact=True, variables=None)`
+
+> Draw an exact closed profile, then extrude or revolve it, in one call.
+
+`segments` has the format of `build_closed_profile`. Coordinates and depth accept expressions over `variables`, so another size is the same call with other values.
+
+### `build_plate_with_hole_pattern(width_mm, height_mm, thickness_mm, hole_diameter_mm, hole_positions_mm=None, plane="front", origin_x_mm=0.0, origin_y_mm=0.0, bolt_circle_diameter_mm=None, bolt_count=None, bolt_circle_center_x_mm=None, bolt_circle_center_y_mm=None, angle_offset_deg=0.0, reverse_direction=False)`
+
+> A rectangular plate with through holes, at given positions or on a bolt circle.
+
+### `build_l_bracket(leg1_length_mm, leg2_length_mm, width_mm, thickness_mm=5.0, leg1_bolt_count=2, leg2_bolt_count=2, bolt_hole_diameter_mm=8.5, bolt_hole_inset_mm=15.0)`
+
+> An L-shaped bracket with a row of holes in each leg.
+
+### `build_stepped_shaft(diameters_mm, lengths_mm, angle_deg=360.0, merge=True)`
+
+> A shaft from a list of diameters and lengths, along +X from the origin.
+
+Steps are plain cylinders with square shoulders. Add chamfers or fillets afterwards.
+
+### `build_threaded_boss(plane, center_x_mm, center_y_mm, outer_diameter_mm, height_mm, thread_size, thread_depth_mm=None, end_condition="blind", reverse_extrude=False, tap_target_bodies=None)`
+
+> A round boss with a tap-drill hole in its center.
+
+`thread_size` is M5, M6, M8, M10 or M12. The hole has the tap-drill diameter; no thread is modelled.
+
+### `add_drill_pattern(hole_type, size, positions_mm, plane=None, face_centroid_mm=None, end_condition="blind", depth_mm=0.0, counterbore_depth_mm=None)`
+
+> ISO holes at several positions on a plane or face.
+
+`hole_type` is `"tap"`, `"clearance"` or `"counterbore"`. The holes are plain cuts, without cosmetic threads.
+
+### `build_part_dsl(script, dry_run=False, rebuild=True)`
+
+> Build a part from one chained expression, run as a single batch.
+
+The script is parsed, not executed: only the listed methods and literal values are accepted. `dry_run=True` returns the steps without running them. It cannot sketch on a face.
 
 ### `build_rectangular_pocket(plane: str, center_x_mm, center_y_mm, width_mm, height_mm, depth_mm=0.0, end_condition="blind", reverse_direction=False, target_bodies=None) -> dict`
 
@@ -1309,8 +1254,6 @@ Composites live ONLY in `server.py` (no Protocol method, no Mock/WinCom impl). T
 
 **Gotcha:** No `mid_plane` / reference-geometry conditions — composite is intentionally narrow. Use `extrude_cut` directly for those.
 
-**Example:** `build_rectangular_pocket("front", 0, 0, 30, 20, 5)` — 30 × 20 mm pocket, 5 mm deep.
-
 ### `build_flange_boss(plane, center_x_mm, center_y_mm, outer_diameter_mm, height_mm, bore_diameter_mm: float | None = None, reverse_extrude=False, bore_target_bodies=None) -> dict`
 
 > Create a cylindrical boss with an optional through-bore.
@@ -1325,8 +1268,6 @@ Composites live ONLY in `server.py` (no Protocol method, no Mock/WinCom impl). T
 **Returns:** `{boss: Feature, bore: Feature | None}`.
 
 **Gotcha:** Bore is always `through_all`. For blind bores, call `extrude_cut` separately after this composite.
-
-**Example:** `build_flange_boss("top", 0, 0, 40, 8, bore_diameter_mm=20)` — Ø40 boss, 8 mm tall, Ø20 through-bore.
 
 ### `add_bolt_circle(plane, center_x_mm, center_y_mm, circle_diameter_mm, hole_count, hole_diameter_mm, angle_offset_deg=0.0, end_condition="through_all", depth_mm=0.0, reverse_direction=False, target_bodies=None) -> dict`
 
@@ -1346,8 +1287,6 @@ Composites live ONLY in `server.py` (no Protocol method, no Mock/WinCom impl). T
 
 **Gotcha:** NOT parametric. Changing `hole_count` requires deleting the feature and re-running. For parametric counts, use `create_reference_axis` + `circular_pattern` instead.
 
-**Example:** `add_bolt_circle("top", 0, 0, 60, 6, 8.5)` — 6× M8 medium clearance on Ø60 BC.
-
 ### `break_all_edges(distance_mm=0.5, angle_deg=45.0, min_edge_length_mm=1.0, body_name=None, include_arcs=True) -> dict`
 
 > Chamfer every qualifying linear edge.
@@ -1359,7 +1298,7 @@ particular drafting or manufacturing standard.
 **Composes:** `list_edges(body_name)` → filter linear edges with valid midpoints + length ≥ `min_edge_length_mm` → ONE `chamfer(midpoints, ...)` call.
 
 **Args:**
-- `distance_mm`: chamfer leg length. Default 0.5 mm — typical machined-edge deburr. 0.3 mm for fine, 1.0 mm for noticeable lead-ins.
+- `distance_mm`: chamfer leg length. Default 0.5 mm.
 - `angle_deg`: 0 < angle < 90; default 45°.
 - `min_edge_length_mm`: skip edges shorter than this. Default 1.0 mm — filters tiny sub-edges from prior fillet/chamfer features.
 - `body_name`: optional restriction to one body.
@@ -1377,7 +1316,7 @@ particular drafting or manufacturing standard.
 **Composes:** Same as `break_all_edges` but calls `fillet`.
 
 **Args:**
-- `radius_mm`: default 1.0 mm — typical machined-edge softening.
+- `radius_mm`: default 1.0 mm.
 - `tangent_propagation`: `True` (default) collapses adjacent edges into one filleted region.
 - `min_edge_length_mm` / `body_name`: same as `break_all_edges`.
 
@@ -1391,13 +1330,13 @@ particular drafting or manufacturing standard.
 
 **Composes:** `create_reference_plane("top", D/2)` (tangent to shaft top) → `create_sketch` → `create_slot` → `extrude_cut(blind, reverse_direction=True)`.
 
-**LOAD-BEARING:** `reverse_direction=True` is built into the composite. The default extrude_cut direction goes AWAY from the body for offset-plane sketches (cuts empty space above the cylinder); True flips it DOWN into the shaft.
+**Important:** `reverse_direction=True` is built into the composite. The default extrude_cut direction goes AWAY from the body for offset-plane sketches (cuts empty space above the cylinder); True flips it DOWN into the shaft.
 
 **Args:**
 - `end`: `"start"` (X=0 end) or `"end"` (max-X end). Resolved best-effort via `get_bounding_box` on the active part.
 - `diameter_at_end_mm`: used to compute the tangent-plane offset (= D/2) and validate `D > depth + 1` (need ≥1mm remaining material).
 - `keyway_length_mm > keyway_width_mm` (slot is rectangle + 2 semicircles).
-- DIN 6885 standard widths: Ø6-8 → 3mm, Ø10-12 → 4mm, Ø13-17 → 5mm, Ø18-22 → 6mm, Ø22-30 → 8mm, Ø30-38 → 10mm.
+- Take the keyway size from the standard or drawing that applies to the part.
 
 **Returns:** `{cut, plane, ...echo, keyway_start_x_mm, keyway_end_x_mm, shaft_bbox_mm, [warning]}`. The `warning` field appears only when the resolved keyway extends beyond the active part's bbox extent — non-fatal, surfaces the question without raising.
 
@@ -1405,16 +1344,17 @@ particular drafting or manufacturing standard.
 
 **Gotcha (best-effort end resolution):** multi-feature parts (shaft + flange + end cap) may have bbox X-extremes that don't correspond to the shaft tip. Audit via the returned `keyway_start_x_mm` / `keyway_end_x_mm`.
 
-**Example — keyway on the start end of a Ø20 shaft (DIN 6885 6mm wide):**
-```python
-build_stepped_shaft(diameters_mm=[20, 30, 20], lengths_mm=[60, 80, 40])
-add_end_keyway(end="start", diameter_at_end_mm=20,
-               keyway_width_mm=6, keyway_length_mm=20, keyway_depth_mm=3)
-```
-
 ---
 
-## 12. Save
+## 12. Documents
+
+### `open_document(path)`
+
+> Open a part, assembly or drawing, or import a neutral file.
+
+STEP, IGES, Parasolid and SAT files open as a new unsaved part whose bodies have no feature history. Edit those with the direct-editing tools.
+
+**Gotcha:** if a document with the same name is already open, SOLIDWORKS activates that one.
 
 ### `save_active_document() -> dict`
 
@@ -1442,7 +1382,7 @@ add_end_keyway(end="start", diameter_at_end_mm=20,
 > Save the active document to an explicit file path. Unlike `save_active_document` — which only works on docs that already have a filename — `save_as` handles a fresh, never-saved document and sets its filename in one call.
 
 **Args:**
-- `path`: absolute file path INCLUDING extension. SolidWorks infers doc type from extension: `.SLDPRT` (parts), `.SLDASM` (assemblies), `.SLDDRW` (drawings); `.STEP` / `.IGS` / `.X_T` / `.STL` export a copy with every body (a part with no bodies is refused). STEP / IGS / SAT keep each full cylinder as one face: SolidWorks' "Split periodic faces" option is switched off for the export, then put back. Wrong extension → the save fails.
+- `path`: absolute file path INCLUDING extension. SOLIDWORKS infers doc type from extension: `.SLDPRT` (parts), `.SLDASM` (assemblies), `.SLDDRW` (drawings); `.STEP` / `.IGS` / `.X_T` / `.STL` export a copy with every body (a part with no bodies is refused). STEP / IGS / SAT keep each full cylinder as one face: SOLIDWORKS' "Split periodic faces" option is switched off for the export, then put back. Wrong extension → the save fails.
 
 **Returns:** same shape as `save_active_document`, plus `created_dirs`: the folders this call created (empty when the parent already existed).
 
@@ -1453,11 +1393,6 @@ add_end_keyway(end="start", diameter_at_end_mm=20,
 - CAD documents are gitignored by this repository. Saving outside the repository
   also avoids accidentally mixing generated artifacts with source files.
 
-**Example:**
-```python
-save_as(r"C:\CAD\output\bracket_v1.SLDPRT")
-```
-
 ---
 
 ### `close_active_document(force: bool = False) -> dict`
@@ -1465,7 +1400,7 @@ save_as(r"C:\CAD\output\bracket_v1.SLDPRT")
 > Close the active document. Default refuses dirty docs; `force=True` discards unsaved changes silently.
 
 **Args:**
-- `force`: `False` (default) raises if the active document has unsaved changes — caller is expected to `save_active_document` first. `True` discards changes silently via `ISldWorks.QuitDoc` — use only when the doc is disposable: one this task created itself (rebuilding from scratch). Never force-close a document the designer had open or one holding the designer's unsaved work.
+- `force`: `False` (default) raises if the active document has unsaved changes — caller is expected to `save_active_document` first. `True` discards changes silently via `ISldWorks.QuitDoc` — use only when the doc is disposable: one this task created itself (rebuilding from scratch). Never force-close a document the user had open or one holding unsaved work.
 
 **Returns:** `{"closed": bool, "name": str, "was_modified": bool}`. `name` is the document title with trailing `*` stripped. `was_modified=True` indicates `force=True` was needed.
 
@@ -1473,31 +1408,22 @@ save_as(r"C:\CAD\output\bracket_v1.SLDPRT")
 
 **Implementation notes:**
 - Dirty check: `IModelDoc2.GetSaveFlag` (a property under late binding).
-- Clean close: `ISldWorks.CloseDoc(title)` — late binding works (no DISPID ceremony).
-- Force close: `ISldWorks.QuitDoc(title)` — the SW API for silent discard. We tried `IModelDoc2.SetSaveFlag(False)` first; that method only SETS the dirty flag (no bool arg accepted). `QuitDoc` is the correct mechanism.
+- Force close: `ISldWorks.QuitDoc(title)` — the SW API for silent discard.
 
 **Raises:**
 - `SolidWorksError` if no document is active.
 - `SolidWorksError` ("has unsaved changes") if the doc is dirty and `force=False`.
 
-**Example — canonical iterative-rebuild flow:**
-```python
-save_as(r"C:\CAD\output\shaft.SLDPRT")
-close_active_document()        # default: errors if unsaved
-new_part()                      # fresh blank
-# ... reconstruct geometry ...
-```
-
 ---
 
-### `new_part() -> dict`
+### `new_part(material=None)`
 
 > Create + activate a new empty part. Use when no part is open or you want a fresh start — geometry tools require an active part.
 
 **Args:** none. **Returns:** `{"name": str, "type": "part", "created": True}`
 
 **Gotchas:**
-- Requires SolidWorks already running — does NOT launch the process.
+- Requires SOLIDWORKS already running — does NOT launch the process.
 - Primary path is `NewDocument(default part template)`; falls back to the legacy parameterless `NewPart()` when no default template is configured (common on fresh installs).
 - Directly unblocks the "SW closed / no active document" wall — call this instead of asking the user to open a part by hand.
 
@@ -1515,12 +1441,12 @@ new_part()                      # fresh blank
 
 ### `undo() -> dict`
 
-> Undo the last SolidWorks step.
+> Undo the last SOLIDWORKS step.
 
-**Args:** none. **Returns:** `{"undone": bool, "note": str}` — `undone=False` = the document did not change (nothing to undo, or a step SolidWorks can't undo).
+**Args:** none. **Returns:** `{"undone": bool, "note": str}` — `undone=False` = the document did not change (nothing to undo, or a step SOLIDWORKS can't undo).
 
-**LOAD-BEARING caveat — undo is COARSE:**
-- It reverses the **last SolidWorks step**, which is **NOT** necessarily your last MCP tool call. One MCP tool can be several SW steps (or none).
+**Important — undo is coarse:**
+- It reverses the **last SOLIDWORKS step**, which is **NOT** necessarily your last MCP tool call. One MCP tool can be several SW steps (or none).
 - It **cannot** recover a closed/lost document — prevent that by saving early, don't rely on undo.
 - Verify with `capture_views` / `get_active_part_info` after undoing. Do **not** chain blind undos.
 
@@ -1528,7 +1454,7 @@ new_part()                      # fresh blank
 
 > Roll the feature tree back to just before the named feature (`IFeatureManager.EditRollback`), suspending it and everything after it.
 
-**Args:** `feature_name` — exact name, e.g. `"Cut-Extrude1"`.
+**Args:** `feature_name` — exact name.
 
 **Returns:** `{rolled_back_to, rollback_index, suspended_count, ok}`.
 
@@ -1554,8 +1480,8 @@ new_part()                      # fresh blank
 
 **Returns:** `{indexed, skipped_unchanged, removed_stale, failed: [{file, error}], parts, bores, db_path, truncated_at_max_parts}`.
 
-**LOAD-BEARING gotchas:**
-- It OPENS AND CLOSES documents in SolidWorks — run with SW idle. It only closes what it opened itself: a part already open in SW (its own window, or loaded by an open assembly) is never opened or closed — it lands in `failed` ("<file> is open in SolidWorks — save/close it first") and is retried on the next run. Per-file failures are collected in `failed`, not fatal.
+**Important:**
+- It OPENS AND CLOSES documents in SOLIDWORKS — run with SW idle. It only closes what it opened itself: a part already open in SW (its own window, or loaded by an open assembly) is never opened or closed — it lands in `failed` ("<file> is open in SOLIDWORKS — save/close it first") and is retried on the next run. Per-file failures are collected in `failed`, not fatal.
 - Incremental by (mtime + size): a touched-but-identical file re-reads; an edited-in-place same-second file could be missed — use `rebuild=True` when in doubt.
 - Bore detail is best-effort: it needs `list_faces` to emit `box_mm` (in-process add-in). Over bare COM the index still carries filename/bbox/mass/feature counts.
 - The index is derived from the indexed CAD files and is stored in the parts folder. `*solidworks_harness_index.sqlite` is gitignored. Any further copying, backup, or synchronization depends on the user's filesystem configuration.
@@ -1573,85 +1499,11 @@ new_part()                      # fresh blank
 
 **Returns:** `{count, results: [{filename, path, part_name, bbox_size_mm, mass_g, feature_count, cut_count, bore_count, bores, notes, indexed_at}]}`.
 
-**Example:**
-```python
-build_part_index(r"D:\\Parts\\Library")
-query_part_library(r"D:\\Parts\\Library", text="bearing housing", bore_diameter_mm=40)
-```
+### `search_part_catalog(spec, resources=None, top_n=3, needs_edit=False)`
 
----
+> Return search links for a standard part in online catalogs.
 
-## Workflow recipes
-
-### Recipe 1 — Build a 50 × 30 × 5 mm bracket and save
-
-```python
-create_sketch("front")
-create_rectangle(0, 0, 50, 30)
-extrude_sketch(5.0)
-save_as(r"C:\CAD\output\bracket_v1.SLDPRT")
-```
-
-### Recipe 2 — Drill 4 bolt holes through a flat plate
-
-```python
-# Single sketch + single cut feature, NOT parametric:
-add_bolt_circle("top", 0, 0, circle_diameter_mm=60, hole_count=4, hole_diameter_mm=8.5)
-```
-
-For a flange WITH a center bore plus the bolt circle:
-
-```python
-build_flange_boss("top", 0, 0, outer_diameter_mm=80, height_mm=8, bore_diameter_mm=20)
-add_bolt_circle("top", 0, 0, circle_diameter_mm=60, hole_count=4, hole_diameter_mm=8.5)
-```
-
-### Recipe 3 — Variant family with three sizes
-
-```python
-build_variant_family(
-    feature_name="Boss-Extrude1",
-    dimension_name="D1",
-    variants={"Short": 80.0, "Medium": 120.0, "Long": 160.0},
-    activate_at_end="Medium",
-)
-# {"created": ["Short", "Medium", "Long"], "active_at_end": "Medium", "save_status": "saved"}
-```
-
-### Recipe 4 — Stack two parts in an assembly (fully constrained)
-
-```python
-c1 = insert_component("C:/parts/Bracket.sldprt")          # → "Bracket-1"
-c2 = insert_component("C:/parts/Bracket.sldprt")          # → "Bracket-2"
-stack_components("Bracket-1", "top", "Bracket-2", "bottom")
-# 3 mates: touching_faces + 2 perpendicular axis alignments.
-```
-
-### Recipe 5 — Drill a hole through the top face of an existing block (chained-feature workflow)
-
-```python
-# Block already exists from prior create_sketch("front") + rectangle + extrude_sketch(20).
-faces = list_faces()
-top = max(
-    (f for f in faces if f["normal"] and f["normal"][2] > 0.9),
-    key=lambda f: f["centroid_mm"][2],
-)
-create_sketch_on_face(top["centroid_mm"])
-create_circle(25, 25, 5)                                   # Ø10 hole at face center
-extrude_cut(end_condition="through_all")
-
-# Note: extrude_sketch (boss) here would default to extruding INTO the body
-# — for a raised hub on top, pass reverse_direction=True. The cut workflow
-# above goes the right direction by default.
-```
-
-### Recipe 6 — Universal deburr on every linear edge
-
-```python
-break_all_edges()                          # default 0.5 mm × 45°
-# or
-break_all_edges(distance_mm=1.0, body_name="Boss-Extrude2")
-```
+It makes links from the description you give. It does not search the catalogs, download files or confirm that a match exists. See [OPEN_RESOURCE_LANE.md](OPEN_RESOURCE_LANE.md).
 
 ---
 
