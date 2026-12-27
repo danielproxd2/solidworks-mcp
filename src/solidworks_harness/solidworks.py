@@ -17,6 +17,8 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Protocol
 
+from solidworks_harness.settings import setting
+
 
 class SolidWorksError(Exception):
     """Raised when a SolidWorks operation fails for a reason other than bad input."""
@@ -119,11 +121,11 @@ _DEFAULT_VIEWS = ("iso", "front", "top", "right")
 # 1.0s with a message pump before and after gives a stable 4/4 across
 # repeated runs on SW 2026). 4 views ≈ 4s — acceptable for a
 # verification step that prevents unwinding ten wrong feature calls.
-# MCP_CAD_VIEW_SETTLE_SEC overrides (slower machine still aliasing →
+# SOLIDWORKS_HARNESS_VIEW_SETTLE_SEC overrides (slower machine still aliasing →
 # raise it; fast machine → lower it ONLY if every requested view still
 # comes out distinct — an aliased view corrupts the perception loop).
 def _view_settle_sec() -> float:
-    raw = os.environ.get("MCP_CAD_VIEW_SETTLE_SEC", "").strip()
+    raw = setting("VIEW_SETTLE_SEC").strip()
     try:
         return float(raw) if raw else 1.0
     except ValueError:
@@ -188,7 +190,7 @@ def _validate_section_spec(section: dict | None) -> tuple[str, float] | None:
 # for each just-returned view is still on disk when FastMCP serializes
 # the result; only superseded older captures are overwritten.
 _VIEWS_DIR = os.path.join(
-    tempfile.gettempdir(), f"mcp_cad_views_{os.getpid()}"
+    tempfile.gettempdir(), f"solidworks_harness_views_{os.getpid()}"
 )
 
 
@@ -241,12 +243,12 @@ _MINIMAL_PNG_BYTES = _encode_png(16, 16, [b"\x3c\x3c\x3c" * 16 for _ in range(16
 
 # Cap the long edge of each capture_views PNG. SOLIDWORKS SaveAs writes the full
 # viewport, which is larger than most visual-verification workflows require.
-# MCP_CAD_VIEW_MAX_PX overrides this value; <= 0 disables the cap entirely.
+# SOLIDWORKS_HARNESS_VIEW_MAX_PX overrides this value; <= 0 disables the cap entirely.
 _VIEW_MAX_PX_DEFAULT = 1100
 
 
 def _view_max_px() -> int:
-    raw = os.environ.get("MCP_CAD_VIEW_MAX_PX", "").strip()
+    raw = setting("VIEW_MAX_PX").strip()
     try:
         return int(raw) if raw else _VIEW_MAX_PX_DEFAULT
     except ValueError:

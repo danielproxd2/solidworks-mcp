@@ -12,25 +12,25 @@ count as one call.
 from __future__ import annotations
 
 import difflib
-import os
 import time
 from typing import Any, Callable
 
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
-from mcp_cad.tool_policy import LIVE_READS, MODEL, VERIFIERS, annotations_for
+from solidworks_harness.settings import PREFIX, setting
+from solidworks_harness.tool_policy import LIVE_READS, MODEL, VERIFIERS, annotations_for
 
 
 def _limit(name: str, default: float) -> float:
     """A numeric limit from the environment; <= 0 disables it."""
-    raw = os.environ.get(name, "").strip()
+    raw = setting(name).strip()
     if not raw:
         return default
     try:
         return float(raw)
     except ValueError:
-        raise ValueError(f"{name} must be a number; got {raw!r}") from None
+        raise ValueError(f"{PREFIX}{name} must be a number; got {raw!r}") from None
 
 
 class RunLimits:
@@ -56,9 +56,9 @@ class RunLimits:
     @classmethod
     def from_env(cls) -> RunLimits:
         return cls(
-            max_changes=_limit("MCP_CAD_MUTATOR_CAP", 120),
-            max_minutes=_limit("MCP_CAD_STREAK_MINUTES", 60),
-            max_failures=_limit("MCP_CAD_CONSEC_FAIL_CAP", 6),
+            max_changes=_limit("MUTATOR_CAP", 120),
+            max_minutes=_limit("STREAK_MINUTES", 60),
+            max_failures=_limit("CONSEC_FAIL_CAP", 6),
         )
 
     def reset(self) -> None:

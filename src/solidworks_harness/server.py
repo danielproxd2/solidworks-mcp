@@ -2,7 +2,7 @@
 
 Exposes the `SolidWorksClient` Protocol surface as MCP tools. The active client is
 either `WinComSolidWorksClient` (default — drives a running SolidWorks via COM) or
-`MockSolidWorksClient` (set `MCP_CAD_USE_MOCK=1` for non-Windows dev).
+`MockSolidWorksClient` (set `SOLIDWORKS_HARNESS_USE_MOCK=1` for non-Windows dev).
 
 The live tool catalog (grouped by capability) is generated at module
 load from the FastMCP registry — see `_generate_catalog()` and the
@@ -14,33 +14,33 @@ import contextlib
 import functools
 import inspect
 import math
-import os
+import sys
 from pathlib import Path
 
 from mcp.server.fastmcp import Image
 
-from mcp_cad.assembly_ir import (
+from solidworks_harness.assembly_ir import (
     AssemblyPlan,
     MATE_STEP_TOOLS,
     substitute_placeholders,
 )
-from mcp_cad.batch_inputs import (
+from solidworks_harness.batch_inputs import (
     read_ops_file,
     resolve_batch_expressions,
     validate_variables,
 )
-from mcp_cad.batch_ir import (
+from solidworks_harness.batch_ir import (
     SOURCE_MUTATING_VERBS,
     BatchJobPlan,
 )
-from mcp_cad.macro_ir import MacroJobPlan
-from mcp_cad.drawing_ir import (
+from solidworks_harness.macro_ir import MacroJobPlan
+from solidworks_harness.drawing_ir import (
     DrawingSpec,
     compile_feature_plan,
     expected_size_from_spec,
     reconcile_internal_features,
 )
-from mcp_cad.verification import (
+from solidworks_harness.verification import (
     _CUT_BUILT_TYPES,
     _looks_like_section_view,
     characterize_built_feature,
@@ -50,21 +50,22 @@ from mcp_cad.verification import (
     has_unresolved_placeholder,
     section_view_for_axis,
 )
-from mcp_cad.dsl import DslError, compile_dsl
-from mcp_cad.expr import eval_dim_expression
-from mcp_cad.guarded_mcp import GuardedMCP
-from mcp_cad.result_format import install_compact_json
-from mcp_cad.part_index import (
-    INDEX_FILENAME,
+from solidworks_harness.dsl import DslError, compile_dsl
+from solidworks_harness.expr import eval_dim_expression
+from solidworks_harness.guarded_mcp import GuardedMCP
+from solidworks_harness.result_format import install_compact_json
+from solidworks_harness.part_index import (
     DocumentOpenInSolidWorks,
     PartIndex,
     ensure_not_open,
     index_folder,
+    index_path,
     iter_doc_files,
 )
-from mcp_cad.profile_math import closed_profile_properties
-from mcp_cad import catalog
-from mcp_cad.solidworks import (
+from solidworks_harness.profile_math import closed_profile_properties
+from solidworks_harness import catalog
+from solidworks_harness.settings import prefer_existing, setting
+from solidworks_harness.solidworks import (
     MockSolidWorksClient,
     SolidWorksClient,
     SolidWorksConnectionError,
@@ -91,14 +92,14 @@ from mcp_cad.solidworks import (
 
 
 _CATALOG_HEADER = (
-    "MCP_CAD: a local MCP server for controlled SOLIDWORKS automation. Tools "
+    "solidworks-harness: a local agent harness for SOLIDWORKS, served over MCP. Tools "
     "expose explicit, deterministic operations for parts, assemblies, and "
     "drawings. Model-changing operations should be reviewed and approved before "
     "they are applied."
 )
 
 
-mcp = GuardedMCP("MCP_CAD")
+mcp = GuardedMCP("solidworks-harness")
 
 
 def _cleandoc_on_register(register):
@@ -127,16 +128,16 @@ mcp.tool = _cleandoc_on_register(mcp.tool)
 # pretty-prints with indent=2 — ~30% whitespace that stays in context for the
 # rest of the session). One swap of FastMCP's result->text converter; tools/list,
 # structuredContent and image results are untouched. Rationale + the mcp version
-# it was verified on: mcp_cad/result_format.py.
+# it was verified on: solidworks_harness/result_format.py.
 install_compact_json()
-if os.environ.get("MCP_CAD_USE_MOCK") == "1":
+if setting("USE_MOCK") == "1":
     _real_client = MockSolidWorksClient()
-elif os.environ.get("MCP_CAD_USE_ADDIN") == "1":
+elif setting("USE_ADDIN") == "1":
     # In-process C# add-in backend: routes ported Protocol methods over a local
     # named pipe to the add-in (in-process, early-bound), falling back to the
     # out-of-process COM driver for everything not yet ported. Imported lazily so
     # the dependency (and its pywin32 pipe use) only loads when selected.
-    from mcp_cad.addin_client import PipeAddinSolidWorksClient
+    from solidworks_harness.addin_client import PipeAddinSolidWorksClient
 
     _real_client = PipeAddinSolidWorksClient()
 else:
@@ -219,7 +220,7 @@ def _compact_floats(obj, ndigits: int = _FLOAT_NDIGITS):
 
 def _mutation_receipt(result: dict) -> dict:
     """Stamp a tool result with a post-mutation receipt (default ON;
-    MCP_CAD_RECEIPT=0 disables).
+    SOLIDWORKS_HARNESS_RECEIPT=0 disables).
 
     The receipt is ``feature_count`` read from LIVE state AFTER the mutation —
     an independent read a fabricated "success" string cannot keep consistent
@@ -237,7 +238,7 @@ def _mutation_receipt(result: dict) -> dict:
     if not isinstance(result, dict):
         return result
     result = _compact_floats(result)
-    if os.environ.get("MCP_CAD_RECEIPT", "1") == "0":
+    if setting("RECEIPT", "1") == "0":
         return result
     try:
         part = client.get_active_part_info()
@@ -248,7 +249,7 @@ def _mutation_receipt(result: dict) -> dict:
 
 def _with_receipt(fn):
     """Wrap a part-geometry mutator so its dict result carries the post-state
-    receipt (default ON; MCP_CAD_RECEIPT=0 disables). Placed UNDER @mcp.tool()
+    receipt (default ON; SOLIDWORKS_HARNESS_RECEIPT=0 disables). Placed UNDER @mcp.tool()
     so functools.wraps preserves the signature FastMCP introspects for the
     input schema."""
     @functools.wraps(fn)
@@ -2467,7 +2468,7 @@ def describe_feature(feature_name: str) -> dict:
 
     Returns {name, type, found, through, depth_mm, internal, source}. Used by
     verify_build_report to tell a through-hole from a blind one and read its
-    depth. The rich path is the in-process add-in (MCP_CAD_USE_ADDIN, reads the
+    depth. The rich path is the in-process add-in (SOLIDWORKS_HARNESS_USE_ADDIN, reads the
     real feature definition); the COM driver degrades to feature-tree dims
     (through/depth may be None — hole-wizard dims aren't exposed over COM).
 
@@ -3860,7 +3861,7 @@ _SEGMENT_EXPR_KEYS = {
 }
 
 
-# The evaluator lives in mcp_cad/expr.py (shared with profile_properties and
+# The evaluator lives in solidworks_harness/expr.py (shared with profile_properties and
 # execute_batch `variables`); the private alias keeps the existing call sites.
 _eval_dim_expression = eval_dim_expression
 
@@ -5935,12 +5936,12 @@ def _format_module_doc(catalog: dict) -> str:
     """Format the module `__doc__` — fuller than `instructions`, for `help()`.
 
     Includes the full tool inventory (alphabetical) so a developer running
-    `help(mcp_cad.server)` sees what is actually registered, not the stale
+    `help(solidworks_harness.server)` sees what is actually registered, not the stale
     hand-written stub that used to live at the top of this file.
     """
     lines = [
-        "MCP_CAD server — live tool catalog",
-        "==================================",
+        "solidworks-harness server — live tool catalog",
+        "=============================================",
         "",
         catalog["header"],
         "",
@@ -5953,7 +5954,7 @@ def _format_module_doc(catalog: dict) -> str:
 
 @mcp.tool()
 def list_capabilities() -> dict:
-    """Authoritative live MCP_CAD tool inventory, names only.
+    """Authoritative live solidworks-harness tool inventory, names only.
 
     Full descriptions already ship with every `tools/list`; call this to confirm
     the live surface (count + names) or an exact tool name without re-paying for
@@ -6027,7 +6028,7 @@ def search_part_catalog(
 
 @mcp.tool()
 def verify_setup() -> dict:
-    """Diagnostic: check that the MCP_CAD installation works.
+    """Diagnostic: check that the solidworks-harness installation works.
 
     Run after install or when something seems off. Returns a checklist a
     non-technical user can scan:
@@ -6059,13 +6060,13 @@ def verify_setup() -> dict:
     }
 
     # 2. SolidWorks connection.
-    sw_mock = os.environ.get("MCP_CAD_USE_MOCK") == "1"
+    sw_mock = setting("USE_MOCK") == "1"
     if sw_mock:
         sw_check = {
             "name": "SolidWorks connection",
             "ok": True,
             "detail": (
-                "mock mode (MCP_CAD_USE_MOCK=1) — no real SW required. "
+                "mock mode (SOLIDWORKS_HARNESS_USE_MOCK=1) — no real SW required. "
                 "For production, unset the env var."
             ),
         }
@@ -6132,9 +6133,9 @@ def verify_setup() -> dict:
         backend_check = {
             "name": "Backend",
             "ok": True,
-            "detail": "mock (MCP_CAD_USE_MOCK=1)",
+            "detail": "mock (SOLIDWORKS_HARNESS_USE_MOCK=1)",
         }
-    elif os.environ.get("MCP_CAD_USE_ADDIN") == "1":
+    elif setting("USE_ADDIN") == "1":
         status_fn = getattr(client, "backend_status", None)
         if callable(status_fn):
             st = status_fn()
@@ -6167,9 +6168,9 @@ def verify_setup() -> dict:
             # only, no customer geometry. Lets you measure batching gains.
             # Token economy: the full table grows monotonically with every tool
             # ever called, so emit top-5 by wall-clock + a rollup of the rest;
-            # MCP_CAD_VERBOSE_METRICS=1 emits the whole table.
+            # SOLIDWORKS_HARNESS_VERBOSE_METRICS=1 emits the whole table.
             by_tool = st.get("by_tool") or {}
-            if os.environ.get("MCP_CAD_VERBOSE_METRICS") == "1" or len(by_tool) <= 6:
+            if setting("VERBOSE_METRICS") == "1" or len(by_tool) <= 6:
                 metrics_by_tool = by_tool
             else:
                 ranked = sorted(
@@ -6192,7 +6193,7 @@ def verify_setup() -> dict:
             backend_check = {
                 "name": "Backend",
                 "ok": True,
-                "detail": "MCP_CAD_USE_ADDIN=1 but the client does not expose backend_status",
+                "detail": "SOLIDWORKS_HARNESS_USE_ADDIN=1 but the client does not expose backend_status",
             }
     else:
         backend_check = {
@@ -7639,7 +7640,7 @@ def _write_batch_manifest(plan: BatchJobPlan, rows: list[dict]) -> str:
         root = Path(folder)
         if not root.is_dir():
             return ""
-        target = root / f"mcp_cad_batch_manifest_{plan.batch_job_id}.json"
+        target = root / f"solidworks_harness_batch_manifest_{plan.batch_job_id}.json"
         target.write_text(
             json.dumps(
                 {"batch_job_id": plan.batch_job_id, "intent": plan.intent,
@@ -7883,14 +7884,14 @@ def run_batch_job(
 
 # --- Macro / codegen lane: record→review→run AI-authored VBA -----------------
 # This optional lane executes arbitrary VBA via RunMacro2. Execution is disabled
-# by default and requires MCP_CAD_ENABLE_UNSAFE_MACROS=1 in addition to the
+# by default and requires SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1 in addition to the
 # record/review flow and per-run warning override.
 
 
 def _append_macro_audit(plan) -> str:
     """Append the source that ran to an on-host audit log. The path comes from
-    MCP_CAD_MACRO_AUDIT_LOG; when that is unset it DEFAULTS to
-    ``~/.mcp_cad/macro_audit.log`` so this lane, which runs arbitrary code, ALWAYS
+    SOLIDWORKS_HARNESS_MACRO_AUDIT_LOG; when that is unset it DEFAULTS to
+    ``~/.solidworks_harness/macro_audit.log`` so this lane, which runs arbitrary code, ALWAYS
     leaves a durable on-host trail — the env var is an OVERRIDE for a
     user-specified location, not an on/off switch. Best-effort — never fails
     a run; returns "" only if even the default write fails (then run_macro_job
@@ -7898,9 +7899,12 @@ def _append_macro_audit(plan) -> str:
     text/work-product, never the repo)."""
     from pathlib import Path
 
-    log_path = os.environ.get("MCP_CAD_MACRO_AUDIT_LOG", "").strip()
+    log_path = setting("MACRO_AUDIT_LOG").strip()
     if not log_path:
-        log_path = str(Path.home() / ".mcp_cad" / "macro_audit.log")
+        log_path = str(prefer_existing(
+            Path.home() / ".solidworks_harness" / "macro_audit.log",
+            Path.home() / ".mcp_cad" / "macro_audit.log",
+        ))
     try:
         entry = (
             f"=== {plan.macro_job_id} | {plan.intent} | "
@@ -7988,7 +7992,7 @@ def run_macro_job(
 ) -> dict:
     """Execute a recorded MacroJob on the host via RunMacro2.
 
-    Disabled by default. Set MCP_CAD_ENABLE_UNSAFE_MACROS=1 before starting the
+    Disabled by default. Set SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1 before starting the
     server to opt in. This is arbitrary code execution; heuristic token scans,
     source review, warning overrides, audit logging, and temporary-file cleanup
     do not sandbox the macro or prove that it is safe.
@@ -8006,13 +8010,13 @@ def run_macro_job(
          signals) block unless override_warnings=True (independent flag);
       3) an unresolved '<required>' in the source is ALWAYS rejected.
     The source that runs is appended to an on-host audit log
-    (MCP_CAD_MACRO_AUDIT_LOG). The .swb lives and dies on the host (VBA is
+    (SOLIDWORKS_HARNESS_MACRO_AUDIT_LOG). The .swb lives and dies on the host (VBA is
     text). Returns {ok, ran, run_error, rebuilt, audit_log, audit_recorded}.
     """
-    if os.environ.get("MCP_CAD_ENABLE_UNSAFE_MACROS", "").strip() != "1":
+    if setting("ENABLE_UNSAFE_MACROS").strip() != "1":
         raise SolidWorksError(
             "Arbitrary VBA execution is disabled by default. Set "
-            "MCP_CAD_ENABLE_UNSAFE_MACROS=1 before starting the server only if "
+            "SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1 before starting the server only if "
             "you accept the risk and have reviewed the source."
         )
 
@@ -8059,7 +8063,7 @@ def run_macro_job(
     import tempfile
 
     audit_log = _append_macro_audit(plan)
-    fd, tmp = tempfile.mkstemp(suffix=".swb", prefix="mcp_cad_macro_")
+    fd, tmp = tempfile.mkstemp(suffix=".swb", prefix="solidworks_harness_macro_")
     result = None
     run_error_msg = ""
     try:
@@ -8083,7 +8087,7 @@ def run_macro_job(
     # than letting arbitrary VBA run with no durable record.
     run_warnings = list(plan.warnings)
     if not audit_log:
-        run_warnings.append(("Macro ran WITHOUT a durable audit record (MCP_CAD_MACRO_AUDIT_LOG "
+        run_warnings.append(("Macro ran WITHOUT a durable audit record (SOLIDWORKS_HARNESS_MACRO_AUDIT_LOG "
             "unset or the write failed)."))
     if result is None:                       # run_macro raised → honest failure dict
         return {
@@ -8442,7 +8446,7 @@ def build_part_index(folder: str, rebuild: bool = False, max_parts: int = 500) -
     """Index a folder of SolidWorks parts into a LOCAL catalog (PDM-lite).
 
     Opens each .SLDPRT SERIALLY (read-only), reads name/bbox/mass/bore
-    inventory, closes it, and stores everything in `mcp_cad_index.sqlite`
+    inventory, closes it, and stores everything in `solidworks_harness_index.sqlite`
     INSIDE the folder — a 100% local catalog (no telemetry). Incremental: unchanged files (mtime+size) are
     skipped; rebuild=True rereads everything. Run with SolidWorks idle: it
     opens and closes documents.
@@ -8488,7 +8492,7 @@ def query_part_library(
     Returns: {count, results: [{filename, path, part_name, bbox_size_mm,
     mass_g, feature_count, cut_count, bores, notes, indexed_at}]}.
     """
-    db_path = Path(folder) / INDEX_FILENAME
+    db_path = index_path(Path(folder))
     if not db_path.is_file():
         raise SolidWorksError(
             f"No index found in {folder!r}. Run build_part_index first."
@@ -8543,6 +8547,15 @@ __doc__ = _format_module_doc(_CATALOG)
 
 def main() -> None:
     mcp.run()
+
+
+def main_legacy() -> None:
+    """The ``mcp_cad`` command, kept so existing client configurations start."""
+    print(
+        "solidworks-harness: the `mcp_cad` command is deprecated; use `solidworks-harness`.",
+        file=sys.stderr,
+    )
+    main()
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@
 FastMCP (verified on mcp 1.27.0) renders every non-string, non-image tool
 result to TEXT through ONE module-level converter,
 ``mcp.server.fastmcp.utilities.func_metadata._convert_to_content``, which calls
-``pydantic_core.to_json(result, fallback=str, indent=2)``. On MCP_CAD's
+``pydantic_core.to_json(result, fallback=str, indent=2)``. On solidworks-harness's
 dict-heavy results 29-39% of that text is indentation/newlines, and a tool
 result stays in the model's context for every later turn of the session.
 
@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import pydantic_core
 
-_MARK = "_mcp_cad_compact_json"
+_MARK = "_solidworks_harness_compact_json"
 
 
 def install_compact_json() -> bool:

@@ -1,6 +1,6 @@
 using System;
 
-namespace McpCad.Addin.Operations
+namespace SolidWorksHarness.Addin.Operations
 {
     /// <summary>
     /// Thrown by SolidWorksOps when an operation fails in a way that maps to a

@@ -1,11 +1,16 @@
-# MCP_CAD
+# solidworks-harness
 
-MCP_CAD is a local [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server for controlled SOLIDWORKS automation. It exposes typed operations for parts, assemblies, configurations, drawings, inspection, verification, and reusable automation plans.
+solidworks-harness is a local agent harness for SOLIDWORKS. It gives an AI agent typed CAD tools and holds it to a process: plans are recorded and reviewed before they run, failed batches roll back, long or failing runs stop until the model is checked, and results are verified against the live model.
+
+Agents connect over the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/). The harness does not include an agent or a model: you bring those.
+
+> [!NOTE]
+> This project was called MCP_CAD (`solidworks-mcp`). Existing setups keep working for now; see [Upgrading from MCP_CAD](docs/DEPLOYMENT.md#upgrading-from-mcp_cad).
 
 The core server communicates over standard input/output and can be used by any MCP client that supports local stdio servers. It does not require a particular model provider.
 
 > [!IMPORTANT]
-> SOLIDWORKS is proprietary software and is not included with MCP_CAD. A licensed local installation is required for live CAD operation. This project is independent and is not affiliated with, endorsed by, or sponsored by Dassault Systèmes or SOLIDWORKS.
+> SOLIDWORKS is proprietary software and is not included with solidworks-harness. A licensed local installation is required for live CAD operation. This project is independent and is not affiliated with, endorsed by, or sponsored by Dassault Systèmes or SOLIDWORKS.
 
 ## What is included
 
@@ -13,6 +18,7 @@ The core server communicates over standard input/output and can be used by any M
 - A constrained `SolidWorksClient` protocol with three execution backends.
 - Part, assembly, configuration, drawing, inspection, and verification tools.
 - Direct editing of faces and bodies, lofts, splines, sheet metal, and STEP import.
+- Run limits, rejected unknown arguments, and read-only or destructive marks on every tool.
 - Record-review-run plans for repeatable assembly, batch, and macro workflows.
 - A local part index for reuse-oriented searches.
 - A deterministic in-memory mock for development without SOLIDWORKS.
@@ -44,9 +50,9 @@ The part comes from the [CADGenBench](https://huggingface.co/datasets/HuggingAI4
 
 | Backend | Selection | Platform and purpose |
 |---|---|---|
-| Mock | `MCP_CAD_USE_MOCK=1` | In-memory development and automated tests. Does not open or modify SOLIDWORKS files. |
+| Mock | `SOLIDWORKS_HARNESS_USE_MOCK=1` | In-memory development and automated tests. Does not open or modify SOLIDWORKS files. |
 | pywin32 COM | Default | Live Windows backend. Drives a running local SOLIDWORKS process out of process through COM. |
-| C# add-in | `MCP_CAD_USE_ADDIN=1` | Opt-in Windows backend. Routes implemented operations to the in-process add-in through a local named pipe and falls back to pywin32 COM for operations not yet ported. |
+| C# add-in | `SOLIDWORKS_HARNESS_USE_ADDIN=1` | Opt-in Windows backend. Routes implemented operations to the in-process add-in through a local named pipe and falls back to pywin32 COM for operations not yet ported. |
 
 The public tool surface uses millimetres for lengths and degrees for angles. Conversion to SOLIDWORKS-native units occurs at the backend boundary.
 
@@ -68,43 +74,43 @@ macOS and Linux can run the mock backend for development, but cannot use the liv
 Clone the repository, then install the core server:
 
 ```bash
-git clone <repository-url> MCP_CAD
-cd MCP_CAD
+git clone <repository-url> solidworks-harness
+cd solidworks-harness
 uv sync
 ```
 
 Start the server directly in mock mode to confirm that the Python entry point loads:
 
 ```bash
-MCP_CAD_USE_MOCK=1 uv run mcp_cad
+SOLIDWORKS_HARNESS_USE_MOCK=1 uv run solidworks-harness
 ```
 
 PowerShell equivalent:
 
 ```powershell
-$env:MCP_CAD_USE_MOCK = "1"
-uv run mcp_cad
+$env:SOLIDWORKS_HARNESS_USE_MOCK = "1"
+uv run solidworks-harness
 ```
 
 The process waits for MCP messages on standard input. It is normal for it to appear idle when launched without an MCP client.
 
 ## Configure an MCP client
 
-Configure your client to run `uv run mcp_cad` with this repository as its working directory. The exact configuration location and property names depend on the client. A common stdio-server shape is:
+Configure your client to run `uv run solidworks-harness` with this repository as its working directory. The exact configuration location and property names depend on the client. A common stdio-server shape is:
 
 ```json
 {
   "mcpServers": {
-    "mcp_cad": {
+    "solidworks-harness": {
       "command": "uv",
-      "args": ["run", "mcp_cad"],
-      "cwd": "C:\\path\\to\\MCP_CAD"
+      "args": ["run", "solidworks-harness"],
+      "cwd": "C:\\path\\to\\solidworks-harness"
     }
   }
 }
 ```
 
-For a development session without SOLIDWORKS, add `MCP_CAD_USE_MOCK=1` using the environment-variable syntax supported by your MCP client. Do not put model-provider API keys in the MCP_CAD server configuration; the core server does not need one.
+For a development session without SOLIDWORKS, add `SOLIDWORKS_HARNESS_USE_MOCK=1` using the environment-variable syntax supported by your MCP client. Do not put model-provider API keys in the solidworks-harness server configuration; the core server does not need one.
 
 Restart the MCP client after changing its server configuration. Then invoke:
 
@@ -116,7 +122,7 @@ An inactive-document warning from `verify_setup` is expected when no part or ass
 ## Live SOLIDWORKS setup
 
 1. Install the project on the Windows workstation that runs SOLIDWORKS.
-2. Make sure `MCP_CAD_USE_MOCK` is not set.
+2. Make sure `SOLIDWORKS_HARNESS_USE_MOCK` is not set.
 3. Start SOLIDWORKS and open a part or assembly.
 4. Start or restart the MCP client.
 5. Invoke `verify_setup`.
@@ -125,12 +131,12 @@ The default live path is the out-of-process pywin32 COM backend. The C# add-in i
 
 ## Privacy and safety boundary
 
-MCP_CAD runs locally and exposes a bounded set of CAD operations; it does not itself provide a hosted model service. However, an MCP client or model provider may receive prompts, tool arguments, tool results, captured images, filenames, metadata, or other context that the client chooses to send. Review the client and provider configuration before using confidential designs.
+solidworks-harness runs locally and exposes a bounded set of CAD operations; it does not itself provide a hosted model service. However, an MCP client or model provider may receive prompts, tool arguments, tool results, captured images, filenames, metadata, or other context that the client chooses to send. Review the client and provider configuration before using confidential designs.
 
 The server does not make every operation read-only. Use source control or normal CAD backups, review tool calls, and test unfamiliar workflows on copies. Approval behavior is controlled by the MCP client or agent loop; do not assume every third-party MCP client will request confirmation before a mutating call. The server marks each tool as read-only or destructive so a client can decide.
 
 Arbitrary VBA execution is disabled by default. Enabling it with
-`MCP_CAD_ENABLE_UNSAFE_MACROS=1` accepts code-execution risk; source review and
+`SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1` accepts code-execution risk; source review and
 token scanning are not a sandbox.
 
 ## Development
@@ -141,7 +147,7 @@ Lint, test, and confirm the mock backend loads:
 uv sync
 uvx ruff@0.12.0 check .
 uv run pytest
-MCP_CAD_USE_MOCK=1 uv run mcp_cad
+SOLIDWORKS_HARNESS_USE_MOCK=1 uv run solidworks-harness
 ```
 
 `tools/addin_ping.py` requires a live SOLIDWORKS session with the add-in enabled and must be run explicitly.

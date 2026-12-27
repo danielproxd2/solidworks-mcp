@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a defect in MCP_CAD
+description: Report a defect in solidworks-harness
 labels: ["bug"]
 body:
   - type: markdown
@@ -13,7 +13,7 @@ body:
     attributes:
       label: Component
       options:
-        - Python MCP server (src/mcp_cad)
+        - Python MCP server (src/solidworks_harness)
         - C# SolidWorks add-in (addin/)
         - Docs / tooling
         - Not sure
@@ -42,7 +42,7 @@ body:
         OS: Windows 11
         Python: 3.12
         SolidWorks: 2026 (or N/A - mock)
-        Backend: MCP_CAD_USE_MOCK=1
+        Backend: SOLIDWORKS_HARNESS_USE_MOCK=1
     validations:
       required: true
   - type: textarea

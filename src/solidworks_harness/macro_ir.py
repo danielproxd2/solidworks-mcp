@@ -23,7 +23,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from mcp_cad.ir_common import _coerce_confidence, _coerce_str_list, _require_text
+from solidworks_harness.ir_common import _coerce_confidence, _coerce_str_list, _require_text
 
 
 # `.swb` (plain-text SWBasic/VBA7) is the ONLY format an AI can author by

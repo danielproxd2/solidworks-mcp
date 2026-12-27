@@ -18,8 +18,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from mcp_cad.ir_common import _coerce_confidence, _coerce_str_list, _require_text
-from mcp_cad.verification import has_unresolved_placeholder
+from solidworks_harness.ir_common import _coerce_confidence, _coerce_str_list, _require_text
+from solidworks_harness.verification import has_unresolved_placeholder
 
 
 # Deterministic verbs a BatchJob may run over a fileset. Explicit ALLOW-list

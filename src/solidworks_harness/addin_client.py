@@ -3,7 +3,7 @@ r"""In-process SolidWorks add-in backend — named-pipe IPC client.
 `PipeAddinSolidWorksClient` is the third `SolidWorksClient` implementation,
 alongside `MockSolidWorksClient` and `WinComSolidWorksClient`. It forwards the
 constrained Protocol surface to the C# in-process add-in (see `addin/`) over a
-LOCAL named pipe (``\\.\pipe\mcp_cad_bridge``). The add-in holds the live
+LOCAL named pipe (``\\.\pipe\solidworks_harness_bridge``). The add-in holds the live
 `ISldWorks` pointer and executes each operation in-process on SolidWorks' main
 thread — no cross-process COM marshalling, and none of the pywin32 late-binding
 DISPID workarounds the out-of-process driver needs.
@@ -17,7 +17,7 @@ Migration design (additive, never destructive):
   port. As each method is ported in C# (added to `SolidWorksOps.Implemented`) and
   given a Python adapter here, routing for it "turns on" automatically.
 
-Selected at process start with ``MCP_CAD_USE_ADDIN=1`` (see `server.py`).
+Selected at process start with ``SOLIDWORKS_HARNESS_USE_ADDIN=1`` (see `server.py`).
 
 Units: the Protocol is mm / degrees and so is the pipe payload — the C# add-in
 owns the mm<->m / deg<->rad conversion (mirroring `_M_PER_MM` in `solidworks.py`).
@@ -32,7 +32,7 @@ import json
 import threading
 import time
 
-from mcp_cad.solidworks import (
+from solidworks_harness.solidworks import (
     SolidWorksClient,
     AssemblyInfo,
     Component,
@@ -45,8 +45,10 @@ from mcp_cad.solidworks import (
     WinComSolidWorksClient,
 )
 
-PIPE_NAME = "mcp_cad_bridge"
-_PIPE_PATH = r"\\.\pipe\mcp_cad_bridge"
+PIPE_NAME = "solidworks_harness_bridge"
+_PIPE_PATH = r"\\.\pipe\solidworks_harness_bridge"
+# An add-in built before the rename still listens here.
+_LEGACY_PIPE_PATH = r"\\.\pipe\mcp_cad_bridge"
 
 
 class PipeUnreachableError(SolidWorksConnectionError):
@@ -67,8 +69,12 @@ class _PipeClient:
     pipe (e.g. the add-in/SolidWorks was restarted).
     """
 
-    def __init__(self, path: str = _PIPE_PATH, connect_timeout_ms: int = 4000) -> None:
-        self._path = path
+    def __init__(
+        self,
+        paths: tuple[str, ...] = (_PIPE_PATH, _LEGACY_PIPE_PATH),
+        connect_timeout_ms: int = 4000,
+    ) -> None:
+        self._paths = paths
         self._connect_timeout_ms = connect_timeout_ms
         self._handle = None
         self._lock = threading.Lock()
@@ -110,37 +116,46 @@ class _PipeClient:
         # (recreation gap / not up); 231 = all instances busy.
         deadline = time.monotonic() + (self._connect_timeout_ms / 1000.0)
         while True:
-            try:
+            for path in self._paths:
                 try:
-                    win32pipe.WaitNamedPipe(self._path, 1000)
-                except Exception:
-                    # WaitNamedPipe errors when the pipe is already free OR truly
-                    # absent; let CreateFile give the authoritative result.
-                    pass
-                handle = win32file.CreateFile(
-                    self._path,
-                    win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-                    0,
-                    None,
-                    win32file.OPEN_EXISTING,
-                    0,
-                    None,
-                )
-                win32pipe.SetNamedPipeHandleState(
-                    handle, win32pipe.PIPE_READMODE_BYTE, None, None
-                )
+                    handle = self._connect(path, win32file, win32pipe)
+                except pywintypes.error as exc:
+                    failure = exc
+                    if exc.winerror != 2:  # this pipe exists: don't try another
+                        break
+                    continue
                 self._handle = handle
                 # Each successful (re)connect advances the generation so the client
                 # can detect a reconnect and re-handshake (the add-in DLL may have
                 # changed across a SolidWorks restart).
                 self.generation += 1
                 return
-            except pywintypes.error as exc:
-                if exc.winerror in (2, 231) and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                    continue
-                raise
-        # unreachable
+            if failure.winerror in (2, 231) and time.monotonic() < deadline:
+                time.sleep(0.05)
+                continue
+            raise failure
+
+    @staticmethod
+    def _connect(path: str, win32file, win32pipe):
+        try:
+            win32pipe.WaitNamedPipe(path, 1000)
+        except Exception:
+            # WaitNamedPipe errors when the pipe is already free OR truly
+            # absent; let CreateFile give the authoritative result.
+            pass
+        handle = win32file.CreateFile(
+            path,
+            win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+            0,
+            None,
+            win32file.OPEN_EXISTING,
+            0,
+            None,
+        )
+        win32pipe.SetNamedPipeHandleState(
+            handle, win32pipe.PIPE_READMODE_BYTE, None, None
+        )
+        return handle
 
     def _close(self) -> None:
         if self._handle is not None:

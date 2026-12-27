@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Register the MCP_CAD in-process SolidWorks add-in (one-time, elevated).
+  Register the solidworks-harness in-process SolidWorks add-in (one-time, elevated).
 
 .DESCRIPTION
   Runs the 64-bit RegAsm against the built add-in DLL with /codebase, which writes
@@ -29,7 +29,7 @@ $AddinGuid = "{B6B3B9F0-1E2D-4C7A-9A3E-7C1F2D4E8A60}"
 
 function Log([string]$m) { Add-Content -Path $LogPath -Value $m -Encoding utf8; Write-Host $m }
 
-"=== MCP_CAD add-in registration $(Get-Date -Format s) ===" | Out-File $LogPath -Encoding utf8
+"=== solidworks-harness add-in registration $(Get-Date -Format s) ===" | Out-File $LogPath -Encoding utf8
 
 try {
     $isAdmin = ([System.Security.Principal.WindowsPrincipal] `
@@ -41,9 +41,9 @@ try {
         exit 3
     }
 
-    $dll = Join-Path $ScriptDir "bin\$Configuration\MCP_CAD.Addin.dll"
+    $dll = Join-Path $ScriptDir "bin\$Configuration\SolidWorksHarness.Addin.dll"
     if (-not (Test-Path $dll)) {
-        throw "DLL not found: $dll`nBuild first: dotnet build addin\MCP_CAD.Addin.csproj -c $Configuration"
+        throw "DLL not found: $dll`nBuild first: dotnet build addin\SolidWorksHarness.Addin.csproj -c $Configuration"
     }
     $regasm = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe"
     if (-not (Test-Path $regasm)) { throw "64-bit RegAsm not found: $regasm" }
@@ -64,7 +64,7 @@ try {
     Log ("HKCU AddInsStartup key : " + $hkcuOk + "  ($hkcu)")
 
     if ($hklmOk -and $hkcuOk) {
-        Log "RESULT: OK - launch SolidWorks 2026 and check Tools > Add-Ins for 'MCP CAD Bridge'."
+        Log "RESULT: OK - launch SolidWorks 2026 and check Tools > Add-Ins for 'solidworks-harness bridge'."
         exit 0
     }
     Log "RESULT: FAILED - one or more registry keys missing."

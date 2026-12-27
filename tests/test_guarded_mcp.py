@@ -1,8 +1,8 @@
 import pytest
 from mcp.server.fastmcp.exceptions import ToolError
 
-from mcp_cad import server
-from mcp_cad.guarded_mcp import RunLimits
+from solidworks_harness import server
+from solidworks_harness.guarded_mcp import RunLimits
 
 
 class Clock:
@@ -92,13 +92,13 @@ def test_time_limit_applies_to_a_streak_and_not_to_a_pause():
 
 
 def test_limits_come_from_the_environment(monkeypatch):
-    monkeypatch.setenv("MCP_CAD_MUTATOR_CAP", "0")
-    monkeypatch.setenv("MCP_CAD_CONSEC_FAIL_CAP", "2")
+    monkeypatch.setenv("SOLIDWORKS_HARNESS_MUTATOR_CAP", "0")
+    monkeypatch.setenv("SOLIDWORKS_HARNESS_CONSEC_FAIL_CAP", "2")
     limits = RunLimits.from_env()
     for _ in range(500):
         limits.check("fillet")
         limits.record("fillet", ok=True)
     assert limits.max_failures == 2
-    monkeypatch.setenv("MCP_CAD_MUTATOR_CAP", "many")
+    monkeypatch.setenv("SOLIDWORKS_HARNESS_MUTATOR_CAP", "many")
     with pytest.raises(ValueError, match="MUTATOR_CAP must be a number"):
         RunLimits.from_env()

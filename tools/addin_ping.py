@@ -1,6 +1,6 @@
-"""Smoke-test the MCP_CAD in-process add-in over the named pipe.
+"""Smoke-test the solidworks-harness in-process add-in over the named pipe.
 
-Prerequisites: SolidWorks open with the MCP CAD Bridge add-in loaded
+Prerequisites: SolidWorks open with the solidworks-harness bridge add-in loaded
 (Tools > Add-Ins). Then, from the repo root:
 
     uv run python tools/addin_ping.py
@@ -13,7 +13,7 @@ background thread -> OnIdle dispatch on SolidWorks' main thread -> response.
 import json
 import sys
 
-from mcp_cad.addin_client import _PipeClient
+from solidworks_harness.addin_client import _PipeClient
 
 
 def main() -> int:

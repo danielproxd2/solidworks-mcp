@@ -1,16 +1,16 @@
 using System;
 using System.Runtime.InteropServices;
-using McpCad.Addin.Ipc;
-using McpCad.Addin.Operations;
+using SolidWorksHarness.Addin.Ipc;
+using SolidWorksHarness.Addin.Operations;
 using Microsoft.Win32;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swpublished;
 
-namespace McpCad.Addin
+namespace SolidWorksHarness.Addin
 {
     /// <summary>
-    /// MCP_CAD in-process SolidWorks add-in. Loads inside SLDWORKS.exe, holds the
-    /// live ISldWorks pointer, and serves the constrained MCP_CAD operation surface
+    /// solidworks-harness in-process SolidWorks add-in. Loads inside SLDWORKS.exe, holds the
+    /// live ISldWorks pointer, and serves the constrained solidworks-harness operation surface
     /// over a local named pipe so the Python MCP server can drive SolidWorks
     /// in-process (no cross-process COM marshalling, no late-binding DISPID
     /// workarounds).
@@ -18,11 +18,11 @@ namespace McpCad.Addin
     /// <para>This is the third execution backend behind the Python SolidWorksClient
     /// Protocol seam, alongside MockSolidWorksClient and the out-of-process
     /// WinComSolidWorksClient. It is additive and opt-in (Python selects it via
-    /// MCP_CAD_USE_ADDIN=1); the out-of-process path remains the default.</para>
+    /// SOLIDWORKS_HARNESS_USE_ADDIN=1); the out-of-process path remains the default.</para>
     /// </summary>
     [ComVisible(true)]
     [Guid(AddinGuid)]
-    public class McpCadAddin : ISwAddin
+    public class HarnessAddin : ISwAddin
     {
         /// <summary>
         /// Stable CLSID for this add-in. The same GUID is used for COM registration
@@ -31,12 +31,12 @@ namespace McpCad.Addin
         /// </summary>
         public const string AddinGuid = "B6B3B9F0-1E2D-4C7A-9A3E-7C1F2D4E8A60";
 
-        private const string Title = "MCP CAD Bridge";
+        private const string Title = "solidworks-harness bridge";
         private const string Description =
-            "Local IPC bridge between SolidWorks and the MCP_CAD server.";
+            "Local IPC bridge between SolidWorks and the solidworks-harness server.";
 
-        /// <summary>Named pipe the Python server connects to: \\.\pipe\mcp_cad_bridge.</summary>
-        public const string PipeName = "mcp_cad_bridge";
+        /// <summary>Named pipe the Python server connects to: \\.\pipe\solidworks_harness_bridge.</summary>
+        public const string PipeName = "solidworks_harness_bridge";
 
         private ISldWorks _sw;
         private SldWorks _swEvents;
@@ -129,7 +129,7 @@ namespace McpCad.Addin
         //   HKCU\Software\SolidWorks\AddInsStartup\{GUID} -> load on startup (user)
         // Register with the 64-bit RegAsm so the HKLM write lands in the 64-bit
         // view that the 64-bit SOLIDWORKS reads:
-        //   %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe /codebase MCP_CAD.Addin.dll
+        //   %WINDIR%\Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe /codebase SolidWorksHarness.Addin.dll
 
         private static string AddinKeyName => "{" + AddinGuid + "}";
 
@@ -155,7 +155,7 @@ namespace McpCad.Addin
             catch (Exception ex)
             {
                 // Surface to RegAsm's console; do not throw (would abort registration).
-                Console.Error.WriteLine("MCP_CAD add-in COM register failed: " + ex.Message);
+                Console.Error.WriteLine("solidworks-harness add-in COM register failed: " + ex.Message);
             }
         }
 
@@ -163,10 +163,10 @@ namespace McpCad.Addin
         public static void UnregisterFunction(Type t)
         {
             try { Registry.LocalMachine.DeleteSubKeyTree(@"SOFTWARE\SolidWorks\Addins\" + AddinKeyName, false); }
-            catch (Exception ex) { Console.Error.WriteLine("MCP_CAD HKLM unregister: " + ex.Message); }
+            catch (Exception ex) { Console.Error.WriteLine("solidworks-harness HKLM unregister: " + ex.Message); }
 
             try { Registry.CurrentUser.DeleteSubKeyTree(@"Software\SolidWorks\AddInsStartup\" + AddinKeyName, false); }
-            catch (Exception ex) { Console.Error.WriteLine("MCP_CAD HKCU unregister: " + ex.Message); }
+            catch (Exception ex) { Console.Error.WriteLine("solidworks-harness HKCU unregister: " + ex.Message); }
         }
     }
 }

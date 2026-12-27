@@ -13,7 +13,7 @@ distance, valid only when the profile does not cross the axis (checked).
 
 import math
 
-from mcp_cad.solidworks import _arc_sweep_deg
+from solidworks_harness.solidworks import _arc_sweep_deg
 
 _AXIS_TOL = 1e-6  # mm — touching the axis is fine, crossing it is not
 

@@ -8,10 +8,10 @@ using System.Threading;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
-namespace McpCad.Addin.Ipc
+namespace SolidWorksHarness.Addin.Ipc
 {
     /// <summary>
-    /// Local named-pipe server (\\.\pipe\mcp_cad_bridge). Runs a single background
+    /// Local named-pipe server (\\.\pipe\solidworks_harness_bridge). Runs a single background
     /// thread that accepts one client (the Python MCP server) at a time, reads
     /// newline-delimited JSON request lines, hands each to the
     /// <see cref="Dispatcher"/> (which marshals to SW's main thread), and writes
@@ -21,7 +21,7 @@ namespace McpCad.Addin.Ipc
     /// port / no firewall prompt — aligns with the on-prem, no-telemetry,
     /// geometry-stays-local product constraints. Byte transmission mode + newline
     /// framing keeps the Python client trivial (it can use plain
-    /// open(r'\\.\pipe\mcp_cad_bridge')).</para>
+    /// open(r'\\.\pipe\solidworks_harness_bridge')).</para>
     ///
     /// <para>On client disconnect the pipe is torn down and a fresh instance is
     /// created, so the Python server can reconnect freely (e.g. Claude Code
@@ -69,7 +69,7 @@ namespace McpCad.Addin.Ipc
             _thread = new Thread(Loop)
             {
                 IsBackground = true,
-                Name = "McpCadPipeServer",
+                Name = "SolidWorksHarnessPipeServer",
             };
             _thread.Start();
             Log.Write("pipe server started: \\\\.\\pipe\\" + _pipeName);

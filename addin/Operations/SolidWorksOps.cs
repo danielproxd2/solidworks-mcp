@@ -7,7 +7,7 @@ using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
 
-namespace McpCad.Addin.Operations
+namespace SolidWorksHarness.Addin.Operations
 {
     /// <summary>
     /// The constrained operation surface exposed to the Python MCP server. Each
@@ -1074,7 +1074,7 @@ namespace McpCad.Addin.Operations
         {
             string dir = Path.Combine(
                 Path.GetTempPath(),
-                "mcp_cad_views_addin_" + Process.GetCurrentProcess().Id);
+                "solidworks_harness_views_addin_" + Process.GetCurrentProcess().Id);
             Directory.CreateDirectory(dir);
             return dir;
         }

@@ -2,13 +2,13 @@ import asyncio
 import json
 import os
 
-os.environ["MCP_CAD_USE_MOCK"] = "1"
+os.environ["SOLIDWORKS_HARNESS_USE_MOCK"] = "1"
 
 import pytest
 
-from mcp_cad import server
-from mcp_cad.guarded_mcp import RunLimits
-from mcp_cad.solidworks import MockSolidWorksClient
+from solidworks_harness import server
+from solidworks_harness.guarded_mcp import RunLimits
+from solidworks_harness.solidworks import MockSolidWorksClient
 
 
 @pytest.fixture

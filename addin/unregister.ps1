@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Unregister the MCP_CAD in-process SolidWorks add-in (elevated).
+  Unregister the solidworks-harness in-process SolidWorks add-in (elevated).
 
 .DESCRIPTION
   Runs the 64-bit RegAsm /unregister against the built add-in DLL, which invokes
@@ -24,19 +24,23 @@ $AddinGuid = "{B6B3B9F0-1E2D-4C7A-9A3E-7C1F2D4E8A60}"
 
 function Log([string]$m) { Add-Content -Path $LogPath -Value $m -Encoding utf8; Write-Host $m }
 
-"=== MCP_CAD add-in UNregistration $(Get-Date -Format s) ===" | Out-File $LogPath -Encoding utf8
+"=== solidworks-harness add-in UNregistration $(Get-Date -Format s) ===" | Out-File $LogPath -Encoding utf8
 
 try {
-    $dll = Join-Path $ScriptDir "bin\$Configuration\MCP_CAD.Addin.dll"
+    # The second name is the DLL as it was built before the project was renamed.
+    $dlls = @("SolidWorksHarness.Addin.dll", "MCP_CAD.Addin.dll") |
+        ForEach-Object { Join-Path $ScriptDir "bin\$Configuration\$_" } |
+        Where-Object { Test-Path $_ }
     $regasm = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe"
     if (-not (Test-Path $regasm)) { throw "64-bit RegAsm not found: $regasm" }
 
-    if (Test-Path $dll) {
+    foreach ($dll in $dlls) {
         $prev = $ErrorActionPreference; $ErrorActionPreference = "Continue"
         $out = & $regasm /unregister $dll 2>&1 | Out-String
         $ErrorActionPreference = $prev
         Log ("RegAsm output: " + $out.Trim())
-    } else {
+    }
+    if (-not $dlls) {
         Log "DLL not present; removing registry keys directly."
     }
 

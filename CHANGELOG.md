@@ -4,6 +4,10 @@
 
 Compared with the July 2026 version (`da8830b`).
 
+### Renamed
+
+- MCP_CAD is now **solidworks-harness**. The command, environment variables, Python package, add-in and generated files changed name. The old command, variables, part index, audit log and add-in still work and are deprecated. See [Upgrading from MCP_CAD](docs/DEPLOYMENT.md#upgrading-from-mcp_cad).
+
 ### Performance
 
 One practice part, modelled from its 2D drawing by an AI agent, once with each version:
@@ -50,4 +54,4 @@ One practice part, modelled from its 2D drawing by an AI agent, once with each v
 
 - `clarify_autoparts_intent`, which only looked up Spanish terms.
 
-The C# add-in has matching source changes, but they have not been compiled.
+The C# add-in has matching source changes. They compile, but have not been run in SOLIDWORKS.

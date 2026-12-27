@@ -30,11 +30,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from mcp_cad.solidworks import SolidWorksError
-from mcp_cad.verification import enumerate_bores
+from solidworks_harness.settings import prefer_existing
+from solidworks_harness.solidworks import SolidWorksError
+from solidworks_harness.verification import enumerate_bores
 
 #: Index filename, created inside the indexed folder (NOT the repo).
-INDEX_FILENAME = "mcp_cad_index.sqlite"
+INDEX_FILENAME = "solidworks_harness_index.sqlite"
+_LEGACY_INDEX_FILENAME = "mcp_cad_index.sqlite"
+
+
+def index_path(folder: Path) -> Path:
+    """The folder's index file; one made before the rename is still used."""
+    return prefer_existing(folder / INDEX_FILENAME, folder / _LEGACY_INDEX_FILENAME)
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS parts (
@@ -425,7 +433,7 @@ def index_folder(
     root = Path(folder)
     if not root.is_dir():
         raise ValueError(f"folder does not exist or is not a directory: {folder}")
-    index = PartIndex(root / INDEX_FILENAME)
+    index = PartIndex(index_path(root))
     files = iter_part_files(root)
     indexed: list[str] = []
     skipped: list[str] = []

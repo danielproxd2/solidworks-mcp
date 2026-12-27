@@ -10,7 +10,7 @@
 
 ## Component(s) touched
 
-- [ ] Python MCP server (`src/mcp_cad/`)
+- [ ] Python MCP server (`src/solidworks_harness/`)
 - [ ] C# SolidWorks add-in (`addin/`)
 - [ ] Docs / tooling
 

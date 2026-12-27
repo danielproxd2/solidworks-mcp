@@ -1,6 +1,6 @@
 using Newtonsoft.Json;
 
-namespace McpCad.Addin.Ipc
+namespace SolidWorksHarness.Addin.Ipc
 {
     /// <summary>
     /// Wire contract between the Python MCP server and the add-in. One JSON object

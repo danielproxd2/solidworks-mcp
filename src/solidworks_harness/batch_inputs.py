@@ -26,9 +26,9 @@ import types
 import typing
 from pathlib import Path
 
-from mcp_cad.expr import eval_dim_expression
-from mcp_cad.local_paths import require_local_path
-from mcp_cad.solidworks import _BATCH_ALLOWED_OPS, SolidWorksClient
+from solidworks_harness.expr import eval_dim_expression
+from solidworks_harness.local_paths import require_local_path
+from solidworks_harness.solidworks import _BATCH_ALLOWED_OPS, SolidWorksClient
 
 MAX_OPS_FILE_BYTES = 5 * 1024 * 1024
 

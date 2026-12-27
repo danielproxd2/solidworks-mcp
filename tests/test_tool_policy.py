@@ -2,8 +2,8 @@ from itertools import combinations
 
 import pytest
 
-from mcp_cad import tool_policy as policy
-from mcp_cad.solidworks import _BATCH_MUTATING_OPS
+from solidworks_harness import tool_policy as policy
+from solidworks_harness.solidworks import _BATCH_MUTATING_OPS
 
 
 def test_every_tool_is_classified_once_and_no_name_is_stale(tools):

@@ -1,11 +1,11 @@
 using System;
 using System.Collections.Concurrent;
 using System.Threading;
-using McpCad.Addin.Operations;
+using SolidWorksHarness.Addin.Operations;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
-namespace McpCad.Addin.Ipc
+namespace SolidWorksHarness.Addin.Ipc
 {
     /// <summary>
     /// Marshals IPC requests from the background pipe thread onto SolidWorks'
