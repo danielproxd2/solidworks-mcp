@@ -837,6 +837,14 @@ namespace SolidWorksHarness.Addin.Operations
                         try { concave = face.FaceInSurfaceSense(); } catch { }
                     }
 
+                    // Owning feature, bore walls only: ties each hole to the cut
+                    // that made it (mirrors WinCom.list_faces). null = not readable.
+                    object feature = null;
+                    if (faceType == "cylindrical" && !false.Equals(concave))
+                    {
+                        try { feature = (face.GetFeature() as IFeature)?.Name; } catch { }
+                    }
+
                     result.Add(new Dictionary<string, object>
                     {
                         ["index"] = i,
@@ -849,6 +857,7 @@ namespace SolidWorksHarness.Addin.Operations
                         ["radius_mm"] = radiusMm,
                         ["axis"] = axis,
                         ["concave"] = concave,
+                        ["feature"] = feature,
                     });
                 }
             }
@@ -1261,7 +1270,8 @@ namespace SolidWorksHarness.Addin.Operations
 
             return new Dictionary<string, object>
             {
-                ["name"] = title, ["path"] = path, ["saved"] = true, ["errors"] = 0, ["warnings"] = 0,
+                // Re-read: saving under a new path renames the document.
+                ["name"] = PartTitle(model), ["path"] = path, ["saved"] = true, ["errors"] = 0, ["warnings"] = 0,
                 ["created_dirs"] = createdDirs,
             };
         }

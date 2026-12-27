@@ -3152,6 +3152,19 @@ def _capture_report_views(view_names: list[str]) -> list[str]:
     return paths
 
 
+def _volume_evidence(measured_mm3: float | None, expected_mm3: float | None) -> dict | None:
+    """Order-of-magnitude volume comparison. Evidence only: never a verdict."""
+    if measured_mm3 is None or expected_mm3 is None or expected_mm3 <= 0:
+        return None
+    ratio = measured_mm3 / expected_mm3
+    return {
+        "measured_mm3": measured_mm3,
+        "expected_mm3": expected_mm3,
+        "ratio": round(ratio, 4),
+        "within_order_of_magnitude": 0.1 <= ratio <= 10.0,
+    }
+
+
 def _compute_bbox_verdict(
     measured_size_mm: list[float],
     expected_size_mm: list[float],
@@ -3216,15 +3229,9 @@ def _compute_bbox_verdict(
         "per_axis": per_axis,
     }
 
-    if (measured_volume_mm3 is not None and expected_volume_mm3 is not None
-            and expected_volume_mm3 > 0):
-        ratio = measured_volume_mm3 / expected_volume_mm3
-        result["volume"] = {
-            "measured_mm3": measured_volume_mm3,
-            "expected_mm3": expected_volume_mm3,
-            "ratio": round(ratio, 4),
-            "within_order_of_magnitude": 0.1 <= ratio <= 10.0,
-        }
+    volume = _volume_evidence(measured_volume_mm3, expected_volume_mm3)
+    if volume is not None:
+        result["volume"] = volume
 
     caveats = [
         ("Bounding box does NOT catch: a feature at the wrong location with "
@@ -8118,6 +8125,12 @@ _NOT_CHECKED_MESSAGE = (
     "pass. Give at least one of drawing_spec_id, expected_size_mm, expected_mass_g or "
     "expected_feature_count, taken from the source drawing or request."
 )
+_VOLUME_ONLY_MESSAGE = (
+    "Not a pass: expected_volume_mm3 is only a rough check (see volume_check) and "
+    "never decides the verdict. Also give at least one of drawing_spec_id, "
+    "expected_size_mm, expected_mass_g or expected_feature_count, taken from the "
+    "source drawing or request."
+)
 
 
 def _report_verdict(ok: bool | None) -> str:
@@ -8172,7 +8185,8 @@ def verify_build_report(
     capture_view_names=["iso",..] → renders INLINE (privacy: see capture_views).
     compact=True omits nulls and, with no cuts or failures,
     caveats/bores/occluded. notes: free text. Returns {ok, verdict, bbox, *_check,
-    ...}. With no expected value: ok=null, verdict="NOT_CHECKED" — not a pass.
+    ...}. With no expected value, or only a volume: ok=null,
+    verdict="NOT_CHECKED" — not a pass.
     """
     if drawing_spec_id:
         spec = _get_drawing_spec(drawing_spec_id)
@@ -8201,12 +8215,17 @@ def verify_build_report(
             )
 
     bbox_check = None
+    measured_volume = (
+        mass_props.get("volume_mm3")
+        if isinstance(mass_props, dict) and "error" not in mass_props
+        else None
+    )
+    # With a size, the comparison is reported inside bbox_check instead.
+    volume_check = (
+        _volume_evidence(measured_volume, expected_volume_mm3)
+        if expected_size_mm is None else None
+    )
     if expected_size_mm is not None:
-        measured_volume = (
-            mass_props.get("volume_mm3")
-            if isinstance(mass_props, dict) and "error" not in mass_props
-            else None
-        )
         bbox_check = _compute_bbox_verdict(
             measured_size_mm=bbox["size_mm"],
             expected_size_mm=expected_size_mm,
@@ -8367,12 +8386,17 @@ def verify_build_report(
         "drawing_spec_id": drawing_spec_id,
         "ok": ok,
         "verdict": _report_verdict(ok),
-        "message": _NOT_CHECKED_MESSAGE if ok is None else None,
+        "message": (
+            None if ok is not None
+            else _NOT_CHECKED_MESSAGE if expected_volume_mm3 is None
+            else _VOLUME_ONLY_MESSAGE
+        ),
         "source": spec.source.__dict__ if spec else None,
         "interpretation": spec.interpretation if spec else "",
         "expected_size_mm": expected_size_mm,
         "bbox": bbox,
         "bbox_check": bbox_check,
+        "volume_check": volume_check,
         "mass_properties": mass_props,
         "mass_check": mass_check,
         "feature_count_check": feature_count_check,

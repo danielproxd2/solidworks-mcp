@@ -49,6 +49,8 @@ One practice part, modelled from its 2D drawing by an AI agent, once with each v
 - Reconnecting after a SOLIDWORKS restart.
 - Batch rollback now keeps earlier work.
 - Revolved cuts are included in the feature count.
+- `verify_build_report` given only `expected_volume_mm3` ignored it and said no expected value was given. It now reports the comparison and explains why that is not a pass.
+- The add-in's `save_as` returned the document's old name, and its bore list left out the feature that made each hole.
 
 ### Removed
 
