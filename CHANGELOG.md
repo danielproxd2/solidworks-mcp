@@ -25,9 +25,14 @@ One practice part, modelled from its 2D drawing by an AI agent, once with each v
 - Direct editing: `move_faces`, `delete_faces`, `move_body`, `combine_bodies`.
 - `loft_sketches`, `create_spline`, `sheet_metal_base`, `sheet_metal_bend`, `list_materials`, `profile_properties`, `verify_assembly_report`.
 - STEP import in `open_document`.
+- Read-only and destructive annotations on every tool.
+- A test suite that runs on the mock backend, in CI on Linux and Windows.
 
 ### Changed
 
+- A call with an unknown or misspelled argument is now an error, and nothing runs. Before, the argument was ignored.
+- `verify_build_report` with no expected value returns `ok: null` and `verdict: "NOT_CHECKED"` instead of `ok: true`. `verify_assembly_report` does the same for an empty assembly.
+- The run limits documented in `.env.example` now exist: 120 model changes or 60 minutes without a verification, and 6 failed changes in a row.
 - Fillets, chamfers, holes and bends of one kind are made in one operation.
 - Default planes are found by their place in the feature tree, so they work in any SOLIDWORKS UI language.
 - English material names are no longer translated. Use `list_materials` for the exact name.

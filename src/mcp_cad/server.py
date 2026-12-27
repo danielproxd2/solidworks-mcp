@@ -4,7 +4,7 @@ Exposes the `SolidWorksClient` Protocol surface as MCP tools. The active client 
 either `WinComSolidWorksClient` (default — drives a running SolidWorks via COM) or
 `MockSolidWorksClient` (set `MCP_CAD_USE_MOCK=1` for non-Windows dev).
 
-The live tool catalog (40+ tools, grouped by capability) is generated at module
+The live tool catalog (grouped by capability) is generated at module
 load from the FastMCP registry — see `_generate_catalog()` and the
 `list_capabilities` MCP tool. Module `__doc__` and the MCP `instructions`
 preamble are populated at import time so they never go stale.
@@ -17,7 +17,7 @@ import math
 import os
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.fastmcp import Image
 
 from mcp_cad.assembly_ir import (
     AssemblyPlan,
@@ -52,6 +52,7 @@ from mcp_cad.verification import (
 )
 from mcp_cad.dsl import DslError, compile_dsl
 from mcp_cad.expr import eval_dim_expression
+from mcp_cad.guarded_mcp import GuardedMCP
 from mcp_cad.result_format import install_compact_json
 from mcp_cad.part_index import (
     INDEX_FILENAME,
@@ -97,7 +98,7 @@ _CATALOG_HEADER = (
 )
 
 
-mcp = FastMCP("MCP_CAD")
+mcp = GuardedMCP("MCP_CAD")
 
 
 def _cleandoc_on_register(register):
@@ -177,6 +178,20 @@ def _require_plane(plane: str) -> None:
     state change."""
     if not isinstance(plane, str) or not plane.strip():
         raise ValueError(f"plane must be a non-empty string; got {plane!r}")
+
+
+def _reject_unknown_keys(label: str, value: dict, allowed: tuple[str, ...]) -> None:
+    """Guard: a misspelled key in a dict argument must fail, not fall back to a
+    default the caller never asked for."""
+    unknown = sorted(set(value) - set(allowed))
+    if unknown:
+        raise ValueError(f"{label}: unknown key(s) {unknown}; allowed {list(allowed)}")
+
+
+_MATE_SPEC_KEYS = (
+    "type", "entity1_id", "entity2_id", "component2_name", "align",
+    "distance_mm", "angle_deg",
+)
 
 
 _FLOAT_NDIGITS = 6
@@ -551,6 +566,7 @@ def place_and_mate(
     # created (partial mutation with no report of what applied).
     checked: list[tuple[str, str, str, str, str, float | None]] = []
     for i, spec in enumerate(mates or []):
+        _reject_unknown_keys(f"mates[{i}]", spec, _MATE_SPEC_KEYS)
         mate_type = (spec.get("type") or "").lower()
         if mate_type not in ("coincident", "concentric", "distance", "angle"):
             raise ValueError(
@@ -3337,6 +3353,8 @@ def capture_views(
         capture_views(views=["iso", "front"])   # eyeball it
         get_bounding_box()                       # confirm extents
     """
+    if section is not None:
+        _reject_unknown_keys("section", section, ("plane", "offset_mm"))
     paths = client.capture_views(views=views, with_dims=with_dims, section=section)
     # Keep image payloads compact before returning them to the MCP client —
     # both backends (COM SaveAs and the in-process add-in) save the full SW
@@ -7231,8 +7249,9 @@ def verify_assembly_report(
     render via capture_view_names=["iso"] — a flipped ANTIALIGNED mate is NOT a
     missing mate; only the render shows it.
 
-    Returns {ok, mate_coverage_check, component_count_check, bbox,
-    bbox_check, interference_check, suppressed, screenshot_paths}.
+    Returns {ok, verdict, mate_coverage_check, component_count_check, bbox,
+    bbox_check, interference_check, suppressed, screenshot_paths}. An empty
+    assembly with no expectation: ok=null, verdict="NOT_CHECKED".
     """
     asm = client.get_active_assembly_info()
     active_comps = [c for c in asm.components if not c.suppressed]
@@ -7333,9 +7352,15 @@ def verify_assembly_report(
                   interference_check)
         if c is not None and c.get("pass") is not None
     ]
-    ok = all(c["pass"] for c in hard_checks)
+    # An assembly with nothing in it satisfies every relative check; only a
+    # stated expectation can pass or fail it.
+    if not active_comps and component_count_check is None and bbox_check is None:
+        ok = None
+    else:
+        ok = all(c["pass"] for c in hard_checks)
     return _compact_floats({
         "ok": ok,
+        "verdict": _report_verdict(ok),
         "assembly": asm.name,
         "active_config": asm.active_config,
         "mate_coverage_check": mate_coverage_check,
@@ -8084,6 +8109,17 @@ def run_macro_job(
     }
 
 
+_NOT_CHECKED_MESSAGE = (
+    "Nothing was checked: no expected value was given, so this is a readback, not a "
+    "pass. Give at least one of drawing_spec_id, expected_size_mm, expected_mass_g or "
+    "expected_feature_count, taken from the source drawing or request."
+)
+
+
+def _report_verdict(ok: bool | None) -> str:
+    return "NOT_CHECKED" if ok is None else "PASS" if ok else "FAIL"
+
+
 # Report keys a compact report always carries, even when null/empty.
 _REPORT_CORE_KEYS = frozenset({"build_report_id", "ok", "bbox", "mass_properties"})
 # Inventory/prose blocks that carry signal only when cuts exist or a check fails.
@@ -8131,7 +8167,8 @@ def verify_build_report(
     (±mass_tolerance_pct)/expected_volume_mm3/expected_feature_count = evidence.
     capture_view_names=["iso",..] → renders INLINE (privacy: see capture_views).
     compact=True omits nulls and, with no cuts or failures,
-    caveats/bores/occluded. notes: free text. Returns {ok, bbox, *_check, ...}.
+    caveats/bores/occluded. notes: free text. Returns {ok, verdict, bbox, *_check,
+    ...}. With no expected value: ok=null, verdict="NOT_CHECKED" — not a pass.
     """
     if drawing_spec_id:
         spec = _get_drawing_spec(drawing_spec_id)
@@ -8318,12 +8355,15 @@ def verify_build_report(
         for c in (bbox_check, mass_check, feature_count_check, internal_features_check)
         if c is not None
     ]
-    ok = all(c.get("pass", c.get("ok", False)) for c in checks) if checks else True
+    # No expectation given means nothing was compared: that is not a pass.
+    ok = all(c.get("pass", c.get("ok", False)) for c in checks) if checks else None
     report_id = _next_prefixed_id("build_report", _BUILD_REPORT_REGISTRY)
     report = {
         "build_report_id": report_id,
         "drawing_spec_id": drawing_spec_id,
         "ok": ok,
+        "verdict": _report_verdict(ok),
+        "message": _NOT_CHECKED_MESSAGE if ok is None else None,
         "source": spec.source.__dict__ if spec else None,
         "interpretation": spec.interpretation if spec else "",
         "expected_size_mm": expected_size_mm,
@@ -8381,7 +8421,7 @@ def verify_build_report(
         keep_inventory = (
             any(f.type in _CUT_BUILT_TYPES for f in part.features)
             or expose_bores
-            or not ok
+            or ok is False
             or (isinstance(mass_props, dict) and "error" in mass_props)
         )
         report = _compact_build_report(report, keep_inventory)

@@ -31,6 +31,9 @@ plans.
 ## Python packages
 
 - `src/mcp_cad/server.py`: MCP entry point and public tool registration.
+- `src/mcp_cad/guarded_mcp.py`: rejects unknown arguments and enforces run limits.
+- `src/mcp_cad/tool_policy.py`: which tools read, plan, handle documents or change
+  the model; source of the MCP annotations.
 - `src/mcp_cad/solidworks.py`: backend protocol, mock implementation, direct COM
   implementation, image capture, and shared result types.
 - `src/mcp_cad/addin_client.py`: named-pipe transport, capability handshake,

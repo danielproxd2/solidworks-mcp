@@ -37,8 +37,9 @@ backend) installs only on Windows via the `platform_system=='Windows'` marker.
 ## Validating changes
 
 ```bash
-uvx ruff@0.12.0 check src tools                       # lint
+uvx ruff@0.12.0 check src tools tests          # lint
 uv run python -m compileall -q src tools       # compile check
+uv run pytest                                  # tests, against the mock
 MCP_CAD_USE_MOCK=1 uv run mcp_cad              # server loads against the mock
 ```
 
@@ -57,6 +58,9 @@ Per `CLAUDE.md`:
 3. Implement it on `WinComSolidWorksClient` — verify COM constants against the
    swconst typelib; some methods need DISPID + `_oleobj_.InvokeTypes`.
 4. Expose it as `@mcp.tool()` in `server.py`. The catalog regenerates automatically.
+5. Add its name to one group in `tool_policy.py` (and to `DESTRUCTIVE` if it can lose
+   work). The server does not start with an unclassified tool.
+6. Add a test in `tests/`.
 
 For the C# add-in, mirror the op name in `addin/Operations/SolidWorksOps.cs`'s
 dispatch **and** its advertised `Implemented` capabilities list, and add a matching
@@ -81,7 +85,7 @@ adapter in `src/mcp_cad/addin_client.py`.
 
 - Keep PRs focused and reviewable.
 - Include what changed, why, and how you validated it (commands + results).
-- Ensure `uvx ruff@0.12.0 check src tools` passes and the server starts in mock mode.
+- Ensure `uvx ruff@0.12.0 check src tools tests` and `uv run pytest` pass.
 
 By contributing, you agree your contributions are licensed under the same license as
 this project.

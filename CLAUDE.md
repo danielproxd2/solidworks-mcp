@@ -20,7 +20,7 @@ Operating rules for automated contributors and maintainers working in this repos
 - `src/mcp_cad/solidworks.py` defines the `SolidWorksClient` Protocol, the in-memory mock, and the Windows pywin32 COM implementation.
 - `MCP_CAD_USE_MOCK=1` selects the mock for development on systems without SOLIDWORKS.
 
-New geometry behavior should be added end to end: Protocol, mock implementation, COM implementation, then MCP tool. Keep pywin32-specific code out of `server.py`. Advisory and composite operations may live only in `server.py` when they do not require a new Protocol method.
+New geometry behavior should be added end to end: Protocol, mock implementation, COM implementation, then MCP tool, classified in `tool_policy.py` and covered by a test. Keep pywin32-specific code out of `server.py`. Advisory and composite operations may live only in `server.py` when they do not require a new Protocol method.
 
 The live tool catalog and tool docstrings are authoritative. Tool descriptions consume MCP context on every `tools/list`, so keep them concise and keep orchestration guidance in repository documentation.
 

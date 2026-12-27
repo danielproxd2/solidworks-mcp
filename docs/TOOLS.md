@@ -30,6 +30,7 @@ The tools are grouped by function:
 - `compile_feature_plan_from_drawing_spec` converts supported archetypes (`axisymmetric_revolved`, `extruded_closed_profile`, `plate_hole_pattern`; else `custom` with explicit feature `tool` entries) into auditable MCP tool steps without mutating SolidWorks; `run_feature_plan` executes the compiled plan in one approved pass.
 - `verify_build_report` combines bbox, optional mass/volume, optional feature count, optional renders (`capture_view_names=[...]` returns them INLINE — the report JSON plus one image block per view, in one result), and — when a spec carries `internal_features` — an `internal_features_check` reconciling each recorded bore/groove against the built feature tree (matched / mismatched / missing). It also returns `occluded_features`: every cut whose interior an iso render can't see, labeled `confirmed-by-geometry` (a through bore corroborated by a cylindrical face) or `UNVERIFIED-by-render` (a blind/occluded bottom — needs a section render). Advisory: never flips `ok`. Build fidelity, not interpretation. `get_feature_inventory` (§10) is the one-shot whole-tree version.
 - `verify_build_report(compact=True)` (the default) omits null/empty fields and, on a clean part (no cuts, no recorded internals, every check passing), the constant `caveats` / `bores` / `occluded_features` / `recommended_section_views` blocks and a passing `bbox_check`'s caveats — an absent key means empty / not applicable. `compact=False` returns the full report; the report registry always keeps the full one.
+- `verify_build_report` returns `verdict`: `PASS` / `FAIL` (`ok` true / false), or `NOT_CHECKED` with `ok: null` when no expected value was given. `NOT_CHECKED` is a readback, not a pass. `verify_assembly_report` uses the same verdicts; only an empty assembly with no expectation is `NOT_CHECKED`.
 
 ---
 
@@ -44,6 +45,12 @@ Tools that replace throwaway scripts while a part is being built:
 - **`new_part(material=…)`** — applies the material right after creation via the alias-aware path; on failure the part still exists and the result carries `material_error`.
 
 ## Conventions
+
+### What the server enforces
+
+- **Unknown arguments are errors.** A misspelled argument is rejected with the closest accepted name, and nothing runs. Input schemas carry `additionalProperties: false`. The same holds for the keys of `mates[...]` in `place_and_mate` and `section` in `capture_views`.
+- **Annotations.** Every tool carries MCP `readOnlyHint` / `destructiveHint` / `idempotentHint`, so a client can allow reads and ask before edits. Destructive means it can lose existing work or overwrite a file: `delete_faces`, `delete_configuration`, `undo`, `close_active_document`, `save_active_document`, `save_as`, `run_batch_job`, `run_macro_job`. The full list is in `tool_policy.py`.
+- **Run limits.** After 120 model changes or 60 minutes of them without a verification, the next change is refused until a `verify_*` report runs. After 6 failed changes in a row it is refused until the live model is read. Saving, closing, `undo` and rollback are never refused. A batch or plan runner counts as one change. Settings: [DEPLOYMENT.md](DEPLOYMENT.md#configuration-reference).
 
 ### Units
 

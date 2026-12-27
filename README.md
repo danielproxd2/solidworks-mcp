@@ -127,7 +127,7 @@ The default live path is the out-of-process pywin32 COM backend. The C# add-in i
 
 MCP_CAD runs locally and exposes a bounded set of CAD operations; it does not itself provide a hosted model service. However, an MCP client or model provider may receive prompts, tool arguments, tool results, captured images, filenames, metadata, or other context that the client chooses to send. Review the client and provider configuration before using confidential designs.
 
-The server does not make every operation read-only. Use source control or normal CAD backups, review tool calls, and test unfamiliar workflows on copies. Approval behavior is controlled by the MCP client or agent loop; do not assume every third-party MCP client will request confirmation before a mutating call.
+The server does not make every operation read-only. Use source control or normal CAD backups, review tool calls, and test unfamiliar workflows on copies. Approval behavior is controlled by the MCP client or agent loop; do not assume every third-party MCP client will request confirmation before a mutating call. The server marks each tool as read-only or destructive so a client can decide.
 
 Arbitrary VBA execution is disabled by default. Enabling it with
 `MCP_CAD_ENABLE_UNSAFE_MACROS=1` accepts code-execution risk; source review and
@@ -135,11 +135,12 @@ token scanning are not a sandbox.
 
 ## Development
 
-Lint and confirm the mock backend loads:
+Lint, test, and confirm the mock backend loads:
 
 ```bash
 uv sync
 uvx ruff@0.12.0 check .
+uv run pytest
 MCP_CAD_USE_MOCK=1 uv run mcp_cad
 ```
 
@@ -151,7 +152,8 @@ When adding a CAD operation, keep the protocol seam aligned:
 2. Implement deterministic mock behavior.
 3. Implement the pywin32 COM behavior.
 4. If appropriate, add or port the operation in the C# add-in.
-5. Expose the operation as an MCP tool.
+5. Expose the operation as an MCP tool and classify it in `tool_policy.py`.
+6. Add a test.
 
 Useful references:
 

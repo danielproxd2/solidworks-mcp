@@ -125,6 +125,9 @@ Core backend variables:
 | `MCP_CAD_USE_MOCK=1` | Select the in-memory mock backend. |
 | `MCP_CAD_USE_ADDIN=1` | Select the add-in bridge with COM fallback. |
 | `MCP_CAD_RECEIPT=0` | Disable the default mutation receipt added by the server. |
+| `MCP_CAD_MUTATOR_CAP` | Model changes allowed without a verification (default 120; `0` disables). |
+| `MCP_CAD_STREAK_MINUTES` | Minutes of model changes allowed without a verification (default 60; `0` disables). |
+| `MCP_CAD_CONSEC_FAIL_CAP` | Failed model changes in a row before the live model must be read (default 6; `0` disables). |
 | `MCP_CAD_VERBOSE_METRICS=1` | Include the complete add-in per-tool metrics table in setup diagnostics. |
 | `MCP_CAD_VIEW_MAX_PX` | Override the maximum captured-view dimension. |
 | `MCP_CAD_VIEW_SETTLE_SEC` | Override the delay before a view capture. |
