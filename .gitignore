@@ -81,18 +81,21 @@ dmypy.json
 *.igs
 
 # PDM-lite part index — derived FROM customer geometry, never committed
+*solidworks_harness_index.sqlite
 *mcp_cad_index.sqlite
 
 # Batch automation lane sidecars — manifests + BOM CSVs land INSIDE the target
 # folder (derived from customer files), never the repo. (*_bom.csv is broad by
 # necessity — the BOM sidecar is <stem>_bom.csv; add a !tests/** negation if a
 # fixture ever needs one.)
+*solidworks_harness_batch_manifest*.json
 *mcp_cad_batch_manifest*.json
 *_bom.csv
 
 # Macro lane — AI-authored VBA temp files (deleted after each run; scoped to our
-# mcp_cad_macro_ prefix so a future *.swb fixture isn't silently untracked). The
-# on-host audit log (MCP_CAD_MACRO_AUDIT_LOG) is already covered by *.log below.
+# own prefixes so a future *.swb fixture isn't silently untracked). The
+# on-host audit log (SOLIDWORKS_HARNESS_MACRO_AUDIT_LOG) is already covered by *.log below.
+solidworks_harness_macro_*.swb
 mcp_cad_macro_*.swb
 
 # Customer prospect lists (contain PII / business contacts)
@@ -130,7 +133,7 @@ anthropic.json
 .claude/settings.local.json
 
 # Claude Code project-scoped MCP server config — local per-developer
-# (snippet to paste into .mcp.json is documented in CLAUDE.md)
+# (docs/DEPLOYMENT.md shows what to put in it)
 .mcp.json
 
 # Claude Code agent scratch worktrees (created by Agent calls with isolation:worktree)

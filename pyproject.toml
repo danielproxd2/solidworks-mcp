@@ -1,7 +1,7 @@
 [project]
-name = "mcp_cad"
+name = "solidworks-harness"
 version = "0.0.1"
-description = "Local MCP server and optional in-process add-in for controlled SOLIDWORKS automation"
+description = "Agent harness for SOLIDWORKS, served over MCP: typed CAD tools, approval gates, run limits and verification"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -11,11 +11,18 @@ dependencies = [
 ]
 
 [project.scripts]
-mcp_cad = "mcp_cad.server:main"
+solidworks-harness = "solidworks_harness.server:main"
+mcp_cad = "solidworks_harness.server:main_legacy"  # deprecated name
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/mcp_cad"]
+packages = ["src/solidworks_harness"]

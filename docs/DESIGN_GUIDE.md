@@ -1,7 +1,7 @@
 # Design guide
 
 Part, assembly, and cross-cutting execution guidance for building with the
-MCP_CAD tools. Tool docstrings and [TOOLS.md](TOOLS.md) remain authoritative
+solidworks-harness tools. Tool docstrings and [TOOLS.md](TOOLS.md) remain authoritative
 for arguments and failure modes.
 
 ## Part design workflow

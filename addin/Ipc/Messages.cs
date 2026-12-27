@@ -1,6 +1,6 @@
 using Newtonsoft.Json;
 
-namespace McpCad.Addin.Ipc
+namespace SolidWorksHarness.Addin.Ipc
 {
     /// <summary>
     /// Wire contract between the Python MCP server and the add-in. One JSON object
@@ -13,8 +13,8 @@ namespace McpCad.Addin.Ipc
     /// Requests are parsed as a <see cref="JObject"/> in
     /// <c>NamedPipeServer.HandleLine</c> (the `args` object is forwarded to the
     /// dispatcher as-is), so there is no Request POCO. The `tool` names mirror the
-    /// Python SolidWorksClient Protocol 1:1 — the surface stays constrained
-    /// (CLAUDE.md #2): the bridge exposes named operations, never arbitrary
+    /// Python SolidWorksClient Protocol 1:1 — the surface stays constrained:
+    /// the bridge exposes named operations, never arbitrary
     /// SolidWorks API methods.
     /// </summary>
     internal sealed class Response

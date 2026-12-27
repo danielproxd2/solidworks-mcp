@@ -7,13 +7,13 @@ using Newtonsoft.Json.Linq;
 using SolidWorks.Interop.sldworks;
 using SolidWorks.Interop.swconst;
 
-namespace McpCad.Addin.Operations
+namespace SolidWorksHarness.Addin.Operations
 {
     /// <summary>
     /// The constrained operation surface exposed to the Python MCP server. Each
     /// case in <see cref="Execute"/> maps 1:1 to a method on the Python
-    /// SolidWorksClient Protocol — never to an arbitrary SolidWorks API call
-    /// (CLAUDE.md #2). Every method here runs on the SW main (STA) thread (the
+    /// SolidWorksClient Protocol — never to an arbitrary SolidWorks API call.
+    /// Every method here runs on the SW main (STA) thread (the
     /// Dispatcher guarantees this), so SW API calls are in-process and early-bound.
     ///
     /// <para>UNITS: the Protocol is mm / degrees; the SolidWorks API is meters /
@@ -335,6 +335,7 @@ namespace McpCad.Addin.Operations
                         $"GetBodyBox failed for body '{kv.Key}': {e.Message}.");
                 }
                 double[] box = raw as double[];
+                box = ExactBodyBox(kv.Value) ?? box;
                 if (box == null || box.Length < 6) continue;
                 boxed++;
                 xMin = Math.Min(xMin, box[0]); yMin = Math.Min(yMin, box[1]); zMin = Math.Min(zMin, box[2]);
@@ -359,6 +360,28 @@ namespace McpCad.Addin.Operations
                 ["size_mm"] = sizeMm,
                 ["center_mm"] = centerMm,
             };
+        }
+
+        /// <summary>[x0, y0, z0, x1, y1, z1] in meters from the body's extreme points, or null.
+        /// GetBodyBox is only approximate: it can reach past the body. Mirrors
+        /// WinCom._exact_body_box.</summary>
+        private static double[] ExactBodyBox(IBody2 body)
+        {
+            var box = new double[6];
+            try
+            {
+                for (int i = 0; i < 3; i++)
+                    foreach (int sign in new[] { -1, 1 })
+                    {
+                        var d = new double[3];
+                        d[i] = sign;
+                        if (!body.GetExtremePoint(d[0], d[1], d[2], out double x, out double y, out double z))
+                            return null;
+                        box[sign < 0 ? i : i + 3] = i == 0 ? x : i == 1 ? y : z;
+                    }
+                return box;
+            }
+            catch { return null; }  // the approximate box is still there
         }
 
         /// <summary>Mass / volume / surface area / COG / density / principal moments
@@ -622,9 +645,31 @@ namespace McpCad.Addin.Operations
             return names;
         }
 
+        /// <summary>Midpoint (ON the edge, half way along its curve parameter) and length
+        /// along the curve, in mm. The single source for list_edges' midpoints and for
+        /// FindEdgeByPoint, so the two round-trip. Mirrors
+        /// WinCom._edge_midpoint_and_length_mm. False = not readable.</summary>
+        private static bool TryEdgeMidpoint(
+            IEdge edge, out double[] midMm, out double lengthMm, out bool closed)
+        {
+            midMm = null; lengthMm = 0.0; closed = false;
+            try
+            {
+                // [start xyz, end xyz, start parameter, end parameter, ...] in meters
+                double[] p = edge.GetCurveParams2() as double[];
+                double[] m = edge.Evaluate((p[6] + p[7]) / 2.0) as double[];
+                lengthMm = MmFromM(Math.Abs(((ICurve)edge.GetCurve()).GetLength3(p[6], p[7])));
+                closed = Math.Sqrt(Math.Pow(p[0] - p[3], 2) + Math.Pow(p[1] - p[4], 2)
+                                   + Math.Pow(p[2] - p[5], 2)) < 1e-9;
+                midMm = new[] { MmFromM(m[0]), MmFromM(m[1]), MmFromM(m[2]) };
+                return true;
+            }
+            catch { return false; }
+        }
+
         /// <summary>Enumerate edges of one or all solid bodies. Mirrors
         /// WinComSolidWorksClient.list_edges — type (line/circle/other), midpoint+length
-        /// (null for closed loops), and circle center/radius/axis (null for non-circles).
+        /// (midpoint null for full circles), and circle center/radius/axis (null for non-circles).
         /// Early binding replaces the DISPID/InvokeTypes gymnastics of the COM path.</summary>
         private object ListEdges(JObject a)
         {
@@ -675,30 +720,12 @@ namespace McpCad.Addin.Operations
                     catch { }
 
                     object midpointMm = null, lengthMm = null;
-                    try
+                    if (TryEdgeMidpoint(edge, out double[] mid, out double length, out bool closed))
                     {
-                        IVertex sv = edge.GetStartVertex() as IVertex;
-                        IVertex ev = edge.GetEndVertex() as IVertex;
-                        if (sv != null && ev != null)
-                        {
-                            double[] sp = sv.GetPoint() as double[];
-                            double[] ep = ev.GetPoint() as double[];
-                            if (sp != null && ep != null && sp.Length >= 3 && ep.Length >= 3)
-                            {
-                                midpointMm = new[]
-                                {
-                                    MmFromM((sp[0] + ep[0]) / 2.0),
-                                    MmFromM((sp[1] + ep[1]) / 2.0),
-                                    MmFromM((sp[2] + ep[2]) / 2.0),
-                                };
-                                double dx = MmFromM(ep[0] - sp[0]);
-                                double dy = MmFromM(ep[1] - sp[1]);
-                                double dz = MmFromM(ep[2] - sp[2]);
-                                lengthMm = Math.Sqrt(dx * dx + dy * dy + dz * dz);
-                            }
-                        }
+                        // A full circle is addressed by its center.
+                        midpointMm = closed && centerMm != null ? null : mid;
+                        lengthMm = length;
                     }
-                    catch { }
 
                     result.Add(new Dictionary<string, object>
                     {
@@ -798,6 +825,9 @@ namespace McpCad.Addin.Operations
                     // so no DISPID dance (mirrors WinCom._read_cylinder_params_mm).
                     object radiusMm = null;
                     object axis = null;
+                    object axisPointMm = null;
+                    object sweepDeg = null;
+                    object axialMm = null;
                     object concave = null;
                     if (faceType == "cylindrical" && surf != null)
                     {
@@ -807,8 +837,18 @@ namespace McpCad.Addin.Operations
                             if (cp != null && cp.Length >= 7)
                             {
                                 axis = new[] { cp[3], cp[4], cp[5] };
+                                axisPointMm = new[] { MmFromM(cp[0]), MmFromM(cp[1]), MmFromM(cp[2]) };
                                 radiusMm = MmFromM(cp[6]);
                             }
+                        }
+                        catch { }
+                        try
+                        {
+                            // How far round the axis the face goes, and where it starts and ends
+                            // along it from axis_point_mm. Exact: GetBox is a loose box.
+                            double[] uv = (double[])face.GetUVBounds();
+                            sweepDeg = (uv[1] - uv[0]) * 180.0 / Math.PI;
+                            axialMm = new[] { MmFromM(uv[2]), MmFromM(uv[3]) };
                         }
                         catch { }
                     }
@@ -837,6 +877,14 @@ namespace McpCad.Addin.Operations
                         try { concave = face.FaceInSurfaceSense(); } catch { }
                     }
 
+                    // Owning feature, bore walls only: ties each hole to the cut
+                    // that made it (mirrors WinCom.list_faces). null = not readable.
+                    object feature = null;
+                    if (faceType == "cylindrical" && !false.Equals(concave))
+                    {
+                        try { feature = (face.GetFeature() as IFeature)?.Name; } catch { }
+                    }
+
                     result.Add(new Dictionary<string, object>
                     {
                         ["index"] = i,
@@ -848,7 +896,11 @@ namespace McpCad.Addin.Operations
                         ["normal"] = normal,
                         ["radius_mm"] = radiusMm,
                         ["axis"] = axis,
+                        ["axis_point_mm"] = axisPointMm,
+                        ["sweep_deg"] = sweepDeg,
+                        ["axial_mm"] = axialMm,
                         ["concave"] = concave,
+                        ["feature"] = feature,
                     });
                 }
             }
@@ -1074,7 +1126,7 @@ namespace McpCad.Addin.Operations
         {
             string dir = Path.Combine(
                 Path.GetTempPath(),
-                "mcp_cad_views_addin_" + Process.GetCurrentProcess().Id);
+                "solidworks_harness_views_addin_" + Process.GetCurrentProcess().Id);
             Directory.CreateDirectory(dir);
             return dir;
         }
@@ -1155,7 +1207,7 @@ namespace McpCad.Addin.Operations
 
             int errors = 0, warnings = 0;
             IModelDoc2 doc;
-            try { doc = _sw.OpenDoc6(path, swDocType, 0, "", ref errors, ref warnings); }
+            try { doc = _sw.OpenDoc6(path, swDocType, (int)swOpenDocOptions_e.swOpenDocOptions_Silent, "", ref errors, ref warnings); }
             catch (Exception e) { throw SwOpError.Failed($"Could not open '{path}': {e.Message}"); }
 
             if (doc == null)
@@ -1261,7 +1313,8 @@ namespace McpCad.Addin.Operations
 
             return new Dictionary<string, object>
             {
-                ["name"] = title, ["path"] = path, ["saved"] = true, ["errors"] = 0, ["warnings"] = 0,
+                // Re-read: saving under a new path renames the document.
+                ["name"] = PartTitle(model), ["path"] = path, ["saved"] = true, ["errors"] = 0, ["warnings"] = 0,
                 ["created_dirs"] = createdDirs,
             };
         }
@@ -1623,14 +1676,17 @@ namespace McpCad.Addin.Operations
                 // missing_features only when pre-batch features are gone.
                 // A failed extrude/cut's "sketch_state:" tail was read BEFORE the
                 // rollback, which then deleted that sketch: re-read the state now and
-                // say which read is which (solidworks.py::_stamp_sketch_after_rollback).
+                // put that in its place (solidworks.py::_stamp_sketch_after_rollback).
                 string errMsg = failedErr.Message;
                 bool haveSketchState = TrySketchStateAfterRollback(out bool skActive, out string skName);
                 if (haveSketchState)
                 {
                     string after = $"active={(skActive ? "true" : "false")} name={skName ?? "none"}";
-                    if (errMsg != null && errMsg.Contains("sketch_state:"))
-                        errMsg += $" (read BEFORE the rollback; after it: {after})";
+                    int tail = errMsg?.IndexOf("sketch_state:", StringComparison.Ordinal) ?? -1;
+                    if (tail >= 0)
+                        errMsg = errMsg.Substring(0, tail) +
+                            "The batch was rolled back, with any sketch it drew: correct it and send it " +
+                            $"again. sketch_state now: {after}.";
                 }
                 var failure = new Dictionary<string, object>
                 {
@@ -1845,7 +1901,7 @@ namespace McpCad.Addin.Operations
             RequireSketchOpened(sm);
 
             _sketchOrigin = "plane";
-            var result = new Dictionary<string, object> { ["name"] = LastSketchName(model), ["plane"] = resolved, ["sketch_active"] = true };
+            var result = new Dictionary<string, object> { ["name"] = OpenSketchName(model), ["plane"] = resolved, ["sketch_active"] = true };
             if (closedPrior != null) result["closed_prior_sketch"] = closedPrior;
             return result;
         }
@@ -2872,7 +2928,7 @@ namespace McpCad.Addin.Operations
 
             var result = new Dictionary<string, object>
             {
-                ["name"] = LastSketchName(model),
+                ["name"] = OpenSketchName(model),
                 ["face_centroid_mm"] = new[] { centroid[0], centroid[1], centroid[2] },
                 ["body_name"] = m.BodyName,
                 ["sketch_axis_mapping"] = MakeSketchAxisMapping(normal, centroid),
@@ -2891,7 +2947,7 @@ namespace McpCad.Addin.Operations
         /// <summary>Resolve a declarative FACE selector over ListFaces output — the
         /// in-add-in twin of solidworks.py::resolve_face_selector (same closed schema:
         /// filter geom/body/normal_axis/axis+at|min|max/area, sort x|y|z|area, pick).
-        /// Selects among existing faces, never creates geometry (CLAUDE.md #2).</summary>
+        /// Selects among existing faces, never creates geometry.</summary>
         private List<Dictionary<string, object>> ResolveFaceSelector(JObject sel)
         {
             foreach (JProperty p in sel.Properties())
@@ -3294,12 +3350,11 @@ namespace McpCad.Addin.Operations
 
             IFeatureManager fm = model.FeatureManager;
             IFeature newFeat;
-            try
-            {
-                newFeat = fm.FeatureCut4(
+            string flippedNote = null;
+            IFeature Cut(bool dir) => fm.FeatureCut4(
                     true,            // Sd: single call (T1 carries mid-plane/through-both)
                     false,           // Flip: keep DEFAULT side (cut INSIDE the profile)
-                    dirArg,          // Dir
+                    dir,             // Dir
                     t1,              // T1
                     SwEndCondBlind,  // T2 (ignored, Sd=true)
                     d1M,             // D1
@@ -3319,6 +3374,20 @@ namespace McpCad.Addin.Operations
                     startOffsetM,    // StartOffset (m)
                     startFlip,       // FlipStartOffset
                     true);           // OptimizeGeometry
+            try
+            {
+                newFeat = Cut(dirArg);
+                if (newFeat == null
+                    && (endCondition == "blind" || endCondition == "through_all" || endCondition == "up_to_next")
+                    && ReselectAfterRefusal(model, sketchName, targetBodies))
+                {
+                    // No material on that side. A cut that removes nothing is never meant, so
+                    // the other side is tried, and the result says so. Mirrors WinCom.
+                    newFeat = Cut(!dirArg);
+                    if (newFeat != null)
+                        flippedNote = "There was no material on the requested side of the sketch, so the cut goes " +
+                            $"the other way (as reverse_direction={(reverseDirection ? "False" : "True")}).";
+                }
             }
             catch (Exception e)
             {
@@ -3335,12 +3404,28 @@ namespace McpCad.Addin.Operations
 
             _sketchOrigin = null;  // sketch consumed
             string featName; try { featName = newFeat.Name; } catch { featName = "Cut-Extrude?"; }
-            return new Dictionary<string, object>
+            var cutOut = new Dictionary<string, object>
             {
                 ["name"] = featName,
                 ["type"] = "cut_extrude",
                 ["dimensions"] = new Dictionary<string, object> { ["D1"] = depthMm },
             };
+            if (flippedNote != null) cutOut["note"] = flippedNote;
+            return cutOut;
+        }
+
+        /// <summary>Select a refused cut's inputs again; false if that is not possible.</summary>
+        private bool ReselectAfterRefusal(IModelDoc2 model, string sketchName, List<string> targetBodies)
+        {
+            if (string.IsNullOrEmpty(sketchName)) return false;
+            try
+            {
+                model.ClearSelection2(true);
+                if (!ReselectSketchAtMark0(model, sketchName)) return false;
+                return targetBodies == null
+                    || targetBodies.TrueForAll(b => SelectBodyWithMark(model, b, SwMarkFeatureScopeBody));
+            }
+            catch { return false; }  // the original refusal is reported
         }
 
         // ---- Wave C (6) helpers ----------------------------------------------
@@ -3467,13 +3552,14 @@ namespace McpCad.Addin.Operations
             public string Body;
             public int Index;          // per-body, matching list_edges' reported index
             public IEdge Edge;
-            public double[] MidMm;     // chord midpoint (start+end)/2 in mm, or null for closed loops
+            public double[] MidMm;     // point on the edge half way along it (mm), or null if unreadable
+            public double LengthMm;    // length along the curve (mm)
             public bool IsCircle;
             public double[] CenterMm;  // circle center (mm), or null
             public double RadiusMm;    // circle radius (mm) when IsCircle
             public string Type = "other";  // "line" | "circle" | "other" (for selector geom filter)
 
-            // Point a selector reasons about: a circle's center, else the chord midpoint.
+            // Point a selector reasons about: a circle's center, else the midpoint.
             public double[] RepPoint { get { return CenterMm != null ? CenterMm : MidMm; } }
 
             // Geometry signature for "new since the previous op" diffing (scope:new /
@@ -3514,6 +3600,7 @@ namespace McpCad.Addin.Operations
             IModelDoc2 model = ActivePart();
             List<EdgeRec> selRecs;
             List<IEdge> edges = ResolveEdgesForFeature(model, a, out selRecs);
+            List<double[]> wanted = EdgeMidpoints(edges);
 
             try { model.ClearSelection2(true); } catch { }
             foreach (IEdge edge in edges)
@@ -3538,6 +3625,8 @@ namespace McpCad.Addin.Operations
                 ["dimensions"] = new Dictionary<string, object> { ["D1"] = distanceMm, ["A1"] = angleDeg },
             };
             if (selRecs != null) chamferOut["selector_matched"] = SelectorMatchedReport(selRecs);
+            string note = SkippedEdgesNote(model, wanted);
+            if (note != null) chamferOut["note"] = note;
             return chamferOut;
         }
 
@@ -3557,6 +3646,7 @@ namespace McpCad.Addin.Operations
             IModelDoc2 model = ActivePart();
             List<EdgeRec> selRecs;
             List<IEdge> edges = ResolveEdgesForFeature(model, a, out selRecs);
+            List<double[]> wanted = EdgeMidpoints(edges);
 
             try { model.ClearSelection2(true); } catch { }
             foreach (IEdge edge in edges)
@@ -3591,10 +3681,42 @@ namespace McpCad.Addin.Operations
                 ["dimensions"] = new Dictionary<string, object> { ["R1"] = radiusMm },
             };
             if (selRecs != null) filletOut["selector_matched"] = SelectorMatchedReport(selRecs);
+            string note = SkippedEdgesNote(model, wanted);
+            int made = 0;
+            try { made = feat.GetFaceCount(); } catch { }
+            if (tangentProp && made > edges.Count)
+                note = (note == null ? "" : note + " ") +
+                    $"{made} faces were rounded for {edges.Count} edge(s): the round ran on along smoothly joined " +
+                    "edges, or made corner patches. If an edge must stay sharp, undo and pass tangent_propagation=false.";
+            if (note != null) filletOut["note"] = note;
             return filletOut;
         }
 
         // ---- Wave D (1) helpers ----------------------------------------------
+
+        private static List<double[]> EdgeMidpoints(List<IEdge> edges)
+        {
+            var points = new List<double[]>();
+            foreach (IEdge e in edges)
+                if (TryEdgeMidpoint(e, out double[] mid, out _, out _)) points.Add(mid);
+            return points;
+        }
+
+        /// <summary>SolidWorks can skip some of the edges and still report success (one
+        /// feature works on one body). Mirrors solidworks.py::_skipped_note.</summary>
+        private static string SkippedEdgesNote(IModelDoc2 model, List<double[]> wanted)
+        {
+            List<EdgeRec> snap = SnapshotEdges(model);
+            List<double[]> left = wanted.FindAll(
+                p => snap.Exists(r => r.MidMm != null && DistMm(r.MidMm, p) <= EdgeMatchTolMm));
+            if (left.Count == 0) return null;
+            var inv = System.Globalization.CultureInfo.InvariantCulture;
+            string shown = string.Join(", ", left.GetRange(0, Math.Min(5, left.Count)).ConvertAll(
+                p => "[" + string.Join(", ", Array.ConvertAll(p, v => Math.Round(v, 3).ToString(inv))) + "]"));
+            return $"SolidWorks skipped {left.Count} of {wanted.Count} requested edges; still sharp, by midpoint: " +
+                $"{shown}{(left.Count > 5 ? " ..." : "")}. One feature works on one body: do the others in their own " +
+                "call, or try a smaller size.";
+        }
 
         /// <summary>Parse + validate the three edge-addressing modes from the JSON args
         /// (mirrors _validate_edge_addressing). The two CONTENT paths (line midpoints +
@@ -3681,14 +3803,14 @@ namespace McpCad.Addin.Operations
         {
             List<EdgeRec> snap = SnapshotEdges(model);
             var resolved = new List<IEdge>();
-            foreach (double[] mp in midpoints) resolved.Add(FindEdgeByMidpoint(snap, mp));
+            foreach (double[] mp in midpoints) resolved.Add(FindEdgeByPoint(snap, mp));
             foreach (CircleAddr ec in circles) resolved.Add(FindEdgeByCircle(snap, ec));
             foreach (EdgeIndexAddr ix in indices) resolved.Add(FindEdgeByIndex(snap, ix));
             return resolved;
         }
 
         /// <summary>Snapshot every solid-body edge with the addressing fields list_edges
-        /// exposes: per-body index, chord midpoint (mm), and circle center/radius (mm).
+        /// exposes: per-body index, midpoint and length (mm), and circle center/radius (mm).
         /// Numbered per body so an edge_indices index lines up with what list_edges
         /// reported. Shares the IterSolidBodies/GetEdges walk with ListEdges.</summary>
         private static List<EdgeRec> SnapshotEdges(IModelDoc2 model)
@@ -3706,24 +3828,11 @@ namespace McpCad.Addin.Operations
                     if (edge == null) continue;
                     var rec = new EdgeRec { Body = kv.Key, Index = i, Edge = edge };
 
-                    try
+                    if (TryEdgeMidpoint(edge, out double[] mid, out double length, out _))
                     {
-                        IVertex sv = edge.GetStartVertex() as IVertex;
-                        IVertex ev = edge.GetEndVertex() as IVertex;
-                        if (sv != null && ev != null)
-                        {
-                            double[] sp = sv.GetPoint() as double[];
-                            double[] ep = ev.GetPoint() as double[];
-                            if (sp != null && ep != null && sp.Length >= 3 && ep.Length >= 3)
-                                rec.MidMm = new[]
-                                {
-                                    MmFromM((sp[0] + ep[0]) / 2.0),
-                                    MmFromM((sp[1] + ep[1]) / 2.0),
-                                    MmFromM((sp[2] + ep[2]) / 2.0),
-                                };
-                        }
+                        rec.MidMm = mid;
+                        rec.LengthMm = length;
                     }
-                    catch { }
 
                     try
                     {
@@ -3796,7 +3905,7 @@ namespace McpCad.Addin.Operations
         /// the in-add-in twin of solidworks.py::resolve_edge_selector, so a fillet/
         /// chamfer op INSIDE execute_batch can target edges a prior op just created
         /// (the server can't pre-resolve those — they don't exist yet). Closed schema
-        /// (selects among existing edges, never creates geometry — CLAUDE.md #2).
+        /// (selects among existing edges, never creates geometry).
         /// scope: "all" (default) | "body:&lt;name&gt;" | "new"/"last_feature"
         /// (Select.LAST/NEW: edges the previous batch op created).</summary>
         private List<IEdge> ResolveSelector(IModelDoc2 model, JObject sel, out List<EdgeRec> matchedRecs)
@@ -3968,30 +4077,46 @@ namespace McpCad.Addin.Operations
             return new Dictionary<string, object> { ["n"] = recs.Count, ["sample_points_mm"] = sample };
         }
 
-        private static IEdge FindEdgeByMidpoint(List<EdgeRec> snap, double[] mp)
+        /// <summary>The edge whose midpoint (as list_edges gives it) is at `p`, else the ONE
+        /// edge that passes through it: callers often compute a point themselves, or have one
+        /// from before a neighbouring fillet moved the midpoint. Mirrors
+        /// WinCom._find_edges_by_points.</summary>
+        private static IEdge FindEdgeByPoint(List<EdgeRec> snap, double[] p)
         {
-            EdgeRec hit = null;
-            int n = 0;
-            string details = "";
-            foreach (EdgeRec rec in snap)
+            string how = "midpoint";
+            List<EdgeRec> hits = snap.FindAll(r => r.MidMm != null && DistMm(r.MidMm, p) <= EdgeMatchTolMm);
+            if (hits.Count == 0)
             {
-                if (rec.MidMm == null) continue;
-                double dx = rec.MidMm[0] - mp[0], dy = rec.MidMm[1] - mp[1], dz = rec.MidMm[2] - mp[2];
-                double dist = Math.Sqrt(dx * dx + dy * dy + dz * dz);
-                if (dist <= EdgeMatchTolMm)
-                {
-                    hit = rec; n++;
-                    details += $"{(details.Length > 0 ? ", " : "")}{rec.Body}.edge[{rec.Index}] (dist={dist:F4}mm)";
-                }
+                how = "point";
+                hits = snap.FindAll(r => PassesThrough(r, p));
             }
-            string coord = $"[{mp[0]}, {mp[1]}, {mp[2]}]";
-            if (n == 0)
+            string coord = $"[{p[0]}, {p[1]}, {p[2]}]";
+            if (hits.Count == 0)
                 throw SwOpError.Failed(
-                    $"No edge found within {EdgeMatchTolMm} mm of midpoint {coord}. Re-run list_edges() (geometry may have changed).");
-            if (n > 1)
+                    $"No edge found within {EdgeMatchTolMm} mm of {coord}: no edge has its midpoint there or passes " +
+                    "through it. Re-run list_edges() to see the current edges (geometry may have changed).");
+            if (hits.Count > 1)
                 throw SwOpError.Failed(
-                    $"Midpoint {coord} matched multiple edges within {EdgeMatchTolMm} mm: {details}. Tighten the coordinate.");
-            return hit.Edge;
+                    $"{hits.Count} edges match {how} {coord}: " +
+                    string.Join(", ", hits.ConvertAll(r => $"{r.Body}.edge[{r.Index}]")) +
+                    ". Give a point on the edge away from its ends, or use edge_indices.");
+            return hits[0].Edge;
+        }
+
+        private static double DistMm(double[] a, double[] b) =>
+            Math.Sqrt(Math.Pow(a[0] - b[0], 2) + Math.Pow(a[1] - b[1], 2) + Math.Pow(a[2] - b[2], 2));
+
+        private static bool PassesThrough(EdgeRec rec, double[] p)
+        {
+            // Out of reach: saves a call per edge of the part.
+            if (rec.MidMm != null && DistMm(rec.MidMm, p) > rec.LengthMm + EdgeMatchTolMm) return false;
+            try
+            {
+                double[] q = rec.Edge.GetClosestPointOn(
+                    p[0] * MetersPerMm, p[1] * MetersPerMm, p[2] * MetersPerMm) as double[];
+                return DistMm(new[] { MmFromM(q[0]), MmFromM(q[1]), MmFromM(q[2]) }, p) <= EdgeMatchTolMm;
+            }
+            catch { return false; }  // not readable: not a match
         }
 
         private static IEdge FindEdgeByCircle(List<EdgeRec> snap, CircleAddr ec)
@@ -4453,7 +4578,7 @@ namespace McpCad.Addin.Operations
         /// as AXIS (the macro-verified circular_pattern mechanic — WinCom's linear used
         /// IFeature.Select2 here, which it flagged as never live-verified; the typed
         /// feat-data interface confirms the D1* property names either way).</summary>
-        private object LinearPattern(JObject a)
+        private object LinearPattern(JObject a, bool geometryPattern = true)
         {
             string directionRef = a.Value<string>("direction_reference");
             double spacingMm = a.Value<double?>("spacing_mm") ?? 0.0;
@@ -4490,16 +4615,19 @@ namespace McpCad.Addin.Operations
                 fd.D1Spacing = spacingMm * MetersPerMm;
                 fd.D1TotalInstances = count;
                 fd.D1ReverseDirection = reverse;
-                fd.GeometryPattern = true;
+                fd.GeometryPattern = geometryPattern;
                 feat = fm.CreateFeature(fd) as IFeature;
             }
             catch (SwOpError) { throw; }
             catch (Exception e) { throw SwOpError.Failed($"LinearPattern create failed: {e.Message}"); }
 
+            // Geometry pattern copies the seed's own faces, which a seed sharing its walls
+            // with other features does not fully have. Recompute instead.
             string name = ResolveCreatedFeatureName(model, feat, before);
+            if (name == null && geometryPattern) return LinearPattern(a, false);
             if (name == null)
                 throw SwOpError.Failed(
-                    $"CreateFeature for linear pattern produced no feature. Likely causes: (1) direction '{directionRef}' wasn't selected at Mark=1; (2) the features-to-pattern dropped from the selection.");
+                    $"CreateFeature for linear pattern produced no feature. Likely causes: (1) direction '{directionRef}' wasn't selected at Mark=1; (2) the features-to-pattern dropped from the selection. " + PatternRefused);
 
             return new Dictionary<string, object>
             {
@@ -4509,11 +4637,15 @@ namespace McpCad.Addin.Operations
             };
         }
 
+        private const string PatternRefused =
+            "SolidWorks also refuses some cuts whose walls touch or lie on other features: pattern " +
+            "the cut before making those, or draw every copy in one sketch and cut once.";
+
         /// <summary>Pattern features around an axis via CreateDefinition(swFmCirPattern)
         /// + typed ICircularPatternFeatureData props + CreateFeature. Mirrors
         /// WinComSolidWorksClient.circular_pattern (macro-verified): features at Mark=4
         /// as BODYFEATURE, axis at Mark=1 as AXIS.</summary>
-        private object CircularPattern(JObject a)
+        private object CircularPattern(JObject a, bool geometryPattern = true)
         {
             string axisName = a.Value<string>("axis_name");
             int count = a.Value<int?>("count") ?? 0;
@@ -4547,7 +4679,7 @@ namespace McpCad.Addin.Operations
                     throw SwOpError.Failed("CreateDefinition(swFmCirPattern) returned null.");
                 fd.Direction2 = false;
                 fd.EqualSpacing = equalSpacing;
-                fd.GeometryPattern = true;
+                fd.GeometryPattern = geometryPattern;
                 fd.ReverseDirection = reverse;
                 fd.Spacing = totalAngleDeg * Math.PI / 180.0;
                 fd.TotalInstances = count;
@@ -4557,10 +4689,13 @@ namespace McpCad.Addin.Operations
             catch (SwOpError) { throw; }
             catch (Exception e) { throw SwOpError.Failed($"CircularPattern create failed: {e.Message}"); }
 
+            // Geometry pattern copies the seed's own faces, which a seed sharing its walls
+            // with other features does not fully have. Recompute instead.
             string name = ResolveCreatedFeatureName(model, feat, before);
+            if (name == null && geometryPattern) return CircularPattern(a, false);
             if (name == null)
                 throw SwOpError.Failed(
-                    $"CreateFeature for circular pattern produced no feature. Likely causes: (1) axis '{axisName}' isn't valid or wasn't selected at Mark=1; (2) the features-to-pattern dropped from the selection; (3) the source feature(s) intersect the axis.");
+                    $"CreateFeature for circular pattern produced no feature. Likely causes: (1) axis '{axisName}' isn't valid or wasn't selected at Mark=1; (2) the features-to-pattern dropped from the selection; (3) the source feature(s) intersect the axis. " + PatternRefused);
 
             return new Dictionary<string, object>
             {
@@ -5969,6 +6104,15 @@ namespace McpCad.Addin.Operations
                     "the sketch plane is likely coincident with or interior to a solid body.");
         }
 
+        /// <summary>The sketch open for editing, else the last one in the tree. The tree
+        /// alone is wrong on sheet metal, where the flat pattern keeps a 'Bounding-Box'
+        /// sketch of its own at the end.</summary>
+        private string OpenSketchName(IModelDoc2 model)
+        {
+            string live = TryActiveSketchName(model.SketchManager);
+            return live == null || live == "Sketch?" ? LastSketchName(model) : live;
+        }
+
         /// <summary>Name of the most-recent ProfileFeature (the active/just-created
         /// sketch). ISketch has no Name member, so we read it from the feature tree.</summary>
         private string LastSketchName(IModelDoc2 model)
@@ -6044,6 +6188,13 @@ namespace McpCad.Addin.Operations
             ["HoleWzd"] = "hole_wizard",
             ["Sweep"] = "boss_sweep",
             ["SweepCut"] = "cut_sweep", ["CutSweep"] = "cut_sweep",
+            ["Blend"] = "boss_loft", ["BlendCut"] = "cut_loft",
+            ["MoveFace"] = "move_face", ["DelFace"] = "delete_face",
+            ["CombineBodies"] = "combine_bodies", ["MoveCopyBody"] = "move_body",
+            ["SMBaseFlange"] = "sheet_metal_base", ["SM3dBend"] = "sheet_metal_bend",
+            ["LPattern"] = "linear_pattern", ["CirPattern"] = "circular_pattern",
+            ["MirrorPattern"] = "mirror_feature",
+            ["MBimport"] = "imported_body",
             // Dimensioned mates (assembly context) — distance/angle mates
             // carry a D1 reachable from list_dimensions/modify_dimension.
             ["MateDistance"] = "mate_distance",

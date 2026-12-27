@@ -17,6 +17,8 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Protocol
 
+from solidworks_harness.settings import setting
+
 
 class SolidWorksError(Exception):
     """Raised when a SolidWorks operation fails for a reason other than bad input."""
@@ -119,11 +121,11 @@ _DEFAULT_VIEWS = ("iso", "front", "top", "right")
 # 1.0s with a message pump before and after gives a stable 4/4 across
 # repeated runs on SW 2026). 4 views ≈ 4s — acceptable for a
 # verification step that prevents unwinding ten wrong feature calls.
-# MCP_CAD_VIEW_SETTLE_SEC overrides (slower machine still aliasing →
+# SOLIDWORKS_HARNESS_VIEW_SETTLE_SEC overrides (slower machine still aliasing →
 # raise it; fast machine → lower it ONLY if every requested view still
 # comes out distinct — an aliased view corrupts the perception loop).
 def _view_settle_sec() -> float:
-    raw = os.environ.get("MCP_CAD_VIEW_SETTLE_SEC", "").strip()
+    raw = setting("VIEW_SETTLE_SEC").strip()
     try:
         return float(raw) if raw else 1.0
     except ValueError:
@@ -188,7 +190,7 @@ def _validate_section_spec(section: dict | None) -> tuple[str, float] | None:
 # for each just-returned view is still on disk when FastMCP serializes
 # the result; only superseded older captures are overwritten.
 _VIEWS_DIR = os.path.join(
-    tempfile.gettempdir(), f"mcp_cad_views_{os.getpid()}"
+    tempfile.gettempdir(), f"solidworks_harness_views_{os.getpid()}"
 )
 
 
@@ -241,12 +243,12 @@ _MINIMAL_PNG_BYTES = _encode_png(16, 16, [b"\x3c\x3c\x3c" * 16 for _ in range(16
 
 # Cap the long edge of each capture_views PNG. SOLIDWORKS SaveAs writes the full
 # viewport, which is larger than most visual-verification workflows require.
-# MCP_CAD_VIEW_MAX_PX overrides this value; <= 0 disables the cap entirely.
+# SOLIDWORKS_HARNESS_VIEW_MAX_PX overrides this value; <= 0 disables the cap entirely.
 _VIEW_MAX_PX_DEFAULT = 1100
 
 
 def _view_max_px() -> int:
-    raw = os.environ.get("MCP_CAD_VIEW_MAX_PX", "").strip()
+    raw = setting("VIEW_MAX_PX").strip()
     try:
         return int(raw) if raw else _VIEW_MAX_PX_DEFAULT
     except ValueError:
@@ -311,6 +313,9 @@ _TYPE_MAP = {
     "MoveCopyBody": "move_body",
     "SMBaseFlange": "sheet_metal_base",
     "SM3dBend": "sheet_metal_bend",
+    "LPattern": "linear_pattern",
+    "CirPattern": "circular_pattern",   # live, SW 2026
+    "MirrorPattern": "mirror_feature",  # live, SW 2026
     "MBimport": "imported_body",   # a STEP/IGES/Parasolid import (live, SW 2026)
     # Dimensioned mates (assembly context). Distance/angle mates carry a D1
     # the conversational-edit loop must reach; coincident/concentric mates
@@ -604,6 +609,7 @@ _DISPID_ICURVE_CIRCLE_PARAMS: int | None = None
 _DISPID_IFACE_GET_SURFACE = 3
 _DISPID_IFACE_NORMAL = 1     # property-get (DISPATCH_PROPERTYGET = 2)
 _DISPID_IFACE_GET_AREA = 54
+_DISPID_IFACE_GET_UV_BOUNDS = 9
 _DISPID_IFACE_GET_FEATURE = 6  # the feature that made the face; live on SW 2026
 _DISPID_ISURFACE_IS_PLANE = 6
 _DISPID_ISURFACE_IS_CYLINDER = 7
@@ -2232,8 +2238,8 @@ def _stamp_sketch_after_rollback(failure: dict, state: tuple[bool, str | None] |
     so acting on the tail (edit_sketch, fix the profile) loops. ``state`` is
     (active, name) re-read AFTER the rollback, or None when that read failed:
     the key is then omitted, never guessed. Adds sketch_state_after_rollback
-    {active, name} and, on an error text carrying the tail, a clause saying
-    which read is which. The C# add-in's ExecuteBatch emits the same."""
+    {active, name} and replaces the tail with what is true now. The C# add-in's
+    ExecuteBatch emits the same."""
     if state is None:
         return failure
     active = bool(state[0])
@@ -2244,7 +2250,11 @@ def _stamp_sketch_after_rollback(failure: dict, state: tuple[bool, str | None] |
         after = f"active={'true' if active else 'false'} name={name or 'none'}"
         text = err.get("message")
         if isinstance(text, str) and "sketch_state:" in text:
-            err["message"] = text + f" (read BEFORE the rollback; after it: {after})"
+            err["message"] = (
+                text[:text.index("sketch_state:")]
+                + "The batch was rolled back, with any sketch it drew: correct it and send it "
+                f"again. sketch_state now: {after}."
+            )
     return failure
 
 
@@ -2263,7 +2273,7 @@ def _batch_jsonify(value):
 # "the largest-radius edge" — instead of an index the LLM has to read out of a
 # list_edges dump and guess at. It is a CLOSED, fixed schema (no expressions, no
 # code): it only SELECTS AMONG existing edges, never creates geometry, so it
-# stays inside the constrained tool surface (CLAUDE.md #2). It resolves as a pure
+# stays inside the constrained tool surface. It resolves as a pure
 # transform over the list_edges descriptors, so the same logic serves the mock,
 # the COM driver, and the add-in path.
 _SELECTOR_GEOMS = frozenset({"any", "circle", "line", "arc", "other"})
@@ -2479,7 +2489,7 @@ def resolve_face_selector(faces: list[dict], selector: dict) -> list[dict]:
     """Resolve a declarative FACE selector against `list_faces()` output — the
     face twin of `resolve_edge_selector`. Faces are reasoned about by centroid,
     type, normal direction, and area. Pure / backend-agnostic; closed schema
-    (selects among existing faces, never creates geometry — CLAUDE.md #2).
+    (selects among existing faces, never creates geometry).
 
     selector = {
       "type": "face",
@@ -5977,6 +5987,17 @@ _SW_SAVE_AS_SILENT = 1  # swSaveAsOptions_Silent
 _SW_TOGGLE_SPLIT_PERIODIC = {".step": 396, ".stp": 396, ".igs": 568, ".iges": 568, ".sat": 398}
 
 
+_RAN_ON = (
+    "{made} faces were rounded for {edges} edge(s): the round ran on along smoothly joined "
+    "edges, or made corner patches. If an edge must stay sharp, undo and pass "
+    "tangent_propagation=false."
+)
+_PATTERN_REFUSED = (
+    "SolidWorks also refuses some cuts whose walls touch or lie on other features: pattern "
+    "the cut before making those, or draw every copy in one sketch and cut once."
+)
+
+
 def _skipped_note(left: list, total: int) -> str | None:
     """The `note` for edges a fillet or chamfer did not take."""
     if not left:
@@ -8527,7 +8548,12 @@ class WinComSolidWorksClient:
             )
 
     def _last_sketch_name(self, model) -> str:
-        """Most-recently-added ProfileFeature in the tree (the new sketch)."""
+        """The sketch open for editing, else the last ProfileFeature in the tree. The
+        tree alone is wrong on sheet metal, where the flat pattern keeps a
+        'Bounding-Box' sketch of its own at the end."""
+        live = self._live_sketch_name(model.SketchManager)
+        if live not in (None, "Sketch?"):
+            return live
         sketch_name = "Sketch?"
         try:
             for f in self._iter_features(model):
@@ -9474,6 +9500,7 @@ class WinComSolidWorksClient:
         spacing_mm: float,
         count: int,
         reverse: bool = False,
+        _geometry_pattern: bool = True,
     ) -> Feature:
         """Pattern features in a single straight line via CreateDefinition.
 
@@ -9506,6 +9533,7 @@ class WinComSolidWorksClient:
         if count < 2:
             raise ValueError(f"count must be at least 2; got {count}")
 
+        direction_reference = self._origin_axis(model, direction_reference)
         try:
             model.ClearSelection2(True)
         except Exception:
@@ -9561,7 +9589,7 @@ class WinComSolidWorksClient:
                     continue
             for prop_name in ("GeometryPattern",):
                 try:
-                    setattr(feat_data, prop_name, True)
+                    setattr(feat_data, prop_name, _geometry_pattern)
                 except Exception:
                     pass
             new_feat = fm.CreateFeature(feat_data)
@@ -9579,13 +9607,18 @@ class WinComSolidWorksClient:
                     type="linear_pattern",
                     dimensions={"D1": float(spacing_mm), "Num": float(count)},
                 )
+            if _geometry_pattern:
+                # That mode copies the seed's own faces, which a seed sharing its
+                # walls with other features does not fully have. Recompute instead.
+                return self.linear_pattern(
+                    feature_names, direction_reference, spacing_mm, count, reverse,
+                    _geometry_pattern=False)
             raise SolidWorksError(
                 "CreateFeature for linear pattern returned None and no new "
                 "feature appeared in the tree. Likely causes: "
                 f"(1) direction reference {direction_reference!r} wasn't "
                 "selected at Mark=1; (2) features-to-pattern selection was "
-                "lost; (3) feat-data property names differ on this SW build "
-                "— check the macro recorder."
+                "lost. " + _PATTERN_REFUSED
             )
 
         feat_name = _feature_name_or(new_feat, "LPattern?")
@@ -9693,6 +9726,7 @@ class WinComSolidWorksClient:
         total_angle_deg: float = 360.0,
         equal_spacing: bool = True,
         reverse: bool = False,
+        _geometry_pattern: bool = True,
     ) -> Feature:
         """Pattern features around an axis using CreateDefinition + CreateFeature.
 
@@ -9782,7 +9816,7 @@ class WinComSolidWorksClient:
             feat_data = win32com.client.Dispatch(feat_data)
             feat_data.Direction2 = False
             feat_data.EqualSpacing = bool(equal_spacing)
-            feat_data.GeometryPattern = True
+            feat_data.GeometryPattern = _geometry_pattern
             feat_data.ReverseDirection = bool(reverse)
             feat_data.Spacing = math.radians(total_angle_deg)
             feat_data.TotalInstances = int(count)
@@ -9802,13 +9836,20 @@ class WinComSolidWorksClient:
                     type="circular_pattern",
                     dimensions={"Num": float(count), "Angle": float(total_angle_deg)},
                 )
+            if _geometry_pattern:
+                # That mode copies the seed's own faces, which a seed sharing its
+                # walls with other features does not fully have. Recompute instead.
+                return self.circular_pattern(
+                    feature_names, axis_name, count, total_angle_deg, equal_spacing, reverse,
+                    _geometry_pattern=False)
             raise SolidWorksError(
                 "CreateFeature for circular pattern returned None and no "
                 "new feature appeared in the tree. Likely causes: "
                 f"(1) axis {axis_name!r} isn't valid or wasn't selected at "
                 "Mark=1; (2) features-to-pattern were dropped from selection "
                 "between pre-select and CreateFeature; (3) the source "
-                "feature(s) intersect the axis and would overlap themselves."
+                "feature(s) intersect the axis and would overlap themselves. "
+                + _PATTERN_REFUSED
             )
 
         feat_name = _feature_name_or(new_feat, "CirPattern?")
@@ -10090,11 +10131,23 @@ class WinComSolidWorksClient:
                 # Ø on COM. Only meaningful for cylindrical faces; None otherwise.
                 radius_mm: float | None = None
                 axis: list[float] | None = None
+                axis_point_mm: list[float] | None = None
+                sweep_deg: float | None = None
+                axial_mm: list[float] | None = None
                 concave: bool | None = None
                 if face_type == "cylindrical" and surf is not None:
                     cyl = self._read_cylinder_params_mm(surf)
                     if cyl is not None:
-                        _origin_mm, radius_mm, axis = cyl
+                        axis_point_mm, radius_mm, axis = cyl
+                    # How far round the axis the face goes, and where it starts and
+                    # ends along it from axis_point_mm. Exact: GetBox is a loose box.
+                    try:
+                        uv = face_ole.InvokeTypes(
+                            _DISPID_IFACE_GET_UV_BOUNDS, 0, 1, (12, 0), ())
+                        sweep_deg = math.degrees(uv[1] - uv[0])
+                        axial_mm = [uv[2] / _M_PER_MM, uv[3] / _M_PER_MM]
+                    except Exception:  # noqa: BLE001 - the box still gives a rough answer
+                        pass
                 elif face_type == "conical" and surf is not None:
                     # Cone AXIS only (no single radius): enumerate_bores unions
                     # coaxial chamfer cones into a bore's span so a chamfered
@@ -10137,6 +10190,9 @@ class WinComSolidWorksClient:
                     "normal": normal,
                     "radius_mm": radius_mm,
                     "axis": axis,
+                    "axis_point_mm": axis_point_mm,
+                    "sweep_deg": sweep_deg,
+                    "axial_mm": axial_mm,
                     "concave": concave,
                     "box_mm": box_mm,
                     "feature": feature,
@@ -10305,7 +10361,9 @@ class WinComSolidWorksClient:
             raise SolidWorksError(
                 "SolidWorks did not bend the sheet. The part must come from sheet_metal_base; "
                 "the bend line must lie on a flat face and cross the tab; the bend must fit "
-                "beside its neighbours and cut-outs. "
+                "beside its neighbours and cut-outs. The bend zone is angle_in_radians * "
+                "(radius + k_factor * thickness) wide, centred on the line: where it runs past "
+                "an inner corner, cut a 0.02 mm slit from the corner to the edge of the zone. "
                 + _sketch_state_note(*self._sketch_state(sketch_mgr), name))
         try:
             self._sheet_face_at(model, point)
@@ -10386,6 +10444,8 @@ class WinComSolidWorksClient:
             "name": new[-1] if new else what,
             "volume_before_mm3": volume,
             "volume_after_mm3": self._volume_mm3(),
+            "faces_before": len(before),
+            "faces_after": len(after),
         }
 
     def _select_faces(self, model, faces: list, mark: int = 1) -> None:
@@ -10432,6 +10492,13 @@ class WinComSolidWorksClient:
             "include tangent fillet faces in the selection or delete_faces them first, "
             "or try a smaller move.",
         )
+        if out["faces_after"] > out["faces_before"]:
+            out["note"] = (
+                f"The part went from {out['faces_before']} to {out['faces_after']} faces. A moved "
+                "face that runs into a neighbouring round can leave a thin sliver: look at the "
+                "new faces (list_faces within_mm). If one is there, undo, remove that round with "
+                "delete_faces, move the faces, then fillet again."
+            )
         return {"type": "move_face", "faces": len(face_indices), **out}
 
     @_in_one_command
@@ -12346,6 +12413,16 @@ class WinComSolidWorksClient:
                     "IEdge.Select4 returned False."
                 )
 
+    def _ran_on_note(self, model, name: str, edges: int) -> str | None:
+        """Say so when a fillet has more faces than the edges it was given."""
+        try:
+            made = next(
+                int(_call(f.GetFaceCount)) for f in self._iter_features(model)
+                if _call(f.Name) == name)
+        except Exception:  # noqa: BLE001 - informational
+            return None
+        return _RAN_ON.format(made=made, edges=edges) if made > edges else None
+
     def _edge_features(
         self, model, edges: list, missing: list, make, skip_refused: bool, refused_text: str,
     ) -> tuple[str, str | None]:
@@ -12539,6 +12616,8 @@ class WinComSolidWorksClient:
             "(SW silently rejects); "
             "(3) two of the selected edges are tangent-discontinuous "
             "and tangent_propagation=True can't bridge them.")
+        if tangent_propagation:
+            note = " ".join(filter(None, (note, self._ran_on_note(model, name, len(edges))))) or None
         return Feature(
             name=name,
             type="fillet",

@@ -4,7 +4,7 @@ Operating rules for automated contributors and maintainers working in this repos
 
 ## Project scope
 
-`MCP_CAD` exposes a constrained MCP interface for controlled SOLIDWORKS automation. The core server is client- and model-provider agnostic.
+`solidworks-harness` exposes a constrained MCP interface for controlled SOLIDWORKS automation. The core server is client- and model-provider agnostic.
 
 ## Safety constraints
 
@@ -16,11 +16,11 @@ Operating rules for automated contributors and maintainers working in this repos
 
 ## Architecture
 
-- `src/mcp_cad/server.py` defines FastMCP tools and binds them to the module-level client.
-- `src/mcp_cad/solidworks.py` defines the `SolidWorksClient` Protocol, the in-memory mock, and the Windows pywin32 COM implementation.
-- `MCP_CAD_USE_MOCK=1` selects the mock for development on systems without SOLIDWORKS.
+- `src/solidworks_harness/server.py` defines FastMCP tools and binds them to the module-level client.
+- `src/solidworks_harness/solidworks.py` defines the `SolidWorksClient` Protocol, the in-memory mock, and the Windows pywin32 COM implementation.
+- `SOLIDWORKS_HARNESS_USE_MOCK=1` selects the mock for development on systems without SOLIDWORKS.
 
-New geometry behavior should be added end to end: Protocol, mock implementation, COM implementation, then MCP tool. Keep pywin32-specific code out of `server.py`. Advisory and composite operations may live only in `server.py` when they do not require a new Protocol method.
+New geometry behavior should be added end to end: Protocol, mock implementation, COM implementation, then MCP tool, classified in `tool_policy.py` and covered by a test. Keep pywin32-specific code out of `server.py`. Advisory and composite operations may live only in `server.py` when they do not require a new Protocol method.
 
 The live tool catalog and tool docstrings are authoritative. Tool descriptions consume MCP context on every `tools/list`, so keep them concise and keep orchestration guidance in repository documentation.
 

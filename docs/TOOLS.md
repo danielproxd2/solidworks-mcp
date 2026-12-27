@@ -1,12 +1,12 @@
-# MCP_CAD Tools Reference
+# solidworks-harness Tools Reference
 
-Per-tool documentation for the MCP tools exposed by `MCP_CAD` (call `list_capabilities()` for the authoritative live count and list — prose counts drift). Use this as the canonical reference when:
+Per-tool documentation for the MCP tools exposed by `solidworks-harness` (call `list_capabilities()` for the authoritative live count and list — prose counts drift). Use this as the canonical reference when:
 
 - An LLM session needs to pick the right tool for a user intent.
 - A user is debugging why an operation did not behave as expected.
 - A developer is adding a new tool and wants to match the existing patterns.
 
-The authoritative source for tool behavior is `src/mcp_cad/server.py` (the `@mcp.tool()` decorators) and `src/mcp_cad/solidworks.py` (the Protocol + implementations). This document mirrors what's there and adds workflow context that doesn't fit in a docstring.
+The authoritative source for tool behavior is `src/solidworks_harness/server.py` (the `@mcp.tool()` decorators) and `src/solidworks_harness/solidworks.py` (the Protocol + implementations). This document mirrors what's there and adds workflow context that doesn't fit in a docstring.
 
 **For programmatic access:** call `list_capabilities()` from any MCP session — it returns the live structured catalog.
 
@@ -29,7 +29,8 @@ The tools are grouped by function:
 - `record_drawing_spec` stores a structured interpretation as local data: source, archetype, grounded/derived/assumed/missing dimensions, features, `internal_features` (typed bores/grooves/threads), assumptions, confidence.
 - `compile_feature_plan_from_drawing_spec` converts supported archetypes (`axisymmetric_revolved`, `extruded_closed_profile`, `plate_hole_pattern`; else `custom` with explicit feature `tool` entries) into auditable MCP tool steps without mutating SolidWorks; `run_feature_plan` executes the compiled plan in one approved pass.
 - `verify_build_report` combines bbox, optional mass/volume, optional feature count, optional renders (`capture_view_names=[...]` returns them INLINE — the report JSON plus one image block per view, in one result), and — when a spec carries `internal_features` — an `internal_features_check` reconciling each recorded bore/groove against the built feature tree (matched / mismatched / missing). It also returns `occluded_features`: every cut whose interior an iso render can't see, labeled `confirmed-by-geometry` (a through bore corroborated by a cylindrical face) or `UNVERIFIED-by-render` (a blind/occluded bottom — needs a section render). Advisory: never flips `ok`. Build fidelity, not interpretation. `get_feature_inventory` (§10) is the one-shot whole-tree version.
-- `verify_build_report(compact=True)` (the default) omits null/empty fields and, on a clean part (no cuts, no recorded internals, every check passing), the constant `caveats` / `bores` / `occluded_features` / `recommended_section_views` blocks and a passing `bbox_check`'s caveats — an absent key means empty / not applicable. `compact=False` returns the full report; the report registry always keeps the full one.
+- `verify_build_report(compact=True)` (the default) omits null/empty fields and, on a clean part (no cuts, no recorded internals, every check passing), the constant `caveats` / `occluded_features` / `recommended_section_views` blocks and a passing `bbox_check`'s caveats — an absent key means empty / not applicable. `bores` lists identical holes once, with `count` and `centers_mm`, and leaves out internal fillets and rounded corners; `get_feature_inventory` does the same. `compact=False` returns the full report; the report registry always keeps the full one.
+- `verify_build_report` returns `verdict`: `PASS` / `FAIL` (`ok` true / false), or `NOT_CHECKED` with `ok: null` when no expected value was given. `NOT_CHECKED` is a readback, not a pass. `expected_volume_mm3` is a rough check that never decides the verdict: given without a size it is reported as `volume_check`, and on its own the verdict stays `NOT_CHECKED`. `verify_assembly_report` uses the same verdicts; only an empty assembly with no expectation is `NOT_CHECKED`.
 
 ---
 
@@ -44,6 +45,12 @@ Tools that replace throwaway scripts while a part is being built:
 - **`new_part(material=…)`** — applies the material right after creation via the alias-aware path; on failure the part still exists and the result carries `material_error`.
 
 ## Conventions
+
+### What the server enforces
+
+- **Unknown arguments are errors.** A misspelled argument is rejected with the closest accepted name, and nothing runs. Input schemas carry `additionalProperties: false`. The same holds for the keys of `mates[...]` in `place_and_mate` and `section` in `capture_views`.
+- **Annotations.** Every tool carries MCP `readOnlyHint` / `destructiveHint` / `idempotentHint`, so a client can allow reads and ask before edits. Destructive means it can lose existing work or overwrite a file: `delete_faces`, `delete_configuration`, `undo`, `close_active_document`, `save_active_document`, `save_as`, `run_batch_job`, `run_macro_job`. The full list is in `tool_policy.py`.
+- **Run limits.** After 120 model changes or 60 minutes of them without a verification, the next change is refused until a `verify_*` report runs. After 6 failed changes in a row it is refused until the live model is read. Saving, closing, `undo` and rollback are never refused. A batch or plan runner counts as one change. Settings: [DEPLOYMENT.md](DEPLOYMENT.md#configuration-reference).
 
 ### Units
 
@@ -104,9 +111,9 @@ Could not save 'Part1' to 'C:\bogus\path.SLDPRT'. Check: the extension matches t
 
 An in-band batch runtime failure (`execute_batch`'s rolled-back `{ok: false, error: …}`) carries the error as `{"type": <exception type>, "message": <English text>}` — the same shape on every backend (mock, COM, add-in). A pre-flight or `ops_sha256` refusal (nothing applied) carries `error` as a plain English string.
 
-### Mutation receipt (default ON) — `MCP_CAD_RECEIPT`
+### Mutation receipt (default ON) — `SOLIDWORKS_HARNESS_RECEIPT`
 
-By default the core part-geometry mutators — `extrude_sketch`/`extrude_cut`, `revolve_sketch`/`revolve_cut`, `sweep_sketch`/`sweep_cut`, `fillet`, `chamfer`, `shell_part`, `hole_wizard`, `linear_pattern`, `circular_pattern`, `mirror_feature` — append a `"receipt": {"feature_count": <n>}` block to their result dict. Set `MCP_CAD_RECEIPT=0` to disable. The count is read from live state (`get_active_part_info`) **after** the mutation, server-side, providing an independent per-step readback.
+By default the core part-geometry mutators — `extrude_sketch`/`extrude_cut`, `revolve_sketch`/`revolve_cut`, `sweep_sketch`/`sweep_cut`, `fillet`, `chamfer`, `shell_part`, `hole_wizard`, `linear_pattern`, `circular_pattern`, `mirror_feature` — append a `"receipt": {"feature_count": <n>}` block to their result dict. Set `SOLIDWORKS_HARNESS_RECEIPT=0` to disable. The count is read from live state (`get_active_part_info`) **after** the mutation, server-side, providing an independent per-step readback.
 
 - **The receipt IS the per-step readback.** A mid-build `get_active_part_info` call after each mutator is now redundant — check `receipt.feature_count` moved as expected and continue. Reserve separate reads for anomalies (missing receipt, unexpected count) and keep the mandatory END-of-build `verify_build_report`/render, which independently re-reads everything.
 - **`feature_count` only.** The mock bbox is a constant and a value edit (`modify_dimension`) leaves the envelope unchanged, so size carries no signal — `modify_dimension` is deliberately NOT stamped.
@@ -162,7 +169,7 @@ For genuine multi-op work, prefer `execute_batch` / `build_part_dsl` (one round-
 
 **Soft vs. hard failures:** "Active document" failing (no part open) is a soft warning — overall `ok` stays `True`. The other checks are required; any of them red flips overall `ok` to `False`.
 
-**Perf counters:** the result also carries in-memory per-tool round-trip/wall-clock counters (no geometry — tool names and timings only), for measuring batching gains. To keep tokens flat the table is trimmed to the top 5 tools by wall-clock plus a rollup of the rest; set `MCP_CAD_VERBOSE_METRICS=1` to emit the whole table.
+**Perf counters:** the result also carries in-memory per-tool round-trip/wall-clock counters (no geometry — tool names and timings only), for measuring batching gains. To keep tokens flat the table is trimmed to the top 5 tools by wall-clock plus a rollup of the rest; set `SOLIDWORKS_HARNESS_VERBOSE_METRICS=1` to emit the whole table.
 
 ### `list_recent_plans() -> dict`
 
@@ -506,7 +513,7 @@ record_batch_job (dry-run preview) -> review the diff -> run_batch_job (apply + 
 | `check_interference` | 4 | assembly | interference detection (read-only) |
 | `get_bom` | 5 | assembly | top-level BOM rollup → `<stem>_bom.csv` sidecar |
 
-> COM legs for all verbs are **host-unverified** unless explicitly noted; mock tests do not prove live SOLIDWORKS behavior. Manifests (`mcp_cad_batch_manifest_*.json`) and BOM CSVs are written inside the target folder and are gitignored.
+> COM legs for all verbs are **host-unverified** unless explicitly noted; mock tests do not prove live SOLIDWORKS behavior. Manifests (`solidworks_harness_batch_manifest_*.json`) and BOM CSVs are written inside the target folder and are gitignored.
 
 #### `record_batch_job(intent, fileset, operation, save_after=True, continue_on_error=True, out_dir="", confidence=None, preview_cap=200) -> dict`
 
@@ -572,9 +579,9 @@ record_macro_job (advisory, returns source) -> review the .swb -> run_macro_job 
 > Materialize the source to a temp `.swb` on-host, run via `RunMacro2`, rebuild, delete the temp.
 
 - **Default posture:** disabled. Start the server with
-  `MCP_CAD_ENABLE_UNSAFE_MACROS=1` to permit arbitrary VBA execution.
+  `SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1` to permit arbitrary VBA execution.
 - **Four-tier gates:** (0) selected network-related string patterns (HTTP / stream / download / UNC) cause a hard, non-overridable block and are surfaced as `exfil_signals`; (1) `partial_or_handback` blocks unless `override_low_confidence=True`; (2) the standing `risky` warning blocks unless `override_warnings=True`; (3) unresolved `<required>` raises. The scanner is heuristic: it does not detect every network path, dynamic call, obfuscation technique, destructive action, or data exposure. Passing it does **not** make VBA safe.
-- **Execution behavior:** the runner creates a temporary `.swb`, appends the source to the configured audit log (`MCP_CAD_MACRO_AUDIT_LOG`) when possible, discovers the entry point via `GetMacroMethods`, invokes `RunMacro2(...UnloadAfterRun)`, attempts a rebuild, and deletes the temporary file. These controls provide review and traceability; they do not restrict what the macro can do or undo its effects. **COM leg host-unverified** — probe the `RunMacro2` DISPID on a Windows + SOLIDWORKS host first.
+- **Execution behavior:** the runner creates a temporary `.swb`, appends the source to the configured audit log (`SOLIDWORKS_HARNESS_MACRO_AUDIT_LOG`) when possible, discovers the entry point via `GetMacroMethods`, invokes `RunMacro2(...UnloadAfterRun)`, attempts a rebuild, and deletes the temporary file. These controls provide review and traceability; they do not restrict what the macro can do or undo its effects. **COM leg host-unverified** — probe the `RunMacro2` DISPID on a Windows + SOLIDWORKS host first.
 - **Returns:** `{ok, macro_job_id, ran, run_error, rebuilt, audit_log, audit_recorded, warnings}`. A caught runner error also adds `message` and returns `ran=False`.
 
 **Example — recording a macro that has already been reviewed:**
@@ -1252,9 +1259,9 @@ configuration before capturing sensitive documents.
 
 **Gotcha:** requires a part or assembly open in SOLIDWORKS. Temp PNGs are read lazily at result-serialization time and are not deleted by the tool; rely on OS temp reaping.
 
-**Image sizing (server-side):** each PNG's long edge is capped at 1100 px before it is returned. Override with `MCP_CAD_VIEW_MAX_PX` (≤ 0 disables). Best-effort: if the downscale fails the original image is returned.
+**Image sizing (server-side):** each PNG's long edge is capped at 1100 px before it is returned. Override with `SOLIDWORKS_HARNESS_VIEW_MAX_PX` (≤ 0 disables). Best-effort: if the downscale fails the original image is returned.
 
-**Time economy (COM path):** each view sleeps a render-settle before SaveAs (default 1.0 s — below that, views come out aliased/duplicated on SW 2026). `MCP_CAD_VIEW_SETTLE_SEC` overrides; lower it ONLY if every requested view still renders distinct. (The in-process add-in path has its own compiled 450 ms settle.)
+**Time economy (COM path):** each view sleeps a render-settle before SaveAs (default 1.0 s — below that, views come out aliased/duplicated on SW 2026). `SOLIDWORKS_HARNESS_VIEW_SETTLE_SEC` overrides; lower it ONLY if every requested view still renders distinct. (The in-process add-in path has its own compiled 450 ms settle.)
 
 **Example:**
 ```python
@@ -1541,7 +1548,7 @@ new_part()                      # fresh blank
 
 ### `build_part_index(folder, rebuild=False, max_parts=500) -> dict`
 
-> Walk a folder, open each part serially (read-only snapshot: name, bbox, mass, bore inventory), close it, and persist to `mcp_cad_index.sqlite` INSIDE that folder.
+> Walk a folder, open each part serially (read-only snapshot: name, bbox, mass, bore inventory), close it, and persist to `solidworks_harness_index.sqlite` INSIDE that folder.
 
 **Args:** `folder` (recursive; `~$` temp files skipped), `rebuild` (re-read unchanged files too), `max_parts` (per-run cap; result carries `truncated_at_max_parts`).
 
@@ -1551,7 +1558,7 @@ new_part()                      # fresh blank
 - It OPENS AND CLOSES documents in SolidWorks — run with SW idle. It only closes what it opened itself: a part already open in SW (its own window, or loaded by an open assembly) is never opened or closed — it lands in `failed` ("<file> is open in SolidWorks — save/close it first") and is retried on the next run. Per-file failures are collected in `failed`, not fatal.
 - Incremental by (mtime + size): a touched-but-identical file re-reads; an edited-in-place same-second file could be missed — use `rebuild=True` when in doubt.
 - Bore detail is best-effort: it needs `list_faces` to emit `box_mm` (in-process add-in). Over bare COM the index still carries filename/bbox/mass/feature counts.
-- The index is derived from the indexed CAD files and is stored in the parts folder. `*mcp_cad_index.sqlite` is gitignored. Any further copying, backup, or synchronization depends on the user's filesystem configuration.
+- The index is derived from the indexed CAD files and is stored in the parts folder. `*solidworks_harness_index.sqlite` is gitignored. Any further copying, backup, or synchronization depends on the user's filesystem configuration.
 
 ### `query_part_library(folder, text=None, bore_diameter_mm=None, diameter_tol_mm=0.5, min_mass_g=None, max_mass_g=None, fits_envelope_mm=None, limit=10) -> dict`
 

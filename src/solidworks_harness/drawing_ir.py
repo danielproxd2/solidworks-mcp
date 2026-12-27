@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 
-from mcp_cad.verification import (
+from solidworks_harness.verification import (
     _as_axis_vector,
     _axes_parallel,
     _built_dia_depth,

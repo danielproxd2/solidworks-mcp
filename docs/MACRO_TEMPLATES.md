@@ -170,7 +170,7 @@ CleanFail:
 End Function
 ```
 
-**Call sequence** (set `MCP_CAD_MACRO_AUDIT_LOG` on the host first for a durable record):
+**Call sequence** (set `SOLIDWORKS_HARNESS_MACRO_AUDIT_LOG` on the host first for a durable record):
 ```
 record_macro_job(
   intent="…",

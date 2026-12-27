@@ -11,7 +11,7 @@
 > `run_macro_job`. It is optional and inherently dangerous: source inspection,
 > heuristic token scanning, an audit log, and temporary-file cleanup reduce some
 > operational risks but do **not** make untrusted or generated VBA safe.
-> Execution is disabled by default. Set `MCP_CAD_ENABLE_UNSAFE_MACROS=1` before
+> Execution is disabled by default. Set `SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1` before
 > starting the server only when you intentionally accept arbitrary-code risk.
 
 ## 1. Scope

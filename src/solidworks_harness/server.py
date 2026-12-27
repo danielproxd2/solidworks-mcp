@@ -2,9 +2,9 @@
 
 Exposes the `SolidWorksClient` Protocol surface as MCP tools. The active client is
 either `WinComSolidWorksClient` (default — drives a running SolidWorks via COM) or
-`MockSolidWorksClient` (set `MCP_CAD_USE_MOCK=1` for non-Windows dev).
+`MockSolidWorksClient` (set `SOLIDWORKS_HARNESS_USE_MOCK=1` for non-Windows dev).
 
-The live tool catalog (40+ tools, grouped by capability) is generated at module
+The live tool catalog (grouped by capability) is generated at module
 load from the FastMCP registry — see `_generate_catalog()` and the
 `list_capabilities` MCP tool. Module `__doc__` and the MCP `instructions`
 preamble are populated at import time so they never go stale.
@@ -14,56 +14,60 @@ import contextlib
 import functools
 import inspect
 import math
-import os
+import sys
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.fastmcp import Image
 
-from mcp_cad.assembly_ir import (
+from solidworks_harness.assembly_ir import (
     AssemblyPlan,
     MATE_STEP_TOOLS,
     substitute_placeholders,
 )
-from mcp_cad.batch_inputs import (
+from solidworks_harness.batch_inputs import (
     read_ops_file,
     resolve_batch_expressions,
     validate_variables,
 )
-from mcp_cad.batch_ir import (
+from solidworks_harness.batch_ir import (
     SOURCE_MUTATING_VERBS,
     BatchJobPlan,
 )
-from mcp_cad.macro_ir import MacroJobPlan
-from mcp_cad.drawing_ir import (
+from solidworks_harness.macro_ir import MacroJobPlan
+from solidworks_harness.drawing_ir import (
     DrawingSpec,
     compile_feature_plan,
     expected_size_from_spec,
     reconcile_internal_features,
 )
-from mcp_cad.verification import (
+from solidworks_harness.verification import (
     _CUT_BUILT_TYPES,
     _looks_like_section_view,
     characterize_built_feature,
     compare_scalar,
     cylindrical_face_diameters,
     enumerate_bores,
+    group_bores,
     has_unresolved_placeholder,
     section_view_for_axis,
+    without_fillet_faces,
 )
-from mcp_cad.dsl import DslError, compile_dsl
-from mcp_cad.expr import eval_dim_expression
-from mcp_cad.result_format import install_compact_json
-from mcp_cad.part_index import (
-    INDEX_FILENAME,
+from solidworks_harness.dsl import DslError, compile_dsl
+from solidworks_harness.expr import eval_dim_expression
+from solidworks_harness.guarded_mcp import GuardedMCP
+from solidworks_harness.result_format import install_compact_json
+from solidworks_harness.part_index import (
     DocumentOpenInSolidWorks,
     PartIndex,
     ensure_not_open,
     index_folder,
+    index_path,
     iter_doc_files,
 )
-from mcp_cad.profile_math import closed_profile_properties
-from mcp_cad import catalog
-from mcp_cad.solidworks import (
+from solidworks_harness.profile_math import closed_profile_properties
+from solidworks_harness import catalog
+from solidworks_harness.settings import prefer_existing, setting
+from solidworks_harness.solidworks import (
     MockSolidWorksClient,
     SolidWorksClient,
     SolidWorksConnectionError,
@@ -90,14 +94,14 @@ from mcp_cad.solidworks import (
 
 
 _CATALOG_HEADER = (
-    "MCP_CAD: a local MCP server for controlled SOLIDWORKS automation. Tools "
+    "solidworks-harness: a local agent harness for SOLIDWORKS, served over MCP. Tools "
     "expose explicit, deterministic operations for parts, assemblies, and "
     "drawings. Model-changing operations should be reviewed and approved before "
     "they are applied."
 )
 
 
-mcp = FastMCP("MCP_CAD")
+mcp = GuardedMCP("solidworks-harness")
 
 
 def _cleandoc_on_register(register):
@@ -126,16 +130,16 @@ mcp.tool = _cleandoc_on_register(mcp.tool)
 # pretty-prints with indent=2 — ~30% whitespace that stays in context for the
 # rest of the session). One swap of FastMCP's result->text converter; tools/list,
 # structuredContent and image results are untouched. Rationale + the mcp version
-# it was verified on: mcp_cad/result_format.py.
+# it was verified on: solidworks_harness/result_format.py.
 install_compact_json()
-if os.environ.get("MCP_CAD_USE_MOCK") == "1":
+if setting("USE_MOCK") == "1":
     _real_client = MockSolidWorksClient()
-elif os.environ.get("MCP_CAD_USE_ADDIN") == "1":
+elif setting("USE_ADDIN") == "1":
     # In-process C# add-in backend: routes ported Protocol methods over a local
     # named pipe to the add-in (in-process, early-bound), falling back to the
     # out-of-process COM driver for everything not yet ported. Imported lazily so
     # the dependency (and its pywin32 pipe use) only loads when selected.
-    from mcp_cad.addin_client import PipeAddinSolidWorksClient
+    from solidworks_harness.addin_client import PipeAddinSolidWorksClient
 
     _real_client = PipeAddinSolidWorksClient()
 else:
@@ -179,6 +183,20 @@ def _require_plane(plane: str) -> None:
         raise ValueError(f"plane must be a non-empty string; got {plane!r}")
 
 
+def _reject_unknown_keys(label: str, value: dict, allowed: tuple[str, ...]) -> None:
+    """Guard: a misspelled key in a dict argument must fail, not fall back to a
+    default the caller never asked for."""
+    unknown = sorted(set(value) - set(allowed))
+    if unknown:
+        raise ValueError(f"{label}: unknown key(s) {unknown}; allowed {list(allowed)}")
+
+
+_MATE_SPEC_KEYS = (
+    "type", "entity1_id", "entity2_id", "component2_name", "align",
+    "distance_mm", "angle_deg",
+)
+
+
 _FLOAT_NDIGITS = 6
 
 
@@ -204,11 +222,11 @@ def _compact_floats(obj, ndigits: int = _FLOAT_NDIGITS):
 
 def _mutation_receipt(result: dict) -> dict:
     """Stamp a tool result with a post-mutation receipt (default ON;
-    MCP_CAD_RECEIPT=0 disables).
+    SOLIDWORKS_HARNESS_RECEIPT=0 disables).
 
     The receipt is ``feature_count`` read from LIVE state AFTER the mutation —
     an independent read a fabricated "success" string cannot keep consistent
-    across a sequence (see CLAUDE.md "Phantom tool output"). It replaces the
+    across a sequence. It replaces the
     separate get_active_part_info round-trip per mutator: one in-process COM
     read (~ms) and ~40 chars instead of a full feature-list payload + an extra
     tool call. feature_count ONLY: the mock bbox is a constant and a value edit
@@ -222,7 +240,7 @@ def _mutation_receipt(result: dict) -> dict:
     if not isinstance(result, dict):
         return result
     result = _compact_floats(result)
-    if os.environ.get("MCP_CAD_RECEIPT", "1") == "0":
+    if setting("RECEIPT", "1") == "0":
         return result
     try:
         part = client.get_active_part_info()
@@ -233,7 +251,7 @@ def _mutation_receipt(result: dict) -> dict:
 
 def _with_receipt(fn):
     """Wrap a part-geometry mutator so its dict result carries the post-state
-    receipt (default ON; MCP_CAD_RECEIPT=0 disables). Placed UNDER @mcp.tool()
+    receipt (default ON; SOLIDWORKS_HARNESS_RECEIPT=0 disables). Placed UNDER @mcp.tool()
     so functools.wraps preserves the signature FastMCP introspects for the
     input schema."""
     @functools.wraps(fn)
@@ -323,7 +341,10 @@ def _cheap_build_summary() -> dict | None:
     sketch_open instead of an untrustworthy volume."""
     out: dict = {}
     try:
-        out["feature_count"] = len(client.get_active_part_info().features)
+        part = client.get_active_part_info()
+        out["feature_count"] = len(part.features)
+        if len(part.bodies) > 1:
+            out["solid_bodies"] = len(part.bodies)
     except Exception:  # noqa: BLE001
         pass
     try:
@@ -551,6 +572,7 @@ def place_and_mate(
     # created (partial mutation with no report of what applied).
     checked: list[tuple[str, str, str, str, str, float | None]] = []
     for i, spec in enumerate(mates or []):
+        _reject_unknown_keys(f"mates[{i}]", spec, _MATE_SPEC_KEYS)
         mate_type = (spec.get("type") or "").lower()
         if mate_type not in ("coincident", "concentric", "distance", "angle"):
             raise ValueError(
@@ -1369,7 +1391,11 @@ def open_document(path: str) -> dict:
     (To refresh after an external edit:
      close_active_document(force=True) → open_document(...).)
     """
-    return client.open_document(path)
+    out = client.open_document(path)
+    if out.get("warnings", 0) & 128:  # swFileLoadWarning_AlreadyOpen
+        out = {**out, "note": "It was already open: this is the copy in SolidWorks, with any "
+                              "unsaved changes, not the file on disk."}
+    return out
 
 
 @mcp.tool()
@@ -2001,10 +2027,9 @@ def linear_pattern(
         feature_names: Names of features to pattern, exact from
             get_active_part_info — e.g. ["Cut-Extrude1"] for a single hole,
             ["Cut-Extrude1", "Boss-Extrude2"] for a hole + boss pair.
-        direction_reference: Entity defining the pattern direction. Easiest
-            source: an "Axis1" name returned by create_reference_axis. Also
-            accepted: a linear edge name (e.g. "Edge<1>@Part1") or a
-            sketch-line name. Names are locale-sensitive.
+        direction_reference: "x" / "y" / "z", an "Axis1"-style name returned by
+            create_reference_axis, or a plane (the pattern runs along its
+            normal). Edges and sketch lines are not supported.
         spacing_mm: Distance between consecutive instances in mm. Must be
             positive.
         count: Total number of instances INCLUDING the original (must be
@@ -2049,10 +2074,8 @@ def mirror_feature(
             - User-created reference plane: "Plane1" / "Plane2" etc.
               (returned by create_reference_plane).
             - Planar face name: e.g. "Face<3>@Part1" for a flat face.
-        geometry_pattern: True (default) makes a fast exact-geometry copy.
-            False makes SW recompute each mirrored feature's dimensions from
-            scratch — useful when the source feature's sketch dimensions
-            should re-evaluate on the mirrored side.
+        geometry_pattern: Accepted but has no effect yet: SolidWorks' own
+            default is used either way.
 
     Returns the new mirror Feature with name (e.g. "Mirror1") and type
     ("mirror_feature").
@@ -2080,14 +2103,13 @@ def circular_pattern(
     """Circular pattern — repeat features around an axis.
 
     Typical uses: bolt circles on flanges, fan blades, gear-tooth blanks,
-    dial markings. Always preceded by a create_reference_axis call to define
-    the rotation axis.
+    dial markings.
 
     Args:
         feature_names: Names of features to pattern, exact from
             get_active_part_info — e.g. ["Cut-Extrude1"] for one hole.
-        axis_name: Axis to rotate around — the "Axis1"-style name returned by
-            create_reference_axis.
+        axis_name: "x" / "y" / "z" for an axis through the origin, or the
+            "Axis1"-style name returned by create_reference_axis.
         count: Total number of instances INCLUDING the original (>= 2).
             For 6 holes around a bolt circle, pass count=6.
         total_angle_deg: Total angular span in degrees. Default 360 (full
@@ -2268,13 +2290,11 @@ def extrude_cut(
             which side of the reference face the offset goes. Ignored for
             all other end conditions.
 
-        reverse_direction: Flip the cut direction relative to the sketch's
-            natural default. The default (False) cuts INTO the body for both
-            plane-anchored and face-anchored sketches. Pass True when the
-            sketch's orientation breaks that heuristic — sketch on a back
-            face, ref plane inside the body, etc. If the result is
-            "FeatureCut4 returned None" with cut direction listed as a
-            likely cause, retry with True.
+        reverse_direction: Flip the default direction. Default for a sketch on a
+            face: into the body. On a plane: the way extrude_sketch goes (front
+            and its offsets +Z, top +Y, right +X); only if that side has no
+            material does it cut the other way, and says so in a note. So on a
+            plane INSIDE the part, choose the side yourself.
 
         start_condition: Where the cut BEGINS — "sketch_plane" (default) or
             "offset". "offset" starts the cut start_offset_mm off the sketch
@@ -2373,7 +2393,13 @@ def list_edges(body_name: str | None = None, selector: dict | None = None) -> li
     edges = client.list_edges(body_name)
     if selector is not None:
         edges = resolve_edge_selector(edges, selector)
-    return _compact_floats(edges)
+    edges = _compact_floats(edges)
+    # Token economy, as in list_faces: these exist on circles and arcs only.
+    for e in edges:
+        for k in ("center_mm", "radius_mm", "axis"):
+            if e.get("type") != "circle" and e.get(k) is None:
+                e.pop(k, None)
+    return edges
 
 
 @mcp.tool()
@@ -2397,6 +2423,8 @@ def list_faces(body_name: str | None = None, selector: dict | None = None) -> li
             True = bore wall, False = outer boss/step face, None =
             unknown. OMITTED on non-cylindrical faces.
         - feature: bore walls only; the feature that cut it (when known).
+        - axis_point_mm: a point on the axis, only where the wall goes part of the
+            way round (slot ends, rounded corners).
         - box_mm: axis-aligned bounding box [xmin,ymin,zmin,xmax,ymax,
             zmax] in mm (None if SW didn't expose it). Lets
             verify_build_report derive through-vs-blind from geometry
@@ -2442,6 +2470,12 @@ def list_faces(body_name: str | None = None, selector: dict | None = None) -> li
                     f.pop(k, None)
         if f.get("feature") is None:
             f.pop("feature", None)
+        # Exact values for the bore inventory, which reports them for holes. Here only a
+        # part-round wall needs its axis: its centroid is off to the side.
+        sweep = f.pop("sweep_deg", None)
+        f.pop("axial_mm", None)
+        if sweep is None or sweep > 350:
+            f.pop("axis_point_mm", None)
     return faces
 
 
@@ -2451,7 +2485,7 @@ def describe_feature(feature_name: str) -> dict:
 
     Returns {name, type, found, through, depth_mm, internal, source}. Used by
     verify_build_report to tell a through-hole from a blind one and read its
-    depth. The rich path is the in-process add-in (MCP_CAD_USE_ADDIN, reads the
+    depth. The rich path is the in-process add-in (SOLIDWORKS_HARNESS_USE_ADDIN, reads the
     real feature definition); the COM driver degrades to feature-tree dims
     (through/depth may be None — hole-wizard dims aren't exposed over COM).
 
@@ -2474,9 +2508,10 @@ def get_feature_inventory() -> dict:
     capture_views(section=...) / list_faces.
 
     Also returns `bores`: a GEOMETRY-FIRST inventory of every cylindrical bore in
-    the solid (Ø, axis, center, through/blind, and `split`=True when a slot crosses
-    the bore — a clevis/fork, not a solid-hub hole), read from face geometry, not
-    the feature tree. This catches what per-feature detail can't: a split pin hole,
+    the solid (Ø, `count` of identical holes with `centers_mm`, axis, through/blind,
+    and `split`=True when a slot crosses the bore — a clevis/fork, not a solid-hub
+    hole), read from face geometry, not the feature tree; fillets are left out.
+    This catches what per-feature detail can't: a split pin hole,
     a bore shared across features, two bores in one cut.
 
     USE BEFORE modifying any multi-feature part: enumerate every cut, change one,
@@ -2485,7 +2520,7 @@ def get_feature_inventory() -> dict:
     """
     part = client.get_active_part_info()
     try:
-        faces = client.list_faces()
+        faces = without_fillet_faces(client.list_faces(), part.features)
     except Exception:
         faces = None  # geometry read is advisory; diameter just stays unconfirmed
     try:
@@ -2540,15 +2575,7 @@ def get_feature_inventory() -> dict:
         )
     split_bores = [b for b in bores if b.get("split")]
     if split_bores:
-        locs = ", ".join(
-            f"Ø{b['diameter_mm']:.1f}@{b['center_mm']}" for b in split_bores
-        )
-        caveats.append(
-            f"{len(split_bores)} bore(s) are SPLIT/interrupted (a slot crosses the "
-            f"bore — i.e. a clevis/fork, not a solid-hub hole): {locs}. Confirm this "
-            "is intended; a pin hole through a fork reads 'through' but is the wrong "
-            "topology for a solid-hub hole."
-        )
+        caveats.append(_interrupted_bores_note(split_bores))
     if not bores and faces:
         # Only a DEGRADED read earns the caveat: cylindrical bore-candidate
         # faces exist but carry no box_mm. A part with simply no cylindrical
@@ -2572,7 +2599,7 @@ def get_feature_inventory() -> dict:
         "feature_count": len(part.features),
         "cut_count": cut_count,
         "features": features_out,
-        "bores": bores,
+        "bores": group_bores(bores),
         "bodies": list(part.bodies),
         "caveats": caveats,
     })
@@ -3135,6 +3162,19 @@ def _capture_report_views(view_names: list[str]) -> list[str]:
     return paths
 
 
+def _volume_evidence(measured_mm3: float | None, expected_mm3: float | None) -> dict | None:
+    """Order-of-magnitude volume comparison. Evidence only: never a verdict."""
+    if measured_mm3 is None or expected_mm3 is None or expected_mm3 <= 0:
+        return None
+    ratio = measured_mm3 / expected_mm3
+    return {
+        "measured_mm3": measured_mm3,
+        "expected_mm3": expected_mm3,
+        "ratio": round(ratio, 4),
+        "within_order_of_magnitude": 0.1 <= ratio <= 10.0,
+    }
+
+
 def _compute_bbox_verdict(
     measured_size_mm: list[float],
     expected_size_mm: list[float],
@@ -3199,15 +3239,9 @@ def _compute_bbox_verdict(
         "per_axis": per_axis,
     }
 
-    if (measured_volume_mm3 is not None and expected_volume_mm3 is not None
-            and expected_volume_mm3 > 0):
-        ratio = measured_volume_mm3 / expected_volume_mm3
-        result["volume"] = {
-            "measured_mm3": measured_volume_mm3,
-            "expected_mm3": expected_volume_mm3,
-            "ratio": round(ratio, 4),
-            "within_order_of_magnitude": 0.1 <= ratio <= 10.0,
-        }
+    volume = _volume_evidence(measured_volume_mm3, expected_volume_mm3)
+    if volume is not None:
+        result["volume"] = volume
 
     caveats = [
         ("Bounding box does NOT catch: a feature at the wrong location with "
@@ -3337,6 +3371,8 @@ def capture_views(
         capture_views(views=["iso", "front"])   # eyeball it
         get_bounding_box()                       # confirm extents
     """
+    if section is not None:
+        _reject_unknown_keys("section", section, ("plane", "offset_mm"))
     paths = client.capture_views(views=views, with_dims=with_dims, section=section)
     # Keep image payloads compact before returning them to the MCP client —
     # both backends (COM SaveAs and the in-process add-in) save the full SW
@@ -3555,7 +3591,9 @@ def sheet_metal_bend(
     """Fold a sheet-metal part along the line(s) in the active sketch.
 
     First create_sketch_on_face on a flat face of the sheet and draw the bend
-    CENTRE line of the flat pattern across the tab to fold. Tabs round one base
+    CENTRE line of the flat pattern across the tab to fold. (Some drawings mark
+    the EDGE of the bend zone instead: its centre is angle_in_radians *
+    (radius + k_factor * thickness) / 2 further on.) Tabs round one base
     with the same angle, radius and direction: draw all their lines, ONE call.
 
     Args:
@@ -3618,8 +3656,9 @@ def move_faces(
         min_area_mm2/max_area_mm2, body}, sort: {axis: x|y|z|area,
         dir}, pick: all|first|last|int|[int]}.
 
-    Returns {name, faces, volume_before_mm3, volume_after_mm3}. The geometry is
-    re-read: an edit that changed nothing is removed again and raises.
+    Returns {name, faces, volume_before_mm3, volume_after_mm3, faces_before,
+    faces_after, note?}. The geometry is re-read: an edit that changed nothing is
+    removed again and raises. READ `note`: new faces can be slivers.
     """
     faces, report = _face_addresses(face_indices, selector)
     out = client.move_faces(
@@ -3842,7 +3881,7 @@ _SEGMENT_EXPR_KEYS = {
 }
 
 
-# The evaluator lives in mcp_cad/expr.py (shared with profile_properties and
+# The evaluator lives in solidworks_harness/expr.py (shared with profile_properties and
 # execute_batch `variables`); the private alias keeps the existing call sites.
 _eval_dim_expression = eval_dim_expression
 
@@ -5917,12 +5956,12 @@ def _format_module_doc(catalog: dict) -> str:
     """Format the module `__doc__` — fuller than `instructions`, for `help()`.
 
     Includes the full tool inventory (alphabetical) so a developer running
-    `help(mcp_cad.server)` sees what is actually registered, not the stale
+    `help(solidworks_harness.server)` sees what is actually registered, not the stale
     hand-written stub that used to live at the top of this file.
     """
     lines = [
-        "MCP_CAD server — live tool catalog",
-        "==================================",
+        "solidworks-harness server — live tool catalog",
+        "=============================================",
         "",
         catalog["header"],
         "",
@@ -5935,7 +5974,7 @@ def _format_module_doc(catalog: dict) -> str:
 
 @mcp.tool()
 def list_capabilities() -> dict:
-    """Authoritative live MCP_CAD tool inventory, names only.
+    """Authoritative live solidworks-harness tool inventory, names only.
 
     Full descriptions already ship with every `tools/list`; call this to confirm
     the live surface (count + names) or an exact tool name without re-paying for
@@ -6009,7 +6048,7 @@ def search_part_catalog(
 
 @mcp.tool()
 def verify_setup() -> dict:
-    """Diagnostic: check that the MCP_CAD installation works.
+    """Diagnostic: check that the solidworks-harness installation works.
 
     Run after install or when something seems off. Returns a checklist a
     non-technical user can scan:
@@ -6041,13 +6080,13 @@ def verify_setup() -> dict:
     }
 
     # 2. SolidWorks connection.
-    sw_mock = os.environ.get("MCP_CAD_USE_MOCK") == "1"
+    sw_mock = setting("USE_MOCK") == "1"
     if sw_mock:
         sw_check = {
             "name": "SolidWorks connection",
             "ok": True,
             "detail": (
-                "mock mode (MCP_CAD_USE_MOCK=1) — no real SW required. "
+                "mock mode (SOLIDWORKS_HARNESS_USE_MOCK=1) — no real SW required. "
                 "For production, unset the env var."
             ),
         }
@@ -6114,9 +6153,9 @@ def verify_setup() -> dict:
         backend_check = {
             "name": "Backend",
             "ok": True,
-            "detail": "mock (MCP_CAD_USE_MOCK=1)",
+            "detail": "mock (SOLIDWORKS_HARNESS_USE_MOCK=1)",
         }
-    elif os.environ.get("MCP_CAD_USE_ADDIN") == "1":
+    elif setting("USE_ADDIN") == "1":
         status_fn = getattr(client, "backend_status", None)
         if callable(status_fn):
             st = status_fn()
@@ -6149,9 +6188,9 @@ def verify_setup() -> dict:
             # only, no customer geometry. Lets you measure batching gains.
             # Token economy: the full table grows monotonically with every tool
             # ever called, so emit top-5 by wall-clock + a rollup of the rest;
-            # MCP_CAD_VERBOSE_METRICS=1 emits the whole table.
+            # SOLIDWORKS_HARNESS_VERBOSE_METRICS=1 emits the whole table.
             by_tool = st.get("by_tool") or {}
-            if os.environ.get("MCP_CAD_VERBOSE_METRICS") == "1" or len(by_tool) <= 6:
+            if setting("VERBOSE_METRICS") == "1" or len(by_tool) <= 6:
                 metrics_by_tool = by_tool
             else:
                 ranked = sorted(
@@ -6174,7 +6213,7 @@ def verify_setup() -> dict:
             backend_check = {
                 "name": "Backend",
                 "ok": True,
-                "detail": "MCP_CAD_USE_ADDIN=1 but the client does not expose backend_status",
+                "detail": "SOLIDWORKS_HARNESS_USE_ADDIN=1 but the client does not expose backend_status",
             }
     else:
         backend_check = {
@@ -6499,6 +6538,9 @@ _BATCH_CREATING_OPS = _BATCH_MUTATING_OPS - _BATCH_ENTITY_OPS
 _BATCH_NOTE_KEYS = ("warning", "note", "closed_prior_sketch")
 
 
+_CUT_OPS = {"extrude_cut", "revolve_cut", "sweep_cut", "hole_wizard"}
+
+
 def _batch_runs_in_addin(ops=None) -> bool:
     """True when client.execute_batch(ops) goes over the add-in pipe (it resolves an
     edge selector's scope 'new'/'last_feature'); the mock/COM loops cannot."""
@@ -6729,6 +6771,13 @@ def execute_batch(
         summary = _cheap_build_summary()
         if summary is not None:
             result["summary"] = summary
+            if "solid_bodies" in summary and any(
+                op.get("tool") in _CUT_OPS for op in run_ops if isinstance(op, dict)
+            ):
+                result["warning"] = (
+                    f"The part is {summary['solid_bodies']} separate solid bodies. If a cut here "
+                    "split it, check that cut's direction and depth."
+                )
     result = _with_failed_op(result, ops)
     if isinstance(result, dict) and "failed_op" in result:
         i = result.get("failed_index")
@@ -7153,8 +7202,8 @@ def run_assembly_plan(
             comp_count, mate_count = _counts()
             if entry.mates and mate_count <= pre_mates:
                 # Phantom-success tripwire: the mate calls "succeeded" but the
-                # live re-read shows no new mate (CLAUDE.md "Phantom tool
-                # output") — stop before stacking more geometry on a lie.
+                # live re-read shows no new mate —
+                # stop before stacking more geometry on a lie.
                 raise SolidWorksError((f"Mate count did not increase after mating {this_name} — "
                     "phantom success; verify the assembly before continuing."))
             step_results.append({
@@ -7231,8 +7280,9 @@ def verify_assembly_report(
     render via capture_view_names=["iso"] — a flipped ANTIALIGNED mate is NOT a
     missing mate; only the render shows it.
 
-    Returns {ok, mate_coverage_check, component_count_check, bbox,
-    bbox_check, interference_check, suppressed, screenshot_paths}.
+    Returns {ok, verdict, mate_coverage_check, component_count_check, bbox,
+    bbox_check, interference_check, suppressed, screenshot_paths}. An empty
+    assembly with no expectation: ok=null, verdict="NOT_CHECKED".
     """
     asm = client.get_active_assembly_info()
     active_comps = [c for c in asm.components if not c.suppressed]
@@ -7333,9 +7383,15 @@ def verify_assembly_report(
                   interference_check)
         if c is not None and c.get("pass") is not None
     ]
-    ok = all(c["pass"] for c in hard_checks)
+    # An assembly with nothing in it satisfies every relative check; only a
+    # stated expectation can pass or fail it.
+    if not active_comps and component_count_check is None and bbox_check is None:
+        ok = None
+    else:
+        ok = all(c["pass"] for c in hard_checks)
     return _compact_floats({
         "ok": ok,
+        "verdict": _report_verdict(ok),
         "assembly": asm.name,
         "active_config": asm.active_config,
         "mate_coverage_check": mate_coverage_check,
@@ -7614,7 +7670,7 @@ def _write_batch_manifest(plan: BatchJobPlan, rows: list[dict]) -> str:
         root = Path(folder)
         if not root.is_dir():
             return ""
-        target = root / f"mcp_cad_batch_manifest_{plan.batch_job_id}.json"
+        target = root / f"solidworks_harness_batch_manifest_{plan.batch_job_id}.json"
         target.write_text(
             json.dumps(
                 {"batch_job_id": plan.batch_job_id, "intent": plan.intent,
@@ -7858,14 +7914,14 @@ def run_batch_job(
 
 # --- Macro / codegen lane: record→review→run AI-authored VBA -----------------
 # This optional lane executes arbitrary VBA via RunMacro2. Execution is disabled
-# by default and requires MCP_CAD_ENABLE_UNSAFE_MACROS=1 in addition to the
+# by default and requires SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1 in addition to the
 # record/review flow and per-run warning override.
 
 
 def _append_macro_audit(plan) -> str:
     """Append the source that ran to an on-host audit log. The path comes from
-    MCP_CAD_MACRO_AUDIT_LOG; when that is unset it DEFAULTS to
-    ``~/.mcp_cad/macro_audit.log`` so this lane, which runs arbitrary code, ALWAYS
+    SOLIDWORKS_HARNESS_MACRO_AUDIT_LOG; when that is unset it DEFAULTS to
+    ``~/.solidworks_harness/macro_audit.log`` so this lane, which runs arbitrary code, ALWAYS
     leaves a durable on-host trail — the env var is an OVERRIDE for a
     user-specified location, not an on/off switch. Best-effort — never fails
     a run; returns "" only if even the default write fails (then run_macro_job
@@ -7873,9 +7929,12 @@ def _append_macro_audit(plan) -> str:
     text/work-product, never the repo)."""
     from pathlib import Path
 
-    log_path = os.environ.get("MCP_CAD_MACRO_AUDIT_LOG", "").strip()
+    log_path = setting("MACRO_AUDIT_LOG").strip()
     if not log_path:
-        log_path = str(Path.home() / ".mcp_cad" / "macro_audit.log")
+        log_path = str(prefer_existing(
+            Path.home() / ".solidworks_harness" / "macro_audit.log",
+            Path.home() / ".mcp_cad" / "macro_audit.log",
+        ))
     try:
         entry = (
             f"=== {plan.macro_job_id} | {plan.intent} | "
@@ -7963,7 +8022,7 @@ def run_macro_job(
 ) -> dict:
     """Execute a recorded MacroJob on the host via RunMacro2.
 
-    Disabled by default. Set MCP_CAD_ENABLE_UNSAFE_MACROS=1 before starting the
+    Disabled by default. Set SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1 before starting the
     server to opt in. This is arbitrary code execution; heuristic token scans,
     source review, warning overrides, audit logging, and temporary-file cleanup
     do not sandbox the macro or prove that it is safe.
@@ -7981,13 +8040,13 @@ def run_macro_job(
          signals) block unless override_warnings=True (independent flag);
       3) an unresolved '<required>' in the source is ALWAYS rejected.
     The source that runs is appended to an on-host audit log
-    (MCP_CAD_MACRO_AUDIT_LOG). The .swb lives and dies on the host (VBA is
+    (SOLIDWORKS_HARNESS_MACRO_AUDIT_LOG). The .swb lives and dies on the host (VBA is
     text). Returns {ok, ran, run_error, rebuilt, audit_log, audit_recorded}.
     """
-    if os.environ.get("MCP_CAD_ENABLE_UNSAFE_MACROS", "").strip() != "1":
+    if setting("ENABLE_UNSAFE_MACROS").strip() != "1":
         raise SolidWorksError(
             "Arbitrary VBA execution is disabled by default. Set "
-            "MCP_CAD_ENABLE_UNSAFE_MACROS=1 before starting the server only if "
+            "SOLIDWORKS_HARNESS_ENABLE_UNSAFE_MACROS=1 before starting the server only if "
             "you accept the risk and have reviewed the source."
         )
 
@@ -8034,7 +8093,7 @@ def run_macro_job(
     import tempfile
 
     audit_log = _append_macro_audit(plan)
-    fd, tmp = tempfile.mkstemp(suffix=".swb", prefix="mcp_cad_macro_")
+    fd, tmp = tempfile.mkstemp(suffix=".swb", prefix="solidworks_harness_macro_")
     result = None
     run_error_msg = ""
     try:
@@ -8058,7 +8117,7 @@ def run_macro_job(
     # than letting arbitrary VBA run with no durable record.
     run_warnings = list(plan.warnings)
     if not audit_log:
-        run_warnings.append(("Macro ran WITHOUT a durable audit record (MCP_CAD_MACRO_AUDIT_LOG "
+        run_warnings.append(("Macro ran WITHOUT a durable audit record (SOLIDWORKS_HARNESS_MACRO_AUDIT_LOG "
             "unset or the write failed)."))
     if result is None:                       # run_macro raised → honest failure dict
         return {
@@ -8084,32 +8143,77 @@ def run_macro_job(
     }
 
 
+_NOT_CHECKED_MESSAGE = (
+    "Nothing was checked: no expected value was given, so this is a readback, not a "
+    "pass. Give at least one of drawing_spec_id, expected_size_mm, expected_mass_g or "
+    "expected_feature_count, taken from the source drawing or request."
+)
+_VOLUME_ONLY_MESSAGE = (
+    "Not a pass: expected_volume_mm3 is only a rough check (see volume_check) and "
+    "never decides the verdict. Also give at least one of drawing_spec_id, "
+    "expected_size_mm, expected_mass_g or expected_feature_count, taken from the "
+    "source drawing or request."
+)
+
+
+def _report_verdict(ok: bool | None) -> str:
+    return "NOT_CHECKED" if ok is None else "PASS" if ok else "FAIL"
+
+
 # Report keys a compact report always carries, even when null/empty.
 _REPORT_CORE_KEYS = frozenset({"build_report_id", "ok", "bbox", "mass_properties"})
 # Inventory/prose blocks that carry signal only when cuts exist or a check fails.
 _REPORT_INVENTORY_KEYS = frozenset({
-    "caveats", "bores", "occluded_features", "recommended_section_views",
+    "caveats", "occluded_features", "recommended_section_views",
 })
+
+
+_REPORT_CAVEATS = [
+    "Report is advisory; human visual comparison against the source "
+    "render is still required.",
+    "BBox cannot detect wrong topology that preserves the envelope.",
+    "internal_features_check proves build fidelity (model matches the "
+    "recorded spec), not interpretation (a misread drawing is not caught).",
+    "occluded_features marked UNVERIFIED-by-render need a section render "
+    "(capture_views section) or list_faces read — an iso view can't see them.",
+]
+
+
+def _interrupted_bores_note(split: list[dict]) -> str:
+    dias = ", ".join(f"Ø{d:g}" for d in sorted({round(b["diameter_mm"], 2) for b in split}))
+    return (
+        f"{len(split)} bore(s) ({dias}) are interrupted: walls in line with a gap between "
+        "them, as in a clevis, a bore a slot crosses, or holes through separate flanges. "
+        "`segments_mm` gives each wall. Confirm that is intended."
+    )
 
 
 def _compact_build_report(report: dict, keep_inventory: bool) -> dict:
     """verify_build_report compact=True view: null/empty optional fields are
     omitted, and — on a cut-free part where nothing failed — so are the
-    constant caveats prose and the bores/occluded inventory (all empty or noise
-    there), incl. a PASSING bbox_check's constant caveats (unless its volume is
-    off by >10x). The registry keeps the FULL report either way."""
+    constant caveats prose and the occluded inventory (empty or noise there), incl.
+    a PASSING bbox_check's constant caveats (unless its volume is off by >10x). The
+    prose that is the same on every report is left out, and so are the sizes that
+    bbox_check repeats. The registry keeps the FULL report either way."""
     out = {
         k: v for k, v in report.items()
         if (keep_inventory or k not in _REPORT_INVENTORY_KEYS)
         and (k in _REPORT_CORE_KEYS or v not in (None, "", []))
     }
+    if "bores" in out:
+        out["bores"] = group_bores(out["bores"])
     bc = out.get("bbox_check")
     if (
-        not keep_inventory and isinstance(bc, dict) and "caveats" in bc
+        isinstance(bc, dict) and "caveats" in bc
         and bc.get("pass", bc.get("ok")) is True
         and (bc.get("volume") or {}).get("within_order_of_magnitude", True)
     ):
-        out["bbox_check"] = {k: v for k, v in bc.items() if k != "caveats"}
+        repeated = {"caveats", "measured_size_mm", "expected_size_mm"}
+        out["bbox_check"] = {k: v for k, v in bc.items() if k not in repeated}
+    if "caveats" in out:
+        out["caveats"] = [c for c in out["caveats"] if c not in _REPORT_CAVEATS]
+        if not out["caveats"]:
+            del out["caveats"]
     return out
 
 
@@ -8121,17 +8225,24 @@ def verify_build_report(
     mass_tolerance_pct: float = 2.0,
     expected_volume_mm3: float | None = None,
     expected_feature_count: int | None = None,
+    size_tolerance_mm: float | None = None,
     capture_view_names: list[str] | None = None,
     notes: str | None = None,
     compact: bool = True,
 ) -> dict | list:
     """FINAL verification report for the active part (end-of-build gate).
 
-    bbox (drawing_spec_id|expected_size_mm) = hard check; expected_mass_g
-    (±mass_tolerance_pct)/expected_volume_mm3/expected_feature_count = evidence.
+    Each of these you give must match for a PASS: size (drawing_spec_id|
+    expected_size_mm, ±size_tolerance_mm: default 0.5 mm or 0.1%, the larger),
+    expected_mass_g (±mass_tolerance_pct), expected_feature_count.
+    expected_volume_mm3 is a rough check that never decides. Sizes are compared in
+    any order, so which way the part lies is not checked; nor is where a feature
+    sits: compare `bores` and a render with the drawing.
     capture_view_names=["iso",..] → renders INLINE (privacy: see capture_views).
     compact=True omits nulls and, with no cuts or failures,
-    caveats/bores/occluded. notes: free text. Returns {ok, bbox, *_check, ...}.
+    caveats/occluded. notes: free text. Returns {ok, verdict, bbox, *_check,
+    ...}. With no expected value, or only a volume: ok=null,
+    verdict="NOT_CHECKED" — not a pass.
     """
     if drawing_spec_id:
         spec = _get_drawing_spec(drawing_spec_id)
@@ -8160,15 +8271,22 @@ def verify_build_report(
             )
 
     bbox_check = None
+    measured_volume = (
+        mass_props.get("volume_mm3")
+        if isinstance(mass_props, dict) and "error" not in mass_props
+        else None
+    )
+    # With a size, the comparison is reported inside bbox_check instead.
+    volume_check = (
+        _volume_evidence(measured_volume, expected_volume_mm3)
+        if expected_size_mm is None else None
+    )
     if expected_size_mm is not None:
-        measured_volume = (
-            mass_props.get("volume_mm3")
-            if isinstance(mass_props, dict) and "error" not in mass_props
-            else None
-        )
         bbox_check = _compute_bbox_verdict(
             measured_size_mm=bbox["size_mm"],
             expected_size_mm=expected_size_mm,
+            tolerance_mm=0.5 if size_tolerance_mm is None else size_tolerance_mm,
+            tolerance_pct=0.1 if size_tolerance_mm is None else 0.0,
             measured_volume_mm3=measured_volume,
             expected_volume_mm3=expected_volume_mm3,
         )
@@ -8201,7 +8319,7 @@ def verify_build_report(
     # the occluded-features readout below. Both are advisory and degrade gracefully.
     faces = None
     try:
-        faces = client.list_faces()
+        faces = without_fillet_faces(client.list_faces(), part.features)
     except Exception:
         faces = None  # geometry read is advisory; both readouts degrade gracefully
     # Body extent for geometric through-vs-blind: a bore face that reaches both ends
@@ -8224,12 +8342,7 @@ def verify_build_report(
     # bores (Ø + axis + position), not against the feature tree — resolves two
     # same-Ø bores, sees a split/clevis bore, and lets location be checked.
     bores = enumerate_bores(faces, body_box_mm)
-    # Bore inventory is only MEANINGFUL when cuts exist (or the spec recorded
-    # internals): with zero cut features, every cylindrical face is an outer
-    # surface and the inventory is noise (see report assembly below).
-    expose_bores = any(f.type in _CUT_BUILT_TYPES for f in part.features) or (
-        spec is not None and bool(spec.internal_features)
-    )
+    split_bores = [b for b in bores if b["split"]]
     internal_features_check = None
     if spec is not None and spec.internal_features:
         internal_features_check = reconcile_internal_features(
@@ -8313,60 +8426,52 @@ def verify_build_report(
     if capture_view_names:
         screenshot_paths = _capture_report_views(capture_view_names)
 
-    checks = [
-        c
-        for c in (bbox_check, mass_check, feature_count_check, internal_features_check)
+    checks = {
+        name: c
+        for name, c in (
+            ("size", bbox_check), ("mass", mass_check),
+            ("feature count", feature_count_check), ("internal features", internal_features_check),
+        )
         if c is not None
-    ]
-    ok = all(c.get("pass", c.get("ok", False)) for c in checks) if checks else True
+    }
+    failed = [name for name, c in checks.items() if not c.get("pass", c.get("ok", False))]
+    # No expectation given means nothing was compared: that is not a pass.
+    ok = not failed if checks else None
     report_id = _next_prefixed_id("build_report", _BUILD_REPORT_REGISTRY)
     report = {
         "build_report_id": report_id,
         "drawing_spec_id": drawing_spec_id,
         "ok": ok,
+        "verdict": _report_verdict(ok),
+        "message": (
+            None if ok
+            else "Failed: " + ", ".join(failed) + "." if ok is False
+            else _NOT_CHECKED_MESSAGE if expected_volume_mm3 is None
+            else _VOLUME_ONLY_MESSAGE
+        ),
         "source": spec.source.__dict__ if spec else None,
         "interpretation": spec.interpretation if spec else "",
         "expected_size_mm": expected_size_mm,
         "bbox": bbox,
         "bbox_check": bbox_check,
+        "volume_check": volume_check,
         "mass_properties": mass_props,
         "mass_check": mass_check,
+        "feature_count": len(part.features),
+        "solid_bodies": len(part.bodies),
         "feature_count_check": feature_count_check,
         "internal_features_check": internal_features_check,
-        # Token economy: the bore inventory exists to catch dropped/misplaced
-        # CUTS. On a part with no cut features and no recorded internals, every
-        # "bore" is an OUTER face of the solid (a stepped shaft's steps read as
-        # split bores) — pure noise plus a false SPLIT alarm. Expose it only
-        # when it can mean something.
-        "bores": bores if expose_bores else [],
+        # Not only on parts with a cut feature: holes also come from a base sketch,
+        # a sheet-metal outline or an imported body.
+        "bores": bores,
         "occluded_features": occluded_features,
         "recommended_section_views": recommended_section_views,
         "screenshot_paths": screenshot_paths,
         "notes": notes or "",
         "density_warning": density_warning,
-        "caveats": [
-            "Report is advisory; human visual comparison against the source "
-            "render is still required.",
-            "BBox cannot detect wrong topology that preserves the envelope.",
-            "internal_features_check proves build fidelity (model matches the "
-            "recorded spec), not interpretation (a misread drawing is not caught).",
-            "occluded_features marked UNVERIFIED-by-render need a section render "
-            "(capture_views section) or list_faces read — an iso view can't see them.",
-        ]
-        + ([density_warning] if density_warning else [])
+        "caveats": _REPORT_CAVEATS
         + (
-            [
-                "SPLIT bore(s) present (a slot crosses the bore — clevis/fork, not a "
-                "solid-hub hole): "
-                + ", ".join(
-                    f"Ø{b['diameter_mm']:.1f}@{b['center_mm']}"
-                    for b in bores
-                    if b.get("split")
-                )
-                + ". Confirm intended."
-            ]
-            if expose_bores and any(b.get("split") for b in bores)
-            else []
+            [_interrupted_bores_note(split_bores)] if split_bores else []
         ),
     }
     # Same serialization hygiene as the simple read tools — the report embeds
@@ -8380,8 +8485,8 @@ def verify_build_report(
         # read that errored.
         keep_inventory = (
             any(f.type in _CUT_BUILT_TYPES for f in part.features)
-            or expose_bores
-            or not ok
+            or (spec is not None and bool(spec.internal_features))
+            or ok is False
             or (isinstance(mass_props, dict) and "error" in mass_props)
         )
         report = _compact_build_report(report, keep_inventory)
@@ -8402,7 +8507,7 @@ def build_part_index(folder: str, rebuild: bool = False, max_parts: int = 500) -
     """Index a folder of SolidWorks parts into a LOCAL catalog (PDM-lite).
 
     Opens each .SLDPRT SERIALLY (read-only), reads name/bbox/mass/bore
-    inventory, closes it, and stores everything in `mcp_cad_index.sqlite`
+    inventory, closes it, and stores everything in `solidworks_harness_index.sqlite`
     INSIDE the folder — a 100% local catalog (no telemetry). Incremental: unchanged files (mtime+size) are
     skipped; rebuild=True rereads everything. Run with SolidWorks idle: it
     opens and closes documents.
@@ -8448,7 +8553,7 @@ def query_part_library(
     Returns: {count, results: [{filename, path, part_name, bbox_size_mm,
     mass_g, feature_count, cut_count, bores, notes, indexed_at}]}.
     """
-    db_path = Path(folder) / INDEX_FILENAME
+    db_path = index_path(Path(folder))
     if not db_path.is_file():
         raise SolidWorksError(
             f"No index found in {folder!r}. Run build_part_index first."
@@ -8503,6 +8608,15 @@ __doc__ = _format_module_doc(_CATALOG)
 
 def main() -> None:
     mcp.run()
+
+
+def main_legacy() -> None:
+    """The ``mcp_cad`` command, kept so existing client configurations start."""
+    print(
+        "solidworks-harness: the `mcp_cad` command is deprecated; use `solidworks-harness`.",
+        file=sys.stderr,
+    )
+    main()
 
 
 if __name__ == "__main__":

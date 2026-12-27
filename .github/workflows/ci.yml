@@ -11,7 +11,8 @@ on:
   pull_request:
 
 jobs:
-  python-smoke:
+  python:
+    # The branch rule on main requires the checks by this name: change both together.
     name: Python smoke (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -19,7 +20,7 @@ jobs:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     env:
-      MCP_CAD_USE_MOCK: "1"
+      SOLIDWORKS_HARNESS_USE_MOCK: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -29,8 +30,10 @@ jobs:
         run: uv sync
       - name: Compile
         run: uv run python -m compileall -q src tools
+      - name: Test against the mock backend
+        run: uv run pytest
       - name: Import server against the mock backend
-        run: uv run python -c "import mcp_cad.server"
+        run: uv run python -c "import solidworks_harness.server"
 
   ruff:
     name: Ruff
@@ -39,7 +42,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
       - name: Lint
-        run: uvx ruff@0.12.0 check src tools
+        run: uvx ruff@0.12.0 check src tools tests
 
   secret-scan:
     name: Secret scan (gitleaks)
@@ -66,6 +69,6 @@ jobs:
   # SolidWorks interop assemblies from a local install
   # (C:\Program Files\SOLIDWORKS Corp\...\api\redist). Those are licensed binaries
   # not committed to the repo and not available on a hosted runner, so
-  # `dotnet build addin/MCP_CAD.Addin.csproj -c Release` cannot run in this CI.
+  # `dotnet build addin/SolidWorksHarness.Addin.csproj -c Release` cannot run in this CI.
   # Build it on a self-hosted Windows runner with SolidWorks installed, or locally
   # per addin/README.md.

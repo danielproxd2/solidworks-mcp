@@ -8,7 +8,7 @@ import; validation raises ValueError.
 
 The planner authors the job via `record_batch_job`, which also runs a DRY-RUN
 preview (per-file old→new diff); that preview IS the human-in-the-loop approval
-adapted to scale (CLAUDE.md constraint #3 — you cannot approve 70k files one by
+adapted to scale (you cannot approve 70k files one by
 one, so you approve verb + scope + the diff). `run_batch_job` consumes the
 recorded plan and executes it file-by-file with a complete manifest.
 """
@@ -18,12 +18,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from mcp_cad.ir_common import _coerce_confidence, _coerce_str_list, _require_text
-from mcp_cad.verification import has_unresolved_placeholder
+from solidworks_harness.ir_common import _coerce_confidence, _coerce_str_list, _require_text
+from solidworks_harness.verification import has_unresolved_placeholder
 
 
 # Deterministic verbs a BatchJob may run over a fileset. Explicit ALLOW-list
-# (constrained surface, CLAUDE.md #2): the AI chooses verb + args + scope, never
+# (constrained surface): the AI chooses verb + args + scope, never
 # code, never a raw COM method. Kept SEPARATE from the part/assembly allow-lists
 # on purpose — the batch lane's rollback/safety story differs (no feature-tree
 # rollback across saved files; the manifest + dry-run preview are the safety net).

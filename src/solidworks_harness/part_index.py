@@ -7,7 +7,7 @@ near-matches instead of remodeling from scratch.
 Hard product constraints honored BY CONSTRUCTION:
   - The store is a local SQLite file living INSIDE the indexed parts folder.
     Nothing here opens a socket; geometry and anything derived from it never
-    leaves the host (CLAUDE.md constraints #1/#5).
+    leaves the host.
   - Populated exclusively from the existing READ-ONLY client surface
     (get_active_part_info / get_bounding_box / get_mass_properties /
     list_faces) — no new geometry capability, just persistence over reads.
@@ -30,11 +30,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
-from mcp_cad.solidworks import SolidWorksError
-from mcp_cad.verification import enumerate_bores
+from solidworks_harness.settings import prefer_existing
+from solidworks_harness.solidworks import SolidWorksError
+from solidworks_harness.verification import enumerate_bores, without_fillet_faces
 
 #: Index filename, created inside the indexed folder (NOT the repo).
-INDEX_FILENAME = "mcp_cad_index.sqlite"
+INDEX_FILENAME = "solidworks_harness_index.sqlite"
+_LEGACY_INDEX_FILENAME = "mcp_cad_index.sqlite"
+
+
+def index_path(folder: Path) -> Path:
+    """The folder's index file; one made before the rename is still used."""
+    return prefer_existing(folder / INDEX_FILENAME, folder / _LEGACY_INDEX_FILENAME)
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS parts (
@@ -102,7 +110,7 @@ def snapshot_from_client(client: Any) -> dict:
         faces = client.list_faces()
     except Exception:
         pass
-    bores = enumerate_bores(faces, body_box_mm)
+    bores = enumerate_bores(without_fillet_faces(faces, part.features), body_box_mm)
     features = [{"name": f.name, "type": f.type} for f in part.features]
     return {
         "part_name": part.name,
@@ -425,7 +433,7 @@ def index_folder(
     root = Path(folder)
     if not root.is_dir():
         raise ValueError(f"folder does not exist or is not a directory: {folder}")
-    index = PartIndex(root / INDEX_FILENAME)
+    index = PartIndex(index_path(root))
     files = iter_part_files(root)
     indexed: list[str] = []
     skipped: list[str] = []

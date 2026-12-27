@@ -11,7 +11,7 @@ exec/evals model-authored code: only a closed grammar is accepted — a `Part()`
 base, a chain of whitelisted `.method(...)` calls whose arguments are literals
 or `edges(...)` selector helpers — and anything else raises `DslError`. The
 op-list is the SAME trust boundary `execute_batch` runs, so the DSL is pure
-authoring sugar and cannot escape the constrained tool surface (CLAUDE.md #2).
+authoring sugar and cannot escape the constrained tool surface.
 
 v1 scope: single-body prismatic builds on DEFAULT planes (sketch('front'/'top'/
 'right')) + edge-selector finishing (fillet/chamfer). Sketch-on-a-FACE and face

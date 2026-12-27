@@ -10,13 +10,14 @@ about DrawingSpec. Split out of drawing_ir.py in the June-2026 automation pivot.
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
 
 def has_unresolved_placeholder(value: Any) -> bool:
     """True if a compiled param still holds the '<required>' sentinel — i.e. a
-    value the compiler/planner couldn't fill. Never invent it (CLAUDE.md).
+    value the compiler/planner couldn't fill. Never invent it.
     Shared by the part FeaturePlan gate (server.run_feature_plan) and the
     AssemblyPlan gate (assembly_ir)."""
     if isinstance(value, str):
@@ -159,21 +160,12 @@ def _project_box_extent(
     return min(projs), max(projs)
 
 
-def _perp_key(
-    centroid_mm: Any, axis_unit: tuple[float, float, float], grid_mm: float = 1.0
-) -> tuple | None:
-    """Coarse key for a bore's perpendicular centerline, so coaxial faces of the SAME
-    bore group together while two distinct same-Ø bores key apart."""
-    if not centroid_mm or len(centroid_mm) < 3:
-        return None
-    c = (float(centroid_mm[0]), float(centroid_mm[1]), float(centroid_mm[2]))
-    along = c[0] * axis_unit[0] + c[1] * axis_unit[1] + c[2] * axis_unit[2]
-    perp = (
-        c[0] - along * axis_unit[0],
-        c[1] - along * axis_unit[1],
-        c[2] - along * axis_unit[2],
-    )
-    return tuple(round(p / grid_mm) for p in perp)
+def _coaxial(p: Any, q: Any, axis: tuple[float, float, float], tol_mm: float = 0.5) -> bool:
+    """Whether points `p` and `q` are on one line along `axis`. A distance, not a
+    rounded key: a key splits one hole whose position falls on a rounding edge."""
+    d = [float(b) - float(a) for a, b in zip(p, q)]
+    along = sum(x * a for x, a in zip(d, axis))
+    return math.sqrt(sum((x - along * a) ** 2 for x, a in zip(d, axis))) <= tol_mm
 
 
 def _bore_is_through(
@@ -365,7 +357,8 @@ def through_from_faces(
                 continue
         if axis is not None and not _axes_parallel(ua, axis):
             continue
-        cands.append((ua, box, _feat_field(f, "centroid_mm")))
+        point = _feat_field(f, "axis_point_mm") or _feat_field(f, "centroid_mm")
+        cands.append((ua, box, point))
         if radius is None:
             radius = _feat_field(f, "radius_mm")
     if not cands:
@@ -373,8 +366,8 @@ def through_from_faces(
     ref_axis = cands[0][0]
     if any(not _axes_parallel(ua, ref_axis) for ua, _, _ in cands):
         return None  # mixed axes -> ambiguous
-    keys = {_perp_key(c, ref_axis) for _, _, c in cands if c is not None}
-    if len(keys) > 1:
+    points = [c for _, _, c in cands if c is not None]
+    if any(not _coaxial(points[0], c, ref_axis) for c in points[1:]):
         return None  # two distinct same-Ø bores -> can't say which -> honest None
     spans = [s for s in (_project_box_extent(box, ref_axis) for _, box, _ in cands) if s]
     if not spans:
@@ -396,8 +389,8 @@ def through_from_faces(
             continue
         if not _axes_parallel(c_ua, ref_axis):
             continue
-        c_pk = _perp_key(_feat_field(f, "centroid_mm"), ref_axis)
-        if c_pk is not None and keys and c_pk not in keys:
+        c_point = _feat_field(f, "centroid_mm")
+        if c_point is not None and points and not _coaxial(points[0], c_point, ref_axis):
             continue  # a different bore's chamfer — don't extend this one
         c_span = _project_box_extent(c_box, ref_axis)
         if c_span is None:
@@ -427,12 +420,23 @@ def _canonical_axis(
     return ua
 
 
+def _exact_span(face: Any, axis: tuple[float, float, float]) -> tuple[float, float] | None:
+    """[min, max] of a cylindrical face along `axis`, from the surface's own
+    parameters. None when the reader does not give them (then use the box)."""
+    point, ends, own = (_feat_field(face, k) for k in ("axis_point_mm", "axial_mm", "axis"))
+    if point is None or ends is None or own is None:
+        return None
+    start = sum(p * a for p, a in zip(point, axis))
+    sign = 1.0 if sum(o * a for o, a in zip(own, axis)) > 0 else -1.0
+    lo, hi = sorted(start + sign * float(e) for e in ends)
+    return lo, hi
+
+
 def enumerate_bores(
     faces: list[Any] | None,
     body_box_mm: Any = None,
     *,
     axial_tol_mm: float = 0.6,
-    perp_grid_mm: float = 1.0,
     radius_grid_mm: float = 0.1,
 ) -> list[dict[str, Any]]:
     """Geometry-first inventory of every cylindrical bore in the REALISED solid,
@@ -474,11 +478,15 @@ def enumerate_bores(
     EXCLUDED — a stepped shaft's outer steps are not bores. `concave` None
     (legacy reader without the flag) keeps the face.
 
-    Caveat: any remaining cylindrical face counts, so a concave fillet/round can
-    appear as a short blind 'bore'. Distinguish real bores by Ø + through/split,
+    Rounded corners (less than half a cylinder) are EXCLUDED too. A wall that goes
+    only part of the way round has `sweep_deg`: 180 is the end of a slot.
+
+    Caveat: any remaining cylindrical face counts, and without `sweep_deg` from the
+    reader a round can still appear as a 'bore' (pass faces through
+    without_fillet_faces to drop the ones a fillet made). Distinguish real bores by Ø + through/split,
     not presence alone (same scope as cylindrical_face_diameters /
     through_from_faces)."""
-    groups: dict[tuple, dict[str, Any]] = {}
+    groups: list[dict[str, Any]] = []
     for f in faces or []:
         if _feat_field(f, "type") != "cylindrical":
             continue
@@ -491,22 +499,25 @@ def enumerate_bores(
         if ua is None or box is None or len(box) < 6 or r is None:
             continue
         cua = _canonical_axis(ua)
-        span = _project_box_extent(box, cua)
+        span = _exact_span(f, cua) or _project_box_extent(box, cua)
         if span is None:
             continue
-        centroid = _feat_field(f, "centroid_mm")
-        key = (
-            tuple(round(c, 3) for c in cua),
-            _perp_key(centroid, cua, perp_grid_mm),
-            round(float(r) / radius_grid_mm),
-        )
-        g = groups.setdefault(
-            key,
-            {
-                "axis": cua, "radius": float(r), "spans": [], "centroids": [],
-                "features": [],
-            },
-        )
+        # A point on the axis. The centroid of the face's box is one only for a full
+        # cylinder; half of a split hole or a slot end has it off to the side.
+        centroid = _feat_field(f, "axis_point_mm") or _feat_field(f, "centroid_mm")
+        g = next((
+            g for g in groups
+            if _axes_parallel(g["axis"], cua) and abs(g["radius"] - float(r)) < radius_grid_mm
+            and (centroid is None or g["point"] is None or _coaxial(g["point"], centroid, cua))
+        ), None)
+        if g is None:
+            g = {
+                "axis": cua, "radius": float(r), "point": centroid, "spans": [],
+                "centroids": [], "features": [], "walls": [],
+            }
+            groups.append(g)
+        known = _feat_field(f, "sweep_deg")
+        g["walls"].append((span, 360.0 if known is None else float(known)))
         g["spans"].append(span)
         owner = _feat_field(f, "feature")
         if owner and owner not in g["features"]:
@@ -522,7 +533,7 @@ def enumerate_bores(
     # faces into the bore's spans — but only when the cone span ADJOINS the
     # bore's cylindrical extent (within axial_tol), so an unrelated same-axis
     # cone can't extend a bore or fabricate a split segment.
-    cone_spans: list[tuple[tuple, tuple | None, tuple[float, float]]] = []
+    cone_spans: list[tuple[tuple, Any, tuple[float, float]]] = []
     for f in faces or []:
         if _feat_field(f, "type") != "conical":
             continue
@@ -536,21 +547,30 @@ def enumerate_bores(
         span = _project_box_extent(box, cua)
         if span is None:
             continue
-        pk = _perp_key(_feat_field(f, "centroid_mm"), cua, perp_grid_mm)
-        cone_spans.append((tuple(round(c, 3) for c in cua), pk, span))
+        cone_spans.append((cua, _feat_field(f, "centroid_mm"), span))
     if cone_spans:
-        for key, g in groups.items():
+        for g in groups:
             gmin = min(s[0] for s in g["spans"])
             gmax = max(s[1] for s in g["spans"])
-            for c_axis, c_pk, c_span in cone_spans:
-                if key[0] != c_axis or (c_pk is not None and key[1] != c_pk):
+            for c_axis, c_point, c_span in cone_spans:
+                if not _axes_parallel(g["axis"], c_axis):
+                    continue
+                if None not in (c_point, g["point"]) and not _coaxial(g["point"], c_point, c_axis):
                     continue
                 if c_span[0] <= gmax + axial_tol_mm and c_span[1] >= gmin - axial_tol_mm:
                     g["spans"].append(c_span)
 
     bores: list[dict[str, Any]] = []
-    for g in groups.values():
+    for g in groups:
         cua = g["axis"]
+        # How far round the axis the walls go at the widest station (two bends in
+        # line are not half a hole); unknown counts as all the way.
+        sweep = min(360.0, max(
+            sum(s for (a, b), s in g["walls"] if a <= (lo + hi) / 2 <= b)
+            for (lo, hi), _ in g["walls"]
+        ))
+        if sweep < 170.0:
+            continue  # the rounded corner of a pocket or an outline, not a hole
         spans = sorted(g["spans"])
         # Merge face spans into contiguous runs; a gap > axial_tol => a split bore.
         segments: list[list[float]] = []
@@ -594,13 +614,14 @@ def enumerate_bores(
             {
                 "diameter_mm": round(2.0 * g["radius"], 4),
                 "radius_mm": round(g["radius"], 4),
-                "axis": [round(c, 6) for c in cua],
+                "axis": [round(c, 6) + 0.0 for c in cua],  # + 0.0: no negative zero
                 "center_mm": center_mm,
                 "axial_span_mm": [round(umin, 4), round(umax, 4)],
                 "segments_mm": [[round(a, 4), round(b, 4)] for a, b in segments],
                 "split": len(segments) > 1,
                 "through": through,
                 "face_count": len(g["spans"]),
+                **({"sweep_deg": round(sweep, 1)} if sweep < 350.0 else {}),
                 **({"features": g["features"]} if g["features"] else {}),
             }
         )
@@ -608,6 +629,39 @@ def enumerate_bores(
         key=lambda b: (b["axis"], b["center_mm"] or [0.0, 0.0, 0.0], b["diameter_mm"])
     )
     return bores
+
+
+def without_fillet_faces(faces: list[Any] | None, features: Any) -> list[Any] | None:
+    """`faces` minus the cylindrical ones a fillet made: an internal round is a
+    quarter of a cylinder, not a hole. Readers that do not say which feature made a
+    face (and imported bodies, which have none) are returned unchanged."""
+    fillets = {_feat_field(f, "name") for f in features if _feat_field(f, "type") == "fillet"}
+    if not faces or not fillets:
+        return faces
+    return [
+        f for f in faces
+        if _feat_field(f, "type") != "cylindrical" or _feat_field(f, "feature") not in fillets
+    ]
+
+
+def group_bores(bores: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """enumerate_bores() output with identical holes as one entry: `count`, one
+    center per hole and every feature that made some of them (a cut, its pattern). `segments_mm` / `split` appear only on interrupted bores."""
+    groups: dict[str, dict[str, Any]] = {}
+    for b in bores:
+        entry = {
+            "diameter_mm": b["diameter_mm"], "count": 0, "through": b["through"],
+            "axis": b["axis"], "axial_span_mm": [round(v, 3) + 0.0 for v in b["axial_span_mm"]],
+            **({"sweep_deg": b["sweep_deg"]} if "sweep_deg" in b else {}),
+            **({"split": True, "segments_mm": b["segments_mm"]} if b["split"] else {}),
+        }
+        g = groups.setdefault(repr(entry), {**entry, "centers_mm": []})
+        g["count"] += 1
+        g["centers_mm"].append(b["center_mm"])
+        for name in b.get("features", ()):
+            if name not in g.setdefault("features", []):
+                g["features"].append(name)
+    return list(groups.values())
 
 
 def _bores_cut_by(
@@ -626,16 +680,19 @@ def _bores_cut_by(
             )
         }
     )
-    holes: dict[tuple, list[bool | None]] = {}
+    holes: list[tuple[dict[str, Any], list[bool | None]]] = []
     for b in enumerate_bores(faces, body_box_mm):
-        if name in b.get("features", ()):
-            axis = tuple(b["axis"])
-            holes.setdefault((axis, _perp_key(b["center_mm"], axis)), []).append(
-                b["through"]
-            )
-    verdicts = {
-        True if True in v else (None if None in v else False) for v in holes.values()
-    }
+        if name not in b.get("features", ()):
+            continue
+        for first, seen in holes:
+            if _axes_parallel(first["axis"], b["axis"]) and _coaxial(
+                first["center_mm"], b["center_mm"], b["axis"]
+            ):
+                seen.append(b["through"])
+                break
+        else:
+            holes.append((b, [b["through"]]))
+    verdicts = {True if True in v else (None if None in v else False) for _, v in holes}
     return dias, verdicts.pop() if len(verdicts) == 1 else None
 
 

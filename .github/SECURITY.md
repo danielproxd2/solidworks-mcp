@@ -1,6 +1,6 @@
 # Security Policy
 
-MCP_CAD drives SolidWorks on a customer's own machine and handles credentials and
+solidworks-harness drives SolidWorks on a customer's own machine and handles credentials and
 proprietary CAD geometry. We take security and privacy seriously.
 
 ## Reporting a vulnerability
@@ -16,8 +16,8 @@ business days.
 
 ## Threat model and design constraints
 
-MCP_CAD is designed for **on-prem, single-operator** use. Its core product
-constraints (see `CLAUDE.md`) are security-relevant:
+solidworks-harness is designed for **on-prem, single-operator** use. Its core product
+constraints are security-relevant:
 
 - **Geometry stays local.** `.sldprt` / `.sldasm` / `.slddrw` files never leave the
   host; only abstracted text intent and structured tool arguments are transmitted.
@@ -26,6 +26,8 @@ constraints (see `CLAUDE.md`) are security-relevant:
 - **Human-in-the-loop.** Every model-mutating operation requires explicit approval.
 - **Credentials are customer-controlled.** API keys live in local config/environment
   and are never logged, committed, or telemetered.
+- **No design telemetry.** Model contents, file names, geometry patterns and anything
+  derived from them are never collected.
 
 ## Deployment guidance
 

@@ -1,6 +1,6 @@
 # Architecture
 
-MCP_CAD separates the model-facing MCP surface from SOLIDWORKS execution. The
+solidworks-harness separates the model-facing MCP surface from SOLIDWORKS execution. The
 core server can run with a deterministic mock, direct Windows COM, or an
 in-process C# add-in bridge.
 
@@ -11,7 +11,7 @@ MCP client
     |
     | stdio / MCP
     v
-src/mcp_cad/server.py (FastMCP tools, plans, approvals, receipts)
+src/solidworks_harness/server.py (FastMCP tools, plans, approvals, receipts)
     |
     +-- MockSolidWorksClient --------> in-memory test model
     |
@@ -30,16 +30,20 @@ plans.
 
 ## Python packages
 
-- `src/mcp_cad/server.py`: MCP entry point and public tool registration.
-- `src/mcp_cad/solidworks.py`: backend protocol, mock implementation, direct COM
+- `src/solidworks_harness/server.py`: MCP entry point and public tool registration.
+- `src/solidworks_harness/guarded_mcp.py`: rejects unknown arguments and enforces run limits.
+- `src/solidworks_harness/tool_policy.py`: which tools read, plan, handle documents or change
+  the model; source of the MCP annotations.
+- `src/solidworks_harness/settings.py`: environment settings and deprecated names.
+- `src/solidworks_harness/solidworks.py`: backend protocol, mock implementation, direct COM
   implementation, image capture, and shared result types.
-- `src/mcp_cad/addin_client.py`: named-pipe transport, capability handshake,
+- `src/solidworks_harness/addin_client.py`: named-pipe transport, capability handshake,
   result adapters, and COM fallback.
-- `src/mcp_cad/*_ir.py`: validated intermediate representations for feature,
+- `src/solidworks_harness/*_ir.py`: validated intermediate representations for feature,
   drawing, assembly, batch, and macro plans.
-- `src/mcp_cad/verification.py`: deterministic geometry-verification helpers.
-- `src/mcp_cad/part_index.py`: local SQLite index for reusable parts.
-- `src/mcp_cad/catalog.py`: offline advisory deep-link generation; it performs
+- `src/solidworks_harness/verification.py`: deterministic geometry-verification helpers.
+- `src/solidworks_harness/part_index.py`: local SQLite index for reusable parts.
+- `src/solidworks_harness/catalog.py`: offline advisory deep-link generation; it performs
   no live catalog search or download.
 
 ## C# add-in

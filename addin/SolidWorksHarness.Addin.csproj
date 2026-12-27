@@ -1,10 +1,10 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!--
-    MCP_CAD in-process SolidWorks add-in.
+    solidworks-harness in-process SolidWorks add-in.
 
     Loads inside SLDWORKS.exe (ISwAddin), holds the live ISldWorks pointer, and
-    exposes the constrained MCP_CAD operation surface over a LOCAL named pipe so
+    exposes the constrained solidworks-harness operation surface over a LOCAL named pipe so
     the Python MCP server can drive SolidWorks in-process (no cross-process COM
     marshalling, no late-binding DISPID workarounds).
 
@@ -29,8 +29,8 @@
     <TargetFramework>net48</TargetFramework>
     <LangVersion>latest</LangVersion>
     <OutputType>Library</OutputType>
-    <RootNamespace>McpCad.Addin</RootNamespace>
-    <AssemblyName>MCP_CAD.Addin</AssemblyName>
+    <RootNamespace>SolidWorksHarness.Addin</RootNamespace>
+    <AssemblyName>SolidWorksHarness.Addin</AssemblyName>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
     <Deterministic>true</Deterministic>
     <!-- Per-class [ComVisible(true)] opt-in; assembly stays ComVisible(false). -->
@@ -41,7 +41,7 @@
          The checked-in key provides identity only, not authenticity — strong
          names are not a security boundary, so committing the .snk is fine. -->
     <SignAssembly>true</SignAssembly>
-    <AssemblyOriginatorKeyFile>mcp_cad_addin.snk</AssemblyOriginatorKeyFile>
+    <AssemblyOriginatorKeyFile>solidworks_harness_addin.snk</AssemblyOriginatorKeyFile>
     <!-- Path to the locally-installed SOLIDWORKS interop assemblies. Override on
          the CLI for a different install: dotnet build -p:SolidWorksRedist=... -->
     <SolidWorksRedist Condition="'$(SolidWorksRedist)' == ''">C:\Program Files\SOLIDWORKS Corp\SOLIDWORKS\api\redist</SolidWorksRedist>
